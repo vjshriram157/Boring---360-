@@ -615,7 +615,7 @@ function StudioRoot() {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
-      selectionLimit: 44,
+      selectionLimit: 46,
       orderedSelection: true,
       quality: 0.9,
       preferredAssetRepresentationMode:
@@ -626,7 +626,7 @@ function StudioRoot() {
       return;
     }
 
-    const picked = result.assets.slice(0, 44).map((asset, idx) => assetToFrame(asset, 'gallery', idx));
+    const picked = result.assets.slice(0, 46).map((asset, idx) => assetToFrame(asset, 'gallery', idx));
     if (picked.length < 3) {
       Alert.alert(
         'Select More Photos',

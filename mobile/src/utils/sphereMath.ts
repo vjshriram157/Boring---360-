@@ -63,24 +63,24 @@ export interface GuidanceDelta {
 }
 
 /**
- * Dense 44-target portrait-FOV spherical grid (~45%–50% overlap at 50° HFOV, 3+12+14+12+3):
- * - Zenith cap (+Y): 3 targets at +78° pitch (0°, 120°, 240° yaw)
- * - Upper ring: 12 targets at +38° pitch (30° yaw steps)
- * - Horizon ring: 14 targets at 0° pitch (~25.71° yaw steps)
- * - Lower ring: 12 targets at -38° pitch (30° yaw steps)
- * - Nadir cap (-Y): 3 targets at -78° pitch (0°, 120°, 240° yaw)
+ * Dense 46-target portrait-FOV spherical grid (~45%–50% overlap at 50° HFOV, 4+12+14+12+4):
+ * - Zenith cap (+Y): 4 targets at +74° pitch (0°, 90°, 180°, 270° yaw) — full overlap closure
+ * - Upper ring:     12 targets at +42° pitch (30° yaw steps) — closes +38°→+74° gap
+ * - Horizon ring:   14 targets at  0° pitch (~25.71° yaw steps)
+ * - Lower ring:     12 targets at -42° pitch (30° yaw steps) — closes -38°→-74° gap
+ * - Nadir cap (-Y):  4 targets at -74° pitch (0°, 90°, 180°, 270° yaw) — full overlap closure
  */
 export const SPHERE_TARGETS: SphereTarget[] = (() => {
   const targets: SphereTarget[] = [];
   let index = 0;
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     targets.push({
       id: `z-${i}`,
       label: `Z0${i + 1}`,
       row: 'zenith',
-      yawDeg: i * 120,
-      pitchDeg: 78,
+      yawDeg: i * 90,
+      pitchDeg: 74,
       index: index++,
     });
   }
@@ -91,7 +91,7 @@ export const SPHERE_TARGETS: SphereTarget[] = (() => {
       label: `U${String(i + 1).padStart(2, '0')}`,
       row: 'upper',
       yawDeg: i * 30,
-      pitchDeg: 38,
+      pitchDeg: 42,
       index: index++,
     });
   }
@@ -113,18 +113,18 @@ export const SPHERE_TARGETS: SphereTarget[] = (() => {
       label: `L${String(i + 1).padStart(2, '0')}`,
       row: 'lower',
       yawDeg: i * 30,
-      pitchDeg: -38,
+      pitchDeg: -42,
       index: index++,
     });
   }
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     targets.push({
       id: `n-${i}`,
       label: `N0${i + 1}`,
       row: 'nadir',
-      yawDeg: i * 120,
-      pitchDeg: -78,
+      yawDeg: i * 90,
+      pitchDeg: -74,
       index: index++,
     });
   }
@@ -143,7 +143,7 @@ export const HORIZON_TARGET_IDS = SPHERE_TARGETS.filter((t) => t.row === 'horizo
 
 /**
  * Deterministic room-first capture sequence: Horizon (`h-0..h-13`), Upper (`u-0..u-11`),
- * Zenith (`z-0..z-2`), Lower (`l-0..l-11`), and Nadir (`n-0..n-2`).
+ * Zenith (`z-0..z-3`), Lower (`l-0..l-11`), and Nadir (`n-0..n-3`).
  */
 export const GUIDED_CAPTURE_SEQUENCE: SphereTarget[] = (() => {
   const rowOrder: SphereRow[] = ['horizon', 'upper', 'zenith', 'lower', 'nadir'];

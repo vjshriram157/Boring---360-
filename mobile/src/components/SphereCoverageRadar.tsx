@@ -24,7 +24,7 @@ const RADAR_RINGS: Record<string, number> = {
 
 /**
  * Compact 360° spherical coverage radar showing captured vs. remaining anchors
- * across all 44 targets (3 zenith +78°, 12 upper +38°, 14 horizon 0°, 12 lower -38°, 3 nadir -78°)
+ * across all 46 targets (4 zenith +74°, 12 upper +42°, 14 horizon 0°, 12 lower -42°, 4 nadir -74°)
  * plus a live camera heading cone calibrated for ~50° portrait HFOV.
  */
 export function SphereCoverageRadar({
@@ -63,7 +63,7 @@ export function SphereCoverageRadar({
           {/* Live camera FOV cone */}
           <Path d={wedgePath} fill="rgba(250, 204, 21, 0.22)" />
 
-          {/* 44 Spherical anchor dots (3 zenith +78°, 12 upper +38°, 14 horizon 0°, 12 lower -38°, 3 nadir -78°) */}
+          {/* 46 Spherical anchor dots (4 zenith +74°, 12 upper +42°, 14 horizon 0°, 12 lower -42°, 4 nadir -74°) */}
           {SPHERE_TARGETS.map((t) => {
             const radius = RADAR_RINGS[t.row] ?? 21.5;
             const angleRad = ((t.yawDeg - 90) * Math.PI) / 180;
@@ -93,7 +93,7 @@ export function SphereCoverageRadar({
         </Svg>
       </View>
 
-      {/* Tri-shot Nadir (-78° floor) status indicator */}
+      {/* Quad-shot Nadir (-74° floor) status indicator */}
       <View
         style={[
           styles.nadirTag,

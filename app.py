@@ -227,8 +227,12 @@ def _wrap_angle_deg(deg: float) -> float:
 def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | None:
     """
     Map Boring360 guided capture filenames (sphere_<targetId>.jpg) to Hugin priors (yaw, pitch, roll).
-    Matches the 44-frame portrait-FOV 3+12+14+12+3 layout (3 zenith +78° @ 0°/120°/240°,
-    12 upper +38° @ 30°, 14 horizon 0° @ 25.714°, 12 lower -38° @ 30°, 3 nadir -78° @ 0°/120°/240°).
+    Matches the 46-frame portrait-FOV 4+12+14+12+4 layout:
+      - 4 zenith  (z-0..3)  at +74° pitch, 0°/90°/180°/270° yaw
+      - 12 upper  (u-0..11) at +42° pitch, 30° yaw steps
+      - 14 horizon(h-0..13) at   0° pitch, ~25.714° yaw steps
+      - 12 lower  (l-0..11) at -42° pitch, 30° yaw steps
+      - 4 nadir   (n-0..3)  at -74° pitch, 0°/90°/180°/270° yaw
     Verified Hugin sign: +pitch tilts up, -pitch tilts down.
     """
     stem = Path(filename).stem.lower()
@@ -239,13 +243,13 @@ def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | Non
     if row == "h":
         return (_wrap_angle_deg(idx * (360.0 / 14.0)), 0.0, 0.0)
     if row == "u":
-        return (_wrap_angle_deg(idx * 30.0), 38.0, 0.0)
+        return (_wrap_angle_deg(idx * 30.0), 42.0, 0.0)
     if row == "l":
-        return (_wrap_angle_deg(idx * 30.0), -38.0, 0.0)
+        return (_wrap_angle_deg(idx * 30.0), -42.0, 0.0)
     if row == "z":
-        return (_wrap_angle_deg(idx * 120.0), 78.0, 0.0)
+        return (_wrap_angle_deg(idx * 90.0), 74.0, 0.0)
     if row == "n":
-        return (_wrap_angle_deg(idx * 120.0), -78.0, 0.0)
+        return (_wrap_angle_deg(idx * 90.0), -74.0, 0.0)
     return None
 
 
@@ -1919,31 +1923,20 @@ def stitch_with_hugin(
     except Exception as exc:
         logger.warning("Object-ownership masking skipped: %s", exc)
 
-    try:
-        align_overlaps_with_optical_flow(
-            remapped_tifs,
-            canvas_w=eff_canvas_w,
-            canvas_h=eff_canvas_h,
-            is_full_360=is_full_360,
-        )
-    except Exception as exc:
-        logger.warning("Optical-flow overlap alignment skipped: %s", exc)
+    # Optical-flow rubber-sheet warping is intentionally disabled: dense 2D pixel warping bends
+    # straight door frames, walls, and architectural lines into wavy curves on low-texture indoor
+    # surfaces. Rigid spherical geometry from sensor-prior-locked Hugin already aligns edges at
+    # sub-pixel accuracy; enblend's multi-band blending handles smooth exposure transitions.
+    logger.info("Optical-flow warping disabled — using rigid spherical geometry only.")
 
     seam_defect_mask: np.ndarray | None = None
-    try:
-        seam_defect_mask = compute_seam_defect_mask(
-            remapped_tifs,
-            canvas_w=eff_canvas_w,
-            canvas_h=eff_canvas_h,
-            is_full_360=is_full_360,
-        )
-    except Exception as exc:
-        logger.warning("Seam defect detection skipped: %s", exc)
+    # seam_defect_mask is intentionally left None here; void detection below drives LaMa inpainting
+    # only on true unmapped alpha-zero regions, not across walls/ceilings where blurring would occur.
 
     if callable(on_stage_update):
-        on_stage_update("Aligning floor & furniture edges...", 52)
+        on_stage_update("Blending seams & filling voids...", 52)
 
-    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then void + LaMa seam repair
+    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then void-only LaMa repair
     stitched_tif = job_dir / "stitched_enblend.tif"
     remapped_names = [p.name for p in remapped_tifs]
     enblend_cmd = [enblend, "--fine-mask", "--optimize", "--levels=29"]
@@ -1958,10 +1951,13 @@ def stitch_with_hugin(
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
         raise RuntimeError("enblend did not produce a valid stitched TIFF.")
 
+    # Pass seam_defect_mask=None so LaMa inpaints ONLY true alpha-zero unmapped void pixels
+    # (ceiling polar gaps, genuine unmapped regions), not broad seam bands across walls/ceilings
+    # which would cause blurry smooth patches on textured indoor surfaces.
     inpaint_tiny_pinholes(
         stitched_tif,
         output_path,
-        seam_defect_mask=seam_defect_mask,
+        seam_defect_mask=None,
         is_full_360=is_full_360,
     )
     stitched_tif.unlink(missing_ok=True)
