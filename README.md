@@ -6,26 +6,26 @@ Full-stack **360° equirectangular panorama capture, AI-assisted stitching, and 
 
 ## Key Capabilities
 
-### 1. Guided 34-Target Sphere Capture (`mobile/`)
-- **Google Camera-Style Triangular Pole Caps:** Captures **34 overlapping frames** (`3 + 9 + 10 + 9 + 3`):
+### 1. Guided 44-Target 3D Sphere Capture (`mobile/`)
+- **Portrait-FOV 44-Frame Grid (`~45%–50%` Overlap):** Captures **44 overlapping frames** (`3 + 12 + 14 + 12 + 3`) calibrated for portrait phone cameras (~50° HFOV):
   - **Zenith (`+78°`):** 3 evenly spaced shots at `0°`, `120°`, `240°` yaw (`z-0`, `z-1`, `z-2`) to close the ceiling without polar pinching.
-  - **Upper Ring (`+45°`):** 9 shots (`40°` yaw steps).
-  - **Horizon Ring (`0°`):** 10 shots (`36°` yaw steps).
-  - **Lower Ring (`-45°`):** 9 shots (`40°` yaw steps).
+  - **Upper Ring (`+38°`):** 12 shots (`30°` yaw steps).
+  - **Horizon Ring (`0°`):** 14 shots (`25.71°` yaw steps).
+  - **Lower Ring (`-38°`):** 12 shots (`30°` yaw steps).
   - **Nadir (`-78°`):** 3 evenly spaced shots at `0°`, `120°`, `240°` yaw (`n-0`, `n-1`, `n-2`) to close the floor cleanly.
-- **3-Axis Alignment & Blur Guard:** Hardware `DeviceMotion` + `Accelerometer` guidance, optical focus-lock pulse, Laplacian sharpness validation, and `SphereCoverageRadar` live mini-map (`FLR 0/3..3/3`).
+- **True 3D Cartesian (`X, Y, Z`) Projection & Ghost Strip:** Reconstructs a full 3D orthonormal camera basis from the device attitude quaternion/rotation matrix, projects world unit vectors via pinhole dot products (`fx`, `fy`), locks targets by true great-circle angular error (`acos(clamp(dot(forward, targetVec), -1, 1))`), and renders a toggleable 12%-width trailing-edge ghost overlap strip.
 - **Known-Pose Sensor Priors:** Records per-frame `yaw`, `pitch`, and `roll` degrees as a JSON `poses` array alongside uploaded images (gracefully omitted for manual gallery uploads).
 
 ### 2. AI-Assisted Hugin Stitching Pipeline (`app.py`, `modal_app.py`)
 1. **EXIF Normalization & Pose Seeding:** Normalizes orientation via `ImageOps.exif_transpose()`, runs `pto_gen`, and seeds `y`, `p`, `r` values onto each `i` image line in `project.pto` before `cpfind --multirow --celeste`.
 2. **Geometric & Vertical Alignment:** Runs `cpclean -n 1.5`, `autooptimiser -a -m -l -s`, `linefind` vertical plumb refinement, `pano_modify --projection=2 --fov=360x180 --center --straighten`, and `nona -m TIFF_m`.
-3. **YOLOv8n-seg Exclusive Object-Ownership Masking:** Segments foreground objects (`chairs`, `furniture`, `TVs`, `bottles`, `appliances`, etc.) across warped RGBA TIFFs, scores each frame's mask by completeness and border distance, keeps 100% of each object in the winning frame's alpha channel, and masks it out of overlapping loser frames (`~12px` dilated within winner bounds) before blending.
-4. **Enblend + Targeted LaMa Seam Healing:** Runs `enblend --fine-mask --optimize --levels=29` (with `-w` wrap-around on full 360° spheres), repairs `<6px` interior pinholes, and runs `SimpleLama` inpainting strictly on padded crops around high-gradient Voronoi seam disagreements (e.g., tall wall corners or ceiling fixtures) while leaving the rest of the room unaltered.
+3. **Wrap-Aware YOLOv8n-seg Object Ownership & DIS Optical Flow:** Matches foreground objects across `±180°` wrap boundaries, masks loser frames (`24px` wrapped dilation), and refines overlapping strips with dense `DISOpticalFlow` alignment before `enblend --fine-mask --optimize --levels=29`.
+4. **Void Detection + Targeted LaMa Healing:** Detects remaining unmapped black/transparent voids (`8px` dilated) and seam disagreements, running wrap-aware `SimpleLama` inpainting.
 5. **OpenCV & RealESRGAN Enhancement:** Automatically falls back to `cv2.Stitcher_PANORAMA` if Hugin fails, and enhances final output with `RealESRGAN_x2plus` (`4K` `4096×2048` or `2K` `2048×1024`).
 
-### 3. Interactive WebGL "Tiny Planet" & 360° Viewer (`PanoramaViewerModal.tsx` & `templates/index.html`)
-- Self-contained **WebGL generalized perspective / stereographic shader** inside the mobile viewer with smooth `requestAnimationFrame` transitions between **Normal 360°** equirectangular sphere navigation and a nadir-facing wide-FOV **Tiny Planet** ("Little Planet") projection.
-- Supports touch pan with inertia, pinch-to-zoom, `Motion` (gyroscope look-around), `Auto-Rotate`, `Reset View`, gallery export, and native share.
+### 3. Gallery-First Collection & Interactive WebGL "Tiny Planet" Viewer (`HomeScreen.tsx`, `PanoramaViewerModal.tsx`)
+- **Gallery-First Collection:** Saved 360° panoramas persist offline under `Paths.document/panoramas/` and `@boring360/saved_panoramas` only when explicitly saved via **Save to Gallery**.
+- **WebGL Viewer:** Supports **Tiny Planet** / **Normal 360°** smooth transitions, touch pan with inertia, pinch-to-zoom, `Motion` (gyroscope look-around), `Auto-Rotate`, `Reset View`, gallery export, and native share.
 - Also includes a Flask-served darkroom web workbench (`templates/index.html`) powered by Pannellum.
 
 ---
@@ -48,7 +48,7 @@ Boring360/
         ├── components/           # GuidedCaptureScreen, PanoramaViewerModal, SphereCoverageRadar, HomeScreen
         ├── config/firebase.ts    # Reads EXPO_PUBLIC_FIREBASE_* env vars (optional auth)
         ├── services/api.ts       # Chunked session + multipart upload client & poses payload builder
-        └── utils/sphereMath.ts   # 34-target spherical grid, 3-axis alignment & sharpness scoring
+        └── utils/sphereMath.ts   # 44-target spherical grid, 3D quaternion projection & sharpness scoring
 ```
 
 ---

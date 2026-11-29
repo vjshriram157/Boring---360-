@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   type LayoutChangeEvent,
   Modal,
   Pressable,
@@ -33,6 +34,7 @@ import type {
 } from '../types';
 import {
   angularDistanceDeg,
+  type CameraBasis,
   computeTargetGuidance,
   evaluateImageSharpness,
   evaluateTargetAlignment,
@@ -150,6 +152,7 @@ export function GuidedCaptureScreen({
   const [shutterFlash, setShutterFlash] = useState(false);
   const [guideVisible, setGuideVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [ghostStripEnabled, setGhostStripEnabled] = useState(true);
   const [focusMode, setFocusMode] = useState<FocusMode>('off');
   const [cameraZoom, setCameraZoom] = useState(0);
   const [isHoldingStable, setIsHoldingStable] = useState(false);
@@ -166,6 +169,7 @@ export function GuidedCaptureScreen({
 
   const refYawRef = useRef<number>(0);
   const referenceLockedRef = useRef<boolean>(false);
+  const latestBasisRef = useRef<CameraBasis>(DEFAULT_BASIS);
   const latestWorldYawRef = useRef<number>(0);
   const latestPitchRef = useRef<number>(0);
   const latestRollRef = useRef<number>(0);
@@ -375,15 +379,13 @@ export function GuidedCaptureScreen({
         lockReferenceYaw(latestWorldYawRef.current);
       }
 
-      // Mandatory pre-shutter bounds check: never allow capture if camera drifted outside box
+      // Mandatory pre-shutter 3D great-circle bounds check: never allow capture if drifted outside cone
       if (
         !target ||
         !isTargetStrictlyInsideBox(
           target,
-          latestWorldYawRef.current,
-          refYawRef.current,
-          latestPitchRef.current,
-          latestRollRef.current
+          latestBasisRef.current,
+          refYawRef.current
         )
       ) {
         isCapturingRef.current = false;
@@ -431,14 +433,12 @@ export function GuidedCaptureScreen({
           skipProcessing: false,
         });
         if (photo?.uri) {
-          // Re-verify inside-box bounds after shutter latency before accepting frame
+          // Re-verify 3D cone bounds after shutter latency before accepting frame
           if (
             !isTargetStrictlyInsideBox(
               target,
-              latestWorldYawRef.current,
-              refYawRef.current,
-              latestPitchRef.current,
-              latestRollRef.current
+              latestBasisRef.current,
+              refYawRef.current
             )
           ) {
             try {
@@ -590,6 +590,7 @@ export function GuidedCaptureScreen({
           prevForwardRef.current = basis.forward;
           prevMotionTsRef.current = now;
 
+          latestBasisRef.current = basis;
           latestWorldYawRef.current = basis.worldYawRad;
           latestPitchRef.current = basis.pitchDeg;
           latestRollRef.current = basis.rollDeg;
@@ -627,7 +628,6 @@ export function GuidedCaptureScreen({
                 closest.target,
                 basis,
                 effectiveRefYaw,
-                closest.angularErrorDeg,
                 angularVelRef.current
               )
             : null;
@@ -658,7 +658,6 @@ export function GuidedCaptureScreen({
                     closest.target,
                     basis,
                     effectiveRefYaw,
-                    closest.angularErrorDeg,
                     align
                   )
                 : null
@@ -903,6 +902,9 @@ export function GuidedCaptureScreen({
   const hasRightAdjacent = Boolean(adjacentEdges.rightId && capturedTargetIds.has(adjacentEdges.rightId));
   const isPolarTarget = nearestUncaptured ? Math.abs(nearestUncaptured.target.pitchDeg) >= 75 : false;
   const clampedVisualRoll = isPolarTarget ? 0 : Math.max(-45, Math.min(45, rollDeg));
+  const lastCapturedFrame = frames.length > 0 ? frames[frames.length - 1] : null;
+  const trailingSide: 'left' | 'right' =
+    guidanceDelta && guidanceDelta.yawDeltaDeg < -2 ? 'right' : 'left';
 
   return (
     <View style={styles.container} onLayout={handleLayout}>
@@ -916,6 +918,42 @@ export function GuidedCaptureScreen({
         animateShutter={false}
         onCameraReady={() => setCameraReady(true)}
       />
+
+      {/* Toggleable 12%-width Trailing Edge Ghost Strip from previous captured shot */}
+      {ghostStripEnabled &&
+      lastCapturedFrame &&
+      !isSphereComplete &&
+      viewport.width > 0 &&
+      viewport.height > 0 ? (
+        <View
+          style={[
+            styles.ghostStripContainer,
+            trailingSide === 'left' ? styles.ghostStripLeft : styles.ghostStripRight,
+          ]}
+          pointerEvents="none"
+        >
+          <Image
+            source={{ uri: lastCapturedFrame.uri }}
+            style={[
+              styles.ghostStripImage,
+              {
+                width: viewport.width,
+                height: viewport.height,
+                ...(trailingSide === 'left' ? { right: 0 } : { left: 0 }),
+              },
+            ]}
+            resizeMode="cover"
+          />
+          <View
+            style={[
+              styles.ghostStripLabelWrap,
+              trailingSide === 'left' ? { left: 6 } : { right: 6 },
+            ]}
+          >
+            <Text style={styles.ghostStripLabel}>PREV</Text>
+          </View>
+        </View>
+      ) : null}
 
       {/* Subtle Shutter Snap Frame */}
       {shutterFlash ? <View style={[StyleSheet.absoluteFill, styles.shutterFlash]} pointerEvents="none" /> : null}
@@ -1257,6 +1295,23 @@ export function GuidedCaptureScreen({
           ) : null}
 
           <Pressable
+            onPress={() => setGhostStripEnabled((prev) => !prev)}
+            style={({ pressed }) => [
+              styles.helpBtn,
+              ghostStripEnabled && styles.helpBtnActive,
+              pressed && styles.pressed,
+            ]}
+            accessibilityLabel={ghostStripEnabled ? 'Hide overlap ghost strip' : 'Show overlap ghost strip'}
+            accessibilityState={{ selected: ghostStripEnabled }}
+          >
+            <Ionicons
+              name="layers-outline"
+              size={16}
+              color={ghostStripEnabled ? colors.accentInk : colors.textPrimary}
+            />
+          </Pressable>
+
+          <Pressable
             onPress={() => setGuideVisible(true)}
             style={({ pressed }) => [styles.helpBtn, pressed && styles.pressed]}
             accessibilityLabel="Open Pro Capture Tips"
@@ -1289,7 +1344,7 @@ export function GuidedCaptureScreen({
         </View>
       ) : null}
 
-      {/* Clean Bottom 5-Row (3 - 9 - 10 - 9 - 3) Progress Matrix & Create CTA */}
+      {/* Clean Bottom 5-Row (3 - 12 - 14 - 12 - 3) Progress Matrix & Create CTA */}
       <View style={[styles.cleanBottomArea, { paddingBottom: Math.max(18, insets.bottom + 12) }]}>
         {motionSensorAvailable === false ? (
           <View style={styles.sensorWarnPill}>
@@ -1944,6 +1999,51 @@ const styles = StyleSheet.create({
     borderColor: colors.borderSubtle,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  helpBtnActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  ghostStripContainer: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: '12%',
+    overflow: 'hidden',
+    backgroundColor: 'rgba(9, 9, 11, 0.16)',
+  },
+  ghostStripLeft: {
+    left: 0,
+    borderRightWidth: 1.5,
+    borderRightColor: 'rgba(250, 204, 21, 0.58)',
+  },
+  ghostStripRight: {
+    right: 0,
+    borderLeftWidth: 1.5,
+    borderLeftColor: 'rgba(250, 204, 21, 0.58)',
+  },
+  ghostStripImage: {
+    position: 'absolute',
+    top: 0,
+    opacity: 0.34,
+  },
+  ghostStripLabelWrap: {
+    position: 'absolute',
+    top: '50%',
+    marginTop: -11,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 4,
+    backgroundColor: 'rgba(9, 9, 11, 0.72)',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.45)',
+  },
+  ghostStripLabel: {
+    color: colors.accent,
+    fontFamily: monoFont,
+    fontSize: 8.5,
+    fontWeight: '800',
+    letterSpacing: 0.6,
   },
   plumbReferenceLayer: {
     position: 'absolute',

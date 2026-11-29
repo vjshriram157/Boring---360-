@@ -1,13 +1,13 @@
 import type { SphereRow, SphereTarget } from '../types';
 
-export const CAMERA_HFOV_DEG = 65;
-export const CAMERA_VFOV_DEG = 50;
-export const TARGET_LOCK_THRESHOLD_DEG = 3.5;
-export const TARGET_ROLL_LOCK_THRESHOLD_DEG = 4.0;
-export const TARGET_POLE_LOCK_THRESHOLD_DEG = 7.0;
-export const TARGET_APPROACH_THRESHOLD_DEG = 18;
-export const TARGET_DWELL_MS = 850;
-export const TARGET_STABILITY_DEG_PER_SEC = 8;
+export const CAMERA_HFOV_DEG = 50;
+export const CAMERA_VFOV_DEG = 66;
+export const TARGET_LOCK_THRESHOLD_DEG = 3.8;
+export const TARGET_ROLL_LOCK_THRESHOLD_DEG = 4.5;
+export const TARGET_POLE_LOCK_THRESHOLD_DEG = 5.5;
+export const TARGET_APPROACH_THRESHOLD_DEG = 16;
+export const TARGET_DWELL_MS = 800;
+export const TARGET_STABILITY_DEG_PER_SEC = 8.5;
 export const TARGET_POLE_STABILITY_DEG_PER_SEC = 12;
 export const LINEAR_SHAKE_THRESHOLD_G = 0.045;
 
@@ -20,7 +20,21 @@ export interface Vec3 {
   z: number;
 }
 
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+/**
+ * Full 3D orthonormal camera basis in Y-up Cartesian world coordinates:
+ * - `+X`: right at yaw 0
+ * - `+Y`: vertical gravity axis (+Y = ceiling zenith, -Y = floor nadir)
+ * - `+Z`: forward at yaw 0
+ */
 export interface CameraBasis {
+  quaternion: Quat;
   right: Vec3;
   up: Vec3;
   forward: Vec3;
@@ -31,11 +45,14 @@ export interface CameraBasis {
 
 export interface ProjectedTarget {
   target: SphereTarget;
+  targetVec: Vec3;
   screenX: number;
   screenY: number;
   isInFront: boolean;
   isVisible: boolean;
   angularErrorDeg: number;
+  horizontalErrorDeg: number;
+  verticalErrorDeg: number;
   edgeAngleRad: number;
 }
 
@@ -46,12 +63,12 @@ export interface GuidanceDelta {
 }
 
 /**
- * Full 360° spherical target grid (34 anchors total, 3+9+10+9+3):
- * - Row 0 (Zenith): 3 triangular targets at +78° (0°, 120°, 240° yaw)
- * - Row 1 (Upper): 9 targets at +45° (40° yaw steps)
- * - Row 2 (Horizon): 10 targets at 0° (36° yaw steps)
- * - Row 3 (Lower): 9 targets at -45° (40° yaw steps)
- * - Row 4 (Nadir/Floor): 3 triangular targets at -78° (0°, 120°, 240° yaw)
+ * Dense 44-target portrait-FOV spherical grid (~45%–50% overlap at 50° HFOV, 3+12+14+12+3):
+ * - Zenith cap (+Y): 3 targets at +78° pitch (0°, 120°, 240° yaw)
+ * - Upper ring: 12 targets at +38° pitch (30° yaw steps)
+ * - Horizon ring: 14 targets at 0° pitch (~25.71° yaw steps)
+ * - Lower ring: 12 targets at -38° pitch (30° yaw steps)
+ * - Nadir cap (-Y): 3 targets at -78° pitch (0°, 120°, 240° yaw)
  */
 export const SPHERE_TARGETS: SphereTarget[] = (() => {
   const targets: SphereTarget[] = [];
@@ -68,35 +85,35 @@ export const SPHERE_TARGETS: SphereTarget[] = (() => {
     });
   }
 
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 12; i++) {
     targets.push({
       id: `u-${i}`,
       label: `U${String(i + 1).padStart(2, '0')}`,
       row: 'upper',
-      yawDeg: i * 40,
-      pitchDeg: 45,
+      yawDeg: i * 30,
+      pitchDeg: 38,
       index: index++,
     });
   }
 
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 14; i++) {
     targets.push({
       id: `h-${i}`,
       label: `H${String(i + 1).padStart(2, '0')}`,
       row: 'horizon',
-      yawDeg: i * 36,
+      yawDeg: (i * 360) / 14,
       pitchDeg: 0,
       index: index++,
     });
   }
 
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 12; i++) {
     targets.push({
       id: `l-${i}`,
       label: `L${String(i + 1).padStart(2, '0')}`,
       row: 'lower',
-      yawDeg: i * 40,
-      pitchDeg: -45,
+      yawDeg: i * 30,
+      pitchDeg: -38,
       index: index++,
     });
   }
@@ -125,8 +142,8 @@ export const SPHERE_ROW_GROUPS: Array<{ row: SphereRow; targets: SphereTarget[] 
 export const HORIZON_TARGET_IDS = SPHERE_TARGETS.filter((t) => t.row === 'horizon').map((t) => t.id);
 
 /**
- * Deterministic room-first capture sequence: starts straight ahead on Horizon (`h-0..h-9`),
- * moves to Upper (`u-0..u-8`), Zenith (`z-0`), Lower (`l-0..l-8`), and Nadir (`n-0`).
+ * Deterministic room-first capture sequence: Horizon (`h-0..h-13`), Upper (`u-0..u-11`),
+ * Zenith (`z-0..z-2`), Lower (`l-0..l-11`), and Nadir (`n-0..n-2`).
  */
 export const GUIDED_CAPTURE_SEQUENCE: SphereTarget[] = (() => {
   const rowOrder: SphereRow[] = ['horizon', 'upper', 'zenith', 'lower', 'nadir'];
@@ -160,7 +177,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function dot(a: Vec3, b: Vec3): number {
+export function dot(a: Vec3, b: Vec3): number {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
@@ -177,8 +194,23 @@ function normalize(v: Vec3): Vec3 {
   return { x: v.x / len, y: v.y / len, z: v.z / len };
 }
 
+function mulQuat(a: Quat, b: Quat): Quat {
+  return {
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  };
+}
+
+function normalizeQuat(q: Quat): Quat {
+  const norm = Math.hypot(q.x, q.y, q.z, q.w) || 1;
+  return { x: q.x / norm, y: q.y / norm, z: q.z / norm, w: q.w / norm };
+}
+
 export interface TargetAlignmentState {
   isPoleTarget: boolean;
+  angularErrorDeg: number;
   yawDiffDeg: number;
   pitchDiffDeg: number;
   rollDeg: number;
@@ -190,58 +222,70 @@ export interface TargetAlignmentState {
 }
 
 /**
- * Reconstruct the device-to-world orthonormal camera basis from Expo DeviceMotion
- * Z-X'-Y'' Euler angles (`alpha`, `beta`, `gamma` in radians).
+ * Reconstruct the device attitude quaternion (`q = qZ(alpha) * qX(beta) * qY(gamma)`)
+ * from Expo DeviceMotion (`alpha`, `beta`, `gamma` in radians) and extract the exact 3D
+ * orthonormal camera basis (`right`, `up`, `forward`) in Y-up Cartesian world coordinates
+ * (`+Y` = ceiling zenith, `-Y` = floor nadir) without Euler angle approximations.
  */
 export function getCameraBasis(alpha: number, beta: number, gamma: number): CameraBasis {
-  const ca = Math.cos(alpha);
-  const sa = Math.sin(alpha);
-  const cb = Math.cos(beta);
-  const sb = Math.sin(beta);
-  const cg = Math.cos(gamma);
-  const sg = Math.sin(gamma);
+  const ha = alpha * 0.5;
+  const hb = beta * 0.5;
+  const hg = gamma * 0.5;
 
-  const rx0 = cg;
-  const ry0 = sb * sg;
-  const rz0 = -cb * sg;
-  const right: Vec3 = {
-    x: ca * rx0 - sa * ry0,
-    y: sa * rx0 + ca * ry0,
-    z: rz0,
+  const qZ: Quat = { x: 0, y: 0, z: Math.sin(ha), w: Math.cos(ha) };
+  const qX: Quat = { x: Math.sin(hb), y: 0, z: 0, w: Math.cos(hb) };
+  const qY: Quat = { x: 0, y: Math.sin(hg), z: 0, w: Math.cos(hg) };
+  const quaternion = normalizeQuat(mulQuat(mulQuat(qZ, qX), qY));
+
+  const { x, y, z, w } = quaternion;
+  const xx = x * x;
+  const yy = y * y;
+  const zz = z * z;
+  const xy = x * y;
+  const xz = x * z;
+  const yz = y * z;
+  const xw = x * w;
+  const yw = y * w;
+  const zw = z * w;
+
+  // Device-to-Earth matrix columns in Earth (East, North, Up), remapped cleanly to
+  // Y-up Cartesian (x = East, y = GravityUp, z = North).
+  const right = normalize({
+    x: 1 - 2 * (yy + zz),
+    y: 2 * (xz - yw),
+    z: 2 * (xy + zw),
+  });
+
+  const up = normalize({
+    x: 2 * (xy - zw),
+    y: 2 * (yz + xw),
+    z: 1 - 2 * (xx + zz),
+  });
+
+  // Back camera points along -Z_device; re-orthogonalize against right × up
+  const rawForward: Vec3 = {
+    x: -2 * (xz + yw),
+    y: -(1 - 2 * (xx + yy)),
+    z: -2 * (yz - xw),
   };
+  const forward = normalize(rawForward);
 
-  const rx1 = 0;
-  const ry1 = cb;
-  const rz1 = sb;
-  const up: Vec3 = {
-    x: ca * rx1 - sa * ry1,
-    y: sa * rx1 + ca * ry1,
-    z: rz1,
-  };
+  const worldYawRad = Math.atan2(forward.x, forward.z);
+  const pitchDeg = Math.asin(clamp(forward.y, -1, 1)) * RAD_TO_DEG;
 
-  const rx2 = sg;
-  const ry2 = -sb * cg;
-  const rz2 = cb * cg;
-  const forward: Vec3 = {
-    x: -(ca * rx2 - sa * ry2),
-    y: -(sa * rx2 + ca * ry2),
-    z: -rz2,
-  };
-
-  const worldYawRad = Math.atan2(forward.x, forward.y);
-  const pitchDeg = Math.asin(clamp(forward.z, -1, 1)) * RAD_TO_DEG;
-
-  // Pitch-invariant sideways horizon roll relative to world-vertical plane
-  let rollDeg = Math.atan2(right.z, up.z) * RAD_TO_DEG;
-  const horizRight = { x: forward.y, y: -forward.x, z: 0 };
-  const horizLen = Math.hypot(horizRight.x, horizRight.y);
+  // Pitch-invariant sideways roll relative to the vertical (+Y) world meridian plane
+  let rollDeg = 0;
+  const horizRight = { x: forward.z, y: 0, z: -forward.x };
+  const horizLen = Math.hypot(horizRight.x, horizRight.z);
   if (horizLen > 0.08) {
-    const worldRight = { x: horizRight.x / horizLen, y: horizRight.y / horizLen, z: 0 };
-    const worldUp = normalize(cross(worldRight, forward));
+    const worldRight = { x: horizRight.x / horizLen, y: 0, z: horizRight.z / horizLen };
+    const worldUp = normalize(cross(forward, worldRight));
     rollDeg = Math.atan2(dot(up, worldRight), dot(up, worldUp)) * RAD_TO_DEG;
+  } else {
+    rollDeg = Math.atan2(right.y, up.y) * RAD_TO_DEG;
   }
 
-  return { right, up, forward, worldYawRad, pitchDeg, rollDeg };
+  return { quaternion, right, up, forward, worldYawRad, pitchDeg, rollDeg };
 }
 
 export function wrapAngleDeg(deg: number): number {
@@ -269,57 +313,93 @@ export function computeMagneticHeadingYawRad(
   const norm = Math.hypot(mag.x, mag.y, mag.z);
   if (norm < 15 || norm > 95) return null;
 
-  const worldX = mag.x * basis.right.x + mag.y * basis.up.x - mag.z * basis.forward.x;
-  const worldY = mag.x * basis.right.y + mag.y * basis.up.y - mag.z * basis.forward.y;
-  if (Math.hypot(worldX, worldY) < 8) return null;
+  const worldEast = mag.x * basis.right.x + mag.y * basis.up.x - mag.z * basis.forward.x;
+  const worldNorth = mag.x * basis.right.z + mag.y * basis.up.z - mag.z * basis.forward.z;
+  if (Math.hypot(worldEast, worldNorth) < 8) return null;
 
-  return Math.atan2(worldX, worldY);
+  return Math.atan2(worldEast, worldNorth);
 }
 
-/** Unit 3D Cartesian direction vector from yaw and pitch degrees. */
+/**
+ * Exact 3D unit vector on the Y-up world sphere:
+ * - `x = cos(pitch) * sin(yaw)`
+ * - `y = sin(pitch)` (`+Y` ceiling zenith, `-Y` floor nadir)
+ * - `z = cos(pitch) * cos(yaw)`
+ */
 export function sphericalDirectionFromYawPitch(yawDeg: number, pitchDeg: number): Vec3 {
   const yRad = yawDeg * DEG_TO_RAD;
   const pRad = pitchDeg * DEG_TO_RAD;
   const cosP = Math.cos(pRad);
   return {
     x: cosP * Math.sin(yRad),
-    y: cosP * Math.cos(yRad),
-    z: Math.sin(pRad),
+    y: Math.sin(pRad),
+    z: cosP * Math.cos(yRad),
+  };
+}
+
+/** Extract camera-space directional offsets and true great-circle angular error for a target. */
+export function computeTargetVectorMetrics(
+  target: SphereTarget,
+  basis: CameraBasis,
+  referenceYawRad: number
+): {
+  targetVec: Vec3;
+  xCam: number;
+  yCam: number;
+  zCam: number;
+  angularErrorDeg: number;
+  horizontalErrorDeg: number;
+  verticalErrorDeg: number;
+} {
+  const targetVec = sphericalDirectionFromYawPitch(
+    referenceYawRad * RAD_TO_DEG + target.yawDeg,
+    target.pitchDeg
+  );
+  const xCam = dot(targetVec, basis.right);
+  const yCam = dot(targetVec, basis.up);
+  const zCam = dot(targetVec, basis.forward);
+
+  const angularErrorDeg = Math.acos(clamp(zCam, -1, 1)) * RAD_TO_DEG;
+  const horizontalErrorDeg = Math.atan2(xCam, zCam) * RAD_TO_DEG;
+  const verticalErrorDeg = Math.atan2(yCam, Math.hypot(xCam, Math.max(0, zCam))) * RAD_TO_DEG;
+
+  return {
+    targetVec,
+    xCam,
+    yCam,
+    zCam,
+    angularErrorDeg,
+    horizontalErrorDeg,
+    verticalErrorDeg,
   };
 }
 
 /**
- * Mandatory pre-shutter bounds check: ensures the camera orientation is strictly
- * inside the active target box limits before or at the instant shutter fires.
+ * Mandatory pre-shutter 3D great-circle bounds check: ensures camera forward vector
+ * (`acos(clamp(dot(forward, targetVec), -1, 1))`) and ring roll lie strictly inside the
+ * target acceptance cone before and at the instant shutter fires.
  */
 export function isTargetStrictlyInsideBox(
   target: SphereTarget,
-  currentWorldYawRad: number,
-  referenceYawRad: number,
-  currentPitchDeg: number,
-  currentRollDeg: number
+  basis: CameraBasis,
+  referenceYawRad: number
 ): boolean {
-  const yawDiff = wrapAngleDeg(
-    referenceYawRad * RAD_TO_DEG + target.yawDeg - currentWorldYawRad * RAD_TO_DEG
-  );
-  const pitchDiff = target.pitchDeg - currentPitchDeg;
+  const { angularErrorDeg } = computeTargetVectorMetrics(target, basis, referenceYawRad);
+  const isPoleTarget = Math.abs(target.pitchDeg) >= 70;
 
-  if (Math.abs(target.pitchDeg) >= 70) {
-    // 3-shot triangular pole anchors (±78° pitch, 0°/120°/240° yaw): scale yaw tolerance by 1/cos(78°) ≈ 4.8x
-    return Math.abs(yawDiff) <= 18.0 && Math.abs(pitchDiff) <= 5.5;
+  if (isPoleTarget) {
+    return angularErrorDeg <= TARGET_POLE_LOCK_THRESHOLD_DEG;
   }
 
   return (
-    Math.abs(yawDiff) <= TARGET_LOCK_THRESHOLD_DEG &&
-    Math.abs(pitchDiff) <= TARGET_LOCK_THRESHOLD_DEG &&
-    Math.abs(currentRollDeg) <= TARGET_ROLL_LOCK_THRESHOLD_DEG
+    angularErrorDeg <= TARGET_LOCK_THRESHOLD_DEG &&
+    Math.abs(basis.rollDeg) <= TARGET_ROLL_LOCK_THRESHOLD_DEG
   );
 }
 
 /**
- * Prevent duplicate overlapping captures caused by gyro drift:
- * blocks any shot whose true 3D angular distance to an existing captured frame is below
- * 16° (3-shot ±78° pole targets, which sit ~20.75° apart at 0°/120°/240°) or 30° (horizon / cross-ring).
+ * Prevent duplicate overlapping captures while permitting the dense 44-target portrait-FOV grid
+ * (`25.71°` horizon steps, `23.54°` great-circle steps on ±38° rings, `20.75°` on ±78° pole caps).
  */
 export function isFrameTooCloseToCaptured(
   candidateYawDeg: number,
@@ -337,20 +417,20 @@ export function isFrameTooCloseToCaptured(
     const angularSep = angularDistanceDeg(candVec, prevVec);
 
     if (isPolarTarget) {
-      if (angularSep < 16) return true;
+      if (angularSep < 14) return true;
       continue;
     }
 
     const sameElevatedRing =
-      Math.abs(candidatePitchDeg) >= 30 &&
-      Math.abs(frame.angles.pitch) >= 30 &&
+      Math.abs(candidatePitchDeg) >= 28 &&
+      Math.abs(frame.angles.pitch) >= 28 &&
       candidatePitchDeg * frame.angles.pitch > 0 &&
       Boolean(candidateTargetId && frame.targetId && candidateTargetId !== frame.targetId);
 
     if (sameElevatedRing) {
       const yawSep = Math.abs(wrapAngleDeg(candidateYawDeg - frame.angles.yaw));
-      if (yawSep < 30 || angularSep < 24.5) return true;
-    } else if (angularSep < 30) {
+      if (yawSep < 20 || angularSep < 16) return true;
+    } else if (angularSep < 17) {
       return true;
     }
   }
@@ -358,25 +438,23 @@ export function isFrameTooCloseToCaptured(
 }
 
 /**
- * Evaluate strict 3-axis alignment (yaw, pitch, roll) and angular velocity stability.
- * Ring targets require |yawDiff|<=3.5°, |pitchDiff|<=3.5°, |roll|<=4.0°, speed<=8°/s.
- * 3-shot pole targets (±78° pitch, 0°/120°/240° yaw) exempt gimbal roll and lock within 5.5° pitch / 18° yaw.
+ * Evaluate strict 3D great-circle target alignment, roll leveling, and angular velocity stability.
+ * Ring targets lock cleanly by true great-circle error (`<= 3.8°`), roll (`<= 4.5°`), and speed
+ * (`<= 8.5°/s`); pole cap targets lock solely by 3D great-circle vector error (`<= 5.5°`) with zero
+ * Euler yaw gimbal singularity.
  */
 export function evaluateTargetAlignment(
   target: SphereTarget,
   basis: CameraBasis,
   referenceYawRad: number,
-  _angularErrorDeg: number,
-  angularVelDegPerSec: number
+  angularVelDegPerSec: number,
+  precomputedMetrics?: ReturnType<typeof computeTargetVectorMetrics>
 ): TargetAlignmentState {
   const isPoleTarget = Math.abs(target.pitchDeg) >= 70;
-  const currentYawDeg = basis.worldYawRad * RAD_TO_DEG;
-  const targetYawDeg = referenceYawRad * RAD_TO_DEG + target.yawDeg;
-  const yawDiffDeg = wrapAngleDeg(targetYawDeg - currentYawDeg);
-  const pitchDiffDeg = target.pitchDeg - basis.pitchDeg;
+  const metrics = precomputedMetrics ?? computeTargetVectorMetrics(target, basis, referenceYawRad);
 
   if (isPoleTarget) {
-    const isPositionAligned = Math.abs(yawDiffDeg) <= 18.0 && Math.abs(pitchDiffDeg) <= 5.5;
+    const isPositionAligned = metrics.angularErrorDeg <= TARGET_POLE_LOCK_THRESHOLD_DEG;
     const isLevelAligned = true;
     const isSteady = angularVelDegPerSec <= TARGET_POLE_STABILITY_DEG_PER_SEC;
     const is3AxisAligned = isPositionAligned;
@@ -384,8 +462,9 @@ export function evaluateTargetAlignment(
 
     return {
       isPoleTarget: true,
-      yawDiffDeg,
-      pitchDiffDeg,
+      angularErrorDeg: metrics.angularErrorDeg,
+      yawDiffDeg: metrics.horizontalErrorDeg,
+      pitchDiffDeg: metrics.verticalErrorDeg,
       rollDeg: 0,
       isPositionAligned,
       isLevelAligned,
@@ -395,10 +474,7 @@ export function evaluateTargetAlignment(
     };
   }
 
-  const isPositionAligned =
-    Math.abs(yawDiffDeg) <= TARGET_LOCK_THRESHOLD_DEG &&
-    Math.abs(pitchDiffDeg) <= TARGET_LOCK_THRESHOLD_DEG;
-
+  const isPositionAligned = metrics.angularErrorDeg <= TARGET_LOCK_THRESHOLD_DEG;
   const isLevelAligned = Math.abs(basis.rollDeg) <= TARGET_ROLL_LOCK_THRESHOLD_DEG;
   const isSteady = angularVelDegPerSec <= TARGET_STABILITY_DEG_PER_SEC;
   const is3AxisAligned = isPositionAligned && isLevelAligned;
@@ -406,8 +482,9 @@ export function evaluateTargetAlignment(
 
   return {
     isPoleTarget: false,
-    yawDiffDeg,
-    pitchDiffDeg,
+    angularErrorDeg: metrics.angularErrorDeg,
+    yawDiffDeg: metrics.horizontalErrorDeg,
+    pitchDiffDeg: metrics.verticalErrorDeg,
     rollDeg: basis.rollDeg,
     isPositionAligned,
     isLevelAligned,
@@ -417,12 +494,16 @@ export function evaluateTargetAlignment(
   };
 }
 
-/** Compute angular separation in degrees between two camera forward vectors. */
+/** Compute true great-circle angular separation (degrees) between two 3D unit vectors. */
 export function angularDistanceDeg(a: Vec3, b: Vec3): number {
   return Math.acos(clamp(dot(a, b), -1, 1)) * RAD_TO_DEG;
 }
 
-/** Project a spherical target onto 2D viewport coordinates using rectilinear perspective. */
+/**
+ * Project a 3D spherical target onto 2D viewfinder coordinates via orthonormal camera dot products
+ * (`xCam = dot(targetVec, right)`, `yCam = dot(targetVec, up)`, `zCam = dot(targetVec, forward)`)
+ * and pinhole FOV scaling (`fx`, `fy`), returning true great-circle angular error.
+ */
 export function projectTargetToScreen(
   target: SphereTarget,
   basis: CameraBasis,
@@ -430,34 +511,33 @@ export function projectTargetToScreen(
   viewportWidth: number,
   viewportHeight: number,
   hfovDeg: number = CAMERA_HFOV_DEG,
-  vfovDeg: number = CAMERA_VFOV_DEG
+  vfovDeg?: number
 ): ProjectedTarget {
-  const worldYaw = referenceYawRad + target.yawDeg * DEG_TO_RAD;
-  const pitchRad = target.pitchDeg * DEG_TO_RAD;
-  const cosPitch = Math.cos(pitchRad);
+  const {
+    targetVec,
+    xCam,
+    yCam,
+    zCam,
+    angularErrorDeg,
+    horizontalErrorDeg,
+    verticalErrorDeg,
+  } = computeTargetVectorMetrics(target, basis, referenceYawRad);
 
-  const worldVec: Vec3 = {
-    x: cosPitch * Math.sin(worldYaw),
-    y: cosPitch * Math.cos(worldYaw),
-    z: Math.sin(pitchRad),
-  };
-
-  const xCam = dot(worldVec, basis.right);
-  const yCam = dot(worldVec, basis.up);
-  const zCam = dot(worldVec, basis.forward);
-
-  const angularErrorDeg = Math.acos(clamp(zCam, -1, 1)) * RAD_TO_DEG;
   const isInFront = zCam > 0.08;
-
   const tanHalfH = Math.tan((hfovDeg * 0.5) * DEG_TO_RAD);
-  const tanHalfV = Math.tan((vfovDeg * 0.5) * DEG_TO_RAD);
+  const fx = (viewportWidth * 0.5) / tanHalfH;
+  // Default fy matches fx (isotropic square sensor pixels) unless explicit vfovDeg is supplied
+  const fy =
+    typeof vfovDeg === 'number' && vfovDeg > 0
+      ? (viewportHeight * 0.5) / Math.tan((vfovDeg * 0.5) * DEG_TO_RAD)
+      : fx;
 
   let screenX = viewportWidth * 0.5;
   let screenY = viewportHeight * 0.5;
 
   if (isInFront) {
-    screenX = viewportWidth * 0.5 + (xCam / zCam / tanHalfH) * (viewportWidth * 0.5);
-    screenY = viewportHeight * 0.5 - (yCam / zCam / tanHalfV) * (viewportHeight * 0.5);
+    screenX = viewportWidth * 0.5 + fx * (xCam / zCam);
+    screenY = viewportHeight * 0.5 - fy * (yCam / zCam);
   } else {
     const dirLen = Math.hypot(xCam, yCam) || 1;
     screenX = viewportWidth * 0.5 + (xCam / dirLen) * viewportWidth;
@@ -476,25 +556,26 @@ export function projectTargetToScreen(
 
   return {
     target,
+    targetVec,
     screenX,
     screenY,
     isInFront,
     isVisible,
     angularErrorDeg,
+    horizontalErrorDeg,
+    verticalErrorDeg,
     edgeAngleRad,
   };
 }
 
-/** Compute crisp directional yaw/pitch delta readout toward a spherical target. */
+/** Compute crisp directional camera-plane guidance readout toward a 3D spherical target. */
 export function computeTargetGuidance(
   target: SphereTarget,
   basis: CameraBasis,
   referenceYawRad: number,
-  angularErrorDeg: number,
   alignment?: TargetAlignmentState
 ): GuidanceDelta {
-  const state =
-    alignment ?? evaluateTargetAlignment(target, basis, referenceYawRad, angularErrorDeg, 0);
+  const state = alignment ?? evaluateTargetAlignment(target, basis, referenceYawRad, 0);
 
   if (state.isPoleTarget) {
     if (state.isPositionAligned) {
@@ -506,17 +587,13 @@ export function computeTargetGuidance(
     }
 
     const parts: string[] = [];
-    if (Math.abs(state.yawDiffDeg) >= 12) {
+    if (Math.abs(state.yawDiffDeg) >= 4.5) {
       const dir = state.yawDiffDeg > 0 ? 'RIGHT' : 'LEFT';
-      parts.push(`TURN ${dir} ${Math.round(Math.abs(state.yawDiffDeg))}°`);
+      parts.push(`PAN ${dir} ${Math.round(Math.abs(state.yawDiffDeg))}°`);
     }
-    if (Math.abs(state.pitchDiffDeg) >= 4) {
-      const isZenith = target.pitchDeg > 0;
-      parts.push(
-        isZenith
-          ? `TILT UP ${Math.round(Math.abs(state.pitchDiffDeg))}°`
-          : `TILT DOWN ${Math.round(Math.abs(state.pitchDiffDeg))}°`
-      );
+    if (Math.abs(state.pitchDiffDeg) >= 3.5) {
+      const dir = state.pitchDiffDeg > 0 ? 'UP' : 'DOWN';
+      parts.push(`TILT ${dir} ${Math.round(Math.abs(state.pitchDiffDeg))}°`);
     }
     return {
       yawDeltaDeg: state.yawDiffDeg,
@@ -548,11 +625,11 @@ export function computeTargetGuidance(
   }
 
   const parts: string[] = [];
-  if (Math.abs(state.yawDiffDeg) >= 3.5) {
+  if (Math.abs(state.yawDiffDeg) >= 3.0) {
     const dir = state.yawDiffDeg > 0 ? 'RIGHT' : 'LEFT';
     parts.push(`TURN ${dir} ${Math.round(Math.abs(state.yawDiffDeg))}°`);
   }
-  if (Math.abs(state.pitchDiffDeg) >= 3.5) {
+  if (Math.abs(state.pitchDiffDeg) >= 3.0) {
     const dir = state.pitchDiffDeg > 0 ? 'UP' : 'DOWN';
     parts.push(`TILT ${dir} ${Math.round(Math.abs(state.pitchDiffDeg))}°`);
   }
@@ -639,8 +716,6 @@ export function evaluateImageSharpness(
   const score = rawLapVariance * brightnessGain * brightnessGain;
   const contrastRatio = (rawLapVariance / Math.max(12, lumVariance)) * 100;
 
-  // Smooth painted ceilings and blank walls have gentle light gradients without textured edges;
-  // allow low-texture surfaces on first crisp capture while catching motion-blurred scenes.
   const isLowTextureSurface = lumVariance < 85;
   const isSharp = isLowTextureSurface
     ? score >= 1.2 || contrastRatio >= 0.8

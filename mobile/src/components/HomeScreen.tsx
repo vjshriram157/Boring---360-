@@ -197,7 +197,7 @@ export function HomeScreen({
             </View>
             <Text style={styles.emptyTitle}>No saved panoramas yet</Text>
             <Text style={styles.emptyBody}>
-              Capture a 34-frame sphere or import photos to stitch. When you tap{' '}
+              Capture a 44-frame sphere or import photos to stitch. When you tap{' '}
               <Text style={styles.emptyHighlight}>Save to Gallery</Text> in the 360° viewer, your panorama will appear here offline.
             </Text>
             <Pressable
@@ -210,7 +210,7 @@ export function HomeScreen({
               ]}
             >
               <Ionicons name="aperture-outline" size={18} color="#09090B" />
-              <Text style={styles.emptyCaptureBtnText}>Start 34-Frame Capture</Text>
+              <Text style={styles.emptyCaptureBtnText}>Start 44-Frame Capture</Text>
             </Pressable>
           </View>
         ) : (
@@ -289,7 +289,7 @@ export function HomeScreen({
           accessibilityLabel="Capture new 360 panorama"
         >
           <Ionicons name="add" size={20} color="#09090B" />
-          <Text style={styles.captureFabText}>Capture New 360°</Text>
+          <Text style={styles.captureFabText}>Capture 360°</Text>
         </Pressable>
 
         <Pressable
