@@ -32,6 +32,7 @@ image = (
         "torchvision>=0.19.0",
         "ultralytics>=8.3.0",
         "onnxruntime>=1.19.0",
+        "google-genai>=1.0.0",
     )
     .run_commands(
         "pip install --no-deps simple-lama-inpainting fire",

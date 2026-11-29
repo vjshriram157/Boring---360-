@@ -542,6 +542,156 @@ def pad_equirectangular_canvas(
     return target_w, target_h, 360.0, 180.0
 
 
+def compute_preblend_unmapped_void_mask(
+    remapped_tifs: list[Path],
+    canvas_w: int,
+    canvas_h: int,
+    is_full_360: bool,
+    dilate_px: int = 10,
+) -> np.ndarray | None:
+    """
+    Compute the exact pre-blend alpha-union across all `nona`-warped RGBA TIFFs (`remapped*.tif`).
+    Any pixel where `union_alpha == 0` is an uncaptured ceiling/floor wedge or gap (even if
+    `enblend` later fills it with dark grey). Dilates by 10px for seamless SimpleLaMa synthesis.
+    """
+    if not remapped_tifs or canvas_w <= 0 or canvas_h <= 0:
+        return None
+    union_alpha = np.zeros((canvas_h, canvas_w), dtype=bool)
+    for tif_path in remapped_tifs:
+        rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
+        _paint_local_mask_onto_canvas(
+            union_alpha,
+            rgba[:, :, 3] > 0,
+            ox,
+            oy,
+            is_full_360,
+        )
+    unmapped_union_mask = ~union_alpha
+    if not np.any(unmapped_union_mask):
+        return None
+    dilated = _dilate_canvas_mask_wrapped(
+        unmapped_union_mask,
+        radius_px=max(1, dilate_px),
+        is_full_360=is_full_360,
+    )
+    return dilated.astype(np.uint8) * 255
+
+
+def polish_panorama_with_ai(
+    output_path: Path,
+    is_full_360: bool = True,
+) -> dict[str, Any]:
+    """
+    Run an automatic wrap-aware AI equirectangular seam-refinement pass using `google-genai`
+    (`gemini-2.5-flash-image` / `gemini-2.0-flash-exp-image-generation`) when `GEMINI_API_KEY`
+    is set in the environment. Pads horizontally by ±180° wrap context, edits, and crops back to
+    exact 2:1 equirectangular dimensions. Falls back cleanly on missing key or API failure.
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return {"ai_polish_applied": False, "ai_polish_reason": "GEMINI_API_KEY not configured"}
+
+    try:
+        import io
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        logger.warning("google-genai unavailable for AI seam polish (%s); skipping.", exc)
+        return {"ai_polish_applied": False, "ai_polish_reason": str(exc)}
+
+    try:
+        with Image.open(output_path) as pil_in:
+            rgb_img = pil_in.convert("RGB")
+        orig_w, orig_h = rgb_img.size
+        if orig_w < 64 or orig_h < 32:
+            return {"ai_polish_applied": False, "ai_polish_reason": "Image too small"}
+
+        np_rgb = np.array(rgb_img, dtype=np.uint8)
+        pad_w = max(64, orig_w // 8) if is_full_360 else 0
+        if pad_w > 0:
+            padded_np = np.concatenate([np_rgb[:, -pad_w:], np_rgb, np_rgb[:, :pad_w]], axis=1)
+        else:
+            padded_np = np_rgb
+
+        padded_pil = Image.fromarray(padded_np, mode="RGB")
+        send_pil = padded_pil
+        if padded_pil.width > 2048:
+            scale = 2048.0 / float(padded_pil.width)
+            send_pil = padded_pil.resize(
+                (2048, max(32, int(round(padded_pil.height * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+
+        prompt = (
+            "You are editing an equirectangular 360-degree panorama of an indoor room"
+            + (" with horizontal wrap-around padding on the left and right edges." if is_full_360 else ".")
+            + " Remove any remaining duplicate objects (such as twin or ghosted chairs, lamps, or furniture),"
+            " seamlessly blend any visible frame seam boundaries or ceiling/floor patches, and strictly preserve"
+            " the exact room geometry, perspective, lighting, colors, and fine details. Do not crop, zoom, or"
+            " alter the layout."
+        )
+
+        client = genai.Client(api_key=api_key)
+        polished_bytes: bytes | None = None
+        used_model: str | None = None
+        for model_name in ("gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[prompt, send_pil],
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                    ),
+                )
+                candidates = getattr(response, "candidates", None) or []
+                for cand in candidates:
+                    content = getattr(cand, "content", None)
+                    parts = getattr(content, "parts", None) or []
+                    for part in parts:
+                        inline_data = getattr(part, "inline_data", None)
+                        if inline_data and getattr(inline_data, "data", None):
+                            polished_bytes = bytes(inline_data.data)
+                            used_model = model_name
+                            break
+                    if polished_bytes:
+                        break
+                if polished_bytes:
+                    break
+            except Exception as model_exc:
+                logger.warning("AI seam polish model %s failed (%s).", model_name, model_exc)
+
+        if not polished_bytes:
+            return {"ai_polish_applied": False, "ai_polish_reason": "No image returned by Gemini"}
+
+        edited_pil = Image.open(io.BytesIO(polished_bytes)).convert("RGB")
+        target_padded_w = orig_w + 2 * pad_w
+        if edited_pil.size != (target_padded_w, orig_h):
+            edited_pil = edited_pil.resize((target_padded_w, orig_h), Image.Resampling.LANCZOS)
+
+        if pad_w > 0:
+            final_pil = edited_pil.crop((pad_w, 0, pad_w + orig_w, orig_h))
+        else:
+            final_pil = edited_pil
+
+        if is_full_360:
+            exact_h = max(2, orig_w // 2)
+            if final_pil.size != (orig_w, exact_h):
+                final_pil = final_pil.resize((orig_w, exact_h), Image.Resampling.LANCZOS)
+
+        final_pil.save(
+            str(output_path),
+            format="JPEG",
+            quality=FINAL_JPEG_QUALITY,
+            subsampling=0,
+            optimize=True,
+        )
+        logger.info("Wrap-aware AI seam polish applied via %s (%dx%d).", used_model, final_pil.width, final_pil.height)
+        return {"ai_polish_applied": True, "ai_polish_model": used_model}
+    except Exception as exc:
+        logger.warning("AI equirectangular seam polish failed (%s); keeping Hugin+LaMa+RealESRGAN output.", exc)
+        return {"ai_polish_applied": False, "ai_polish_reason": str(exc)}
+
+
 def apply_post_stitch_enhancement(
     output_path: Path,
     is_full_360: bool,
@@ -939,6 +1089,78 @@ def _dilate_canvas_mask_wrapped(
     return cv2.dilate(u8, kernel, iterations=1) > 0
 
 
+def _canvas_mask_centroid(
+    local_mask: np.ndarray,
+    ox: int,
+    oy: int,
+    eff_w: int,
+    is_full_360: bool,
+) -> tuple[float, float]:
+    """Compute wrap-aware `(cx, cy)` centroid on the equirectangular canvas."""
+    ys, xs = np.nonzero(local_mask)
+    if len(ys) == 0:
+        return (float(ox), float(oy))
+    cy = float(oy) + float(ys.mean())
+    if is_full_360 and eff_w > 0:
+        theta = (2.0 * math.pi) * (((xs.astype(np.float64) + float(ox)) % float(eff_w)) / float(eff_w))
+        ang = math.atan2(float(np.sin(theta).mean()), float(np.cos(theta).mean()))
+        if ang < 0.0:
+            ang += 2.0 * math.pi
+        cx = (ang / (2.0 * math.pi)) * float(eff_w)
+    else:
+        cx = float(ox) + float(xs.mean())
+    return (cx, cy)
+
+
+def _wrapped_centroid_distance(
+    cx1: float,
+    cy1: float,
+    cx2: float,
+    cy2: float,
+    eff_w: int,
+    is_full_360: bool,
+) -> float:
+    """Euclidean distance between two centroids with ±180° horizontal wrap-around."""
+    dx = abs(cx1 - cx2)
+    if is_full_360 and eff_w > 0:
+        dx = min(dx, float(eff_w) - dx)
+    dy = abs(cy1 - cy2)
+    return math.hypot(dx, dy)
+
+
+def _frame_spherical_distance_deg(
+    yaw1_deg: float,
+    pitch1_deg: float,
+    yaw2_deg: float,
+    pitch2_deg: float,
+) -> float:
+    """Great-circle angular distance in degrees between two (yaw, pitch) directions."""
+    y1, p1 = math.radians(yaw1_deg), math.radians(pitch1_deg)
+    y2, p2 = math.radians(yaw2_deg), math.radians(pitch2_deg)
+    cos_ang = (
+        math.sin(p1) * math.sin(p2)
+        + math.cos(p1) * math.cos(p2) * math.cos(y1 - y2)
+    )
+    cos_ang = max(-1.0, min(1.0, cos_ang))
+    return math.degrees(math.acos(cos_ang))
+
+
+def _feather_loser_alpha(
+    rgba: np.ndarray,
+    subtract_local: np.ndarray,
+    sigma: float = 12.0,
+) -> None:
+    """
+    Zero out `subtract_local` in `rgba[:, :, 3]` and apply a Gaussian-feathered alpha falloff
+    (sigma=12) outside the subtracted core so protected objects blend without hard box edges.
+    """
+    keep_mask = (~subtract_local).astype(np.float32) * 255.0
+    feathered = cv2.GaussianBlur(keep_mask, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    feathered[subtract_local] = 0.0
+    feathered_u8 = np.clip(feathered, 0.0, 255.0).astype(np.uint8)
+    rgba[:, :, 3] = np.minimum(rgba[:, :, 3], feathered_u8)
+
+
 def apply_exclusive_object_ownership_masks(
     remapped_tifs: list[Path],
     canvas_w: int,
@@ -947,10 +1169,11 @@ def apply_exclusive_object_ownership_masks(
 ) -> int:
     """
     Detect foreground objects across `nona`-warped RGBA TIFFs (`remapped*.tif`), score each
-    frame's object mask by completeness (valid area + distance from frame border), keep 100%
-    of each object in the single winning frame's alpha channel, and zero out overlapping
-    loser frames' alpha channels (wrap-aware ±180° matching and 24px dilation within winner
-    bounds) before optical-flow alignment and `enblend`.
+    frame's object mask by completeness (valid area + distance from frame border), deduplicate
+    same-class detections across overlapping frames (<= 75° apart) using BOTH wrapped IoU
+    (>= 0.08) and wrap-aware centroid proximity (<= max(180, W // 18) px), keep 100% of each
+    object in the single winning frame's alpha channel, and mask out overlapping/duplicate loser
+    regions with a Gaussian-feathered alpha falloff (sigma=12) before `enblend`.
     """
     if len(remapped_tifs) < 2:
         return 0
@@ -985,6 +1208,12 @@ def apply_exclusive_object_ownership_masks(
     eff_h = canvas_h if canvas_h > 0 else max_y
     if eff_w <= 0 or eff_h <= 0:
         return 0
+
+    for frame in frames:
+        center_x = (float(frame["ox"]) + 0.5 * float(frame["w"])) % float(eff_w)
+        center_y = max(0.0, min(float(eff_h), float(frame["oy"]) + 0.5 * float(frame["h"])))
+        frame["yaw_deg"] = (center_x / float(eff_w)) * 360.0 - 180.0
+        frame["pitch_deg"] = 90.0 - (center_y / float(eff_h)) * 180.0
 
     prep_inputs: list[dict[str, Any]] = []
     for f_idx, frame in enumerate(frames):
@@ -1070,6 +1299,9 @@ def apply_exclusive_object_ownership_masks(
                     * (1.0 + 0.08 * mean_dist)
                     * (1.0 if min_dist >= 4.0 else 0.45)
                 )
+                cx, cy = _canvas_mask_centroid(
+                    local_mask, frame["ox"], frame["oy"], eff_w, is_full_360
+                )
 
                 candidates.append(
                     {
@@ -1077,6 +1309,8 @@ def apply_exclusive_object_ownership_masks(
                         "cls_id": int(cls_ids[obj_idx]) if obj_idx < len(cls_ids) else -1,
                         "score": completeness_score,
                         "area": area,
+                        "cx": cx,
+                        "cy": cy,
                         "local_mask": local_mask,
                     }
                 )
@@ -1086,6 +1320,8 @@ def apply_exclusive_object_ownership_masks(
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     claimed_canvas = np.zeros((eff_h, eff_w), dtype=bool)
+    claimed_winners: list[dict[str, Any]] = []
+    max_centroid_dist = max(180, eff_w // 18)
     masked_losers = 0
     clusters_handled = 0
 
@@ -1106,7 +1342,57 @@ def apply_exclusive_object_ownership_masks(
             is_full_360,
         )
 
-        # Check wrap-aware IoU / intersection against already-claimed winners
+        # Check same-class duplicate against already-claimed winners (within 75° angular distance)
+        # using both wrapped IoU (>= 0.08) and wrap-aware centroid proximity (<= max(180, W // 18))
+        duplicate_of_winner = False
+        for prev in claimed_winners:
+            if prev["cls_id"] != cand["cls_id"] or cand["cls_id"] < 0:
+                continue
+            ang_dist = _frame_spherical_distance_deg(
+                win_frame["yaw_deg"],
+                win_frame["pitch_deg"],
+                prev["yaw_deg"],
+                prev["pitch_deg"],
+            )
+            if ang_dist > 75.0:
+                continue
+            inter_prev = int(np.count_nonzero(cand_canvas & prev["cand_canvas"]))
+            union_prev = int(np.count_nonzero(cand_canvas | prev["cand_canvas"]))
+            wrapped_iou = float(inter_prev) / float(max(1, union_prev))
+            centroid_dist = _wrapped_centroid_distance(
+                cand["cx"], cand["cy"], prev["cx"], prev["cy"], eff_w, is_full_360
+            )
+            if wrapped_iou >= 0.08 or centroid_dist <= float(max_centroid_dist):
+                duplicate_of_winner = True
+                break
+
+        if duplicate_of_winner:
+            if win_idx != prev["frame_idx"]:
+                # Zero out parallax-shifted duplicate object in this losing frame with feathered edge
+                dup_canvas = _dilate_canvas_mask_wrapped(
+                    cand_canvas, radius_px=16, is_full_360=is_full_360
+                )
+                dup_local = (
+                    _extract_canvas_slice(
+                        dup_canvas,
+                        win_frame["ox"],
+                        win_frame["oy"],
+                        win_frame["w"],
+                        win_frame["h"],
+                        is_full_360,
+                    )
+                    & win_frame["valid"]
+                )
+                if np.any(dup_local):
+                    remaining = int(np.count_nonzero(win_frame["valid"] & (~dup_local)))
+                    if remaining >= int(0.15 * max(1, win_frame["orig_valid_count"])):
+                        _feather_loser_alpha(win_frame["rgba"], dup_local, sigma=12.0)
+                        win_frame["valid"] &= ~dup_local
+                        win_frame["modified"] = True
+                        masked_losers += 1
+            continue
+
+        # Check wrap-aware intersection against already-claimed winners (any class)
         inter_area = int(np.count_nonzero(cand_canvas & claimed_canvas))
         overlap_ratio = float(inter_area) / float(max(1, cand["area"]))
         if overlap_ratio >= 0.22:
@@ -1127,6 +1413,17 @@ def apply_exclusive_object_ownership_masks(
         win_frame["rgba"][win_local, 3] = 255
         win_frame["valid"] |= win_local
         claimed_canvas |= winner_canvas
+        claimed_winners.append(
+            {
+                "frame_idx": win_idx,
+                "cls_id": cand["cls_id"],
+                "cx": cand["cx"],
+                "cy": cand["cy"],
+                "yaw_deg": win_frame["yaw_deg"],
+                "pitch_deg": win_frame["pitch_deg"],
+                "cand_canvas": cand_canvas,
+            }
+        )
 
         did_mask_any = False
         for lose_idx, lose_frame in enumerate(frames):
@@ -1150,7 +1447,7 @@ def apply_exclusive_object_ownership_masks(
             if remaining < int(0.15 * max(1, lose_frame["orig_valid_count"])):
                 continue
 
-            lose_frame["rgba"][subtract_local, 3] = 0
+            _feather_loser_alpha(lose_frame["rgba"], subtract_local, sigma=12.0)
             lose_frame["valid"] &= ~subtract_local
             lose_frame["modified"] = True
             did_mask_any = True
@@ -1165,10 +1462,11 @@ def apply_exclusive_object_ownership_masks(
 
     if clusters_handled > 0:
         logger.info(
-            "Object ownership masking (24px wrap-aware): preserved %d foreground object(s); masked %d overlapping loser region(s).",
+            "Object ownership masking (24px wrap-aware, centroid dedup, sigma=12 feather): preserved %d foreground object(s); masked %d overlapping loser region(s).",
             clusters_handled,
             masked_losers,
         )
+    return clusters_handled
     return clusters_handled
 
 
@@ -1923,15 +2221,19 @@ def stitch_with_hugin(
     except Exception as exc:
         logger.warning("Object-ownership masking skipped: %s", exc)
 
-    # Optical-flow rubber-sheet warping is intentionally disabled: dense 2D pixel warping bends
-    # straight door frames, walls, and architectural lines into wavy curves on low-texture indoor
-    # surfaces. Rigid spherical geometry from sensor-prior-locked Hugin already aligns edges at
-    # sub-pixel accuracy; enblend's multi-band blending handles smooth exposure transitions.
-    logger.info("Optical-flow warping disabled — using rigid spherical geometry only.")
-
-    seam_defect_mask: np.ndarray | None = None
-    # seam_defect_mask is intentionally left None here; void detection below drives LaMa inpainting
-    # only on true unmapped alpha-zero regions, not across walls/ceilings where blurring would occur.
+    # Compute exact pre-blend alpha-union void mask (union_alpha == 0) across all remapped TIFFs
+    # before running enblend so every uncaptured ceiling/floor wedge is healed by SimpleLaMa.
+    preblend_void_mask: np.ndarray | None = None
+    try:
+        preblend_void_mask = compute_preblend_unmapped_void_mask(
+            remapped_tifs,
+            canvas_w=eff_canvas_w,
+            canvas_h=eff_canvas_h,
+            is_full_360=is_full_360,
+            dilate_px=10,
+        )
+    except Exception as exc:
+        logger.warning("Pre-blend alpha-union void mask computation skipped: %s", exc)
 
     if callable(on_stage_update):
         on_stage_update("Blending seams & filling voids...", 52)
@@ -1951,13 +2253,12 @@ def stitch_with_hugin(
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
         raise RuntimeError("enblend did not produce a valid stitched TIFF.")
 
-    # Pass seam_defect_mask=None so LaMa inpaints ONLY true alpha-zero unmapped void pixels
-    # (ceiling polar gaps, genuine unmapped regions), not broad seam bands across walls/ceilings
-    # which would cause blurry smooth patches on textured indoor surfaces.
+    # Pass preblend_void_mask so LaMa inpaints ONLY true uncaptured alpha-zero voids (ceiling/floor
+    # wedges), never broad seam bands across walls/ceilings.
     inpaint_tiny_pinholes(
         stitched_tif,
         output_path,
-        seam_defect_mask=None,
+        seam_defect_mask=preblend_void_mask,
         is_full_360=is_full_360,
     )
     stitched_tif.unlink(missing_ok=True)
@@ -2118,6 +2419,7 @@ def _run_stitch_job(
     output_filename: str,
     output_path: Path,
     ai_quality: str = "4k",
+    enhance: bool = True,
 ) -> None:
     try:
         _update_stitch_job(
@@ -2184,6 +2486,9 @@ def _run_stitch_job(
             height=height,
             ai_quality=ai_quality,
         )
+        if enhance:
+            polish_meta = polish_panorama_with_ai(output_path, is_full_360=is_full_360)
+            ai_meta.update(polish_meta)
 
         result_payload: dict[str, Any] = {
             "job_id": job_id,
