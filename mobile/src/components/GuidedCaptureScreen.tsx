@@ -34,6 +34,7 @@ import type {
 } from '../types';
 import {
   angularDistanceDeg,
+  attenuateRollAtHighPitch,
   type CameraBasis,
   computeTargetGuidance,
   evaluateImageSharpness,
@@ -194,7 +195,9 @@ export function GuidedCaptureScreen({
   const stitchActiveRef = useRef(false);
   const isCapturingRef = useRef(false);
   const holdTargetIdRef = useRef<string | null>(null);
-  const holdStartMsRef = useRef<number | null>(null);
+  const holdAccumulatedMsRef = useRef<number>(0);
+  const holdLastTickMsRef = useRef<number | null>(null);
+  const holdDriftStartMsRef = useRef<number | null>(null);
   const cooldownUntilRef = useRef<number>(0);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -372,7 +375,9 @@ export function GuidedCaptureScreen({
 
       isCapturingRef.current = true;
       holdTargetIdRef.current = null;
-      holdStartMsRef.current = null;
+      holdAccumulatedMsRef.current = 0;
+      holdLastTickMsRef.current = null;
+      holdDriftStartMsRef.current = null;
       setHoldProgress(0);
 
       if (!referenceLockedRef.current) {
@@ -400,7 +405,7 @@ export function GuidedCaptureScreen({
 
       const relYaw = wrapAngleDeg((latestWorldYawRef.current - refYawRef.current) * RAD_TO_DEG);
       const livePitch = Math.round(latestPitchRef.current * 10) / 10;
-      const isPolar = Math.abs(target.pitchDeg) >= 75;
+      const isPolar = Math.abs(target.pitchDeg) >= 70;
 
       // Minimum spherical separation guard: prevent duplicate overlapping captures
       if (
@@ -426,12 +431,22 @@ export function GuidedCaptureScreen({
 
       let shouldUnlockFocus = true;
       const targetKey = target.id;
+      let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
       try {
-        const photo = await cameraRef.current.takePictureAsync({
-          quality: 0.92,
-          exif: true,
-          skipProcessing: false,
-        });
+        const photo = await Promise.race([
+          cameraRef.current.takePictureAsync({
+            quality: 0.92,
+            exif: true,
+            skipProcessing: true,
+          }),
+          new Promise<null>((resolve) => {
+            captureTimeoutId = setTimeout(() => resolve(null), 1500);
+          }),
+        ]);
+        if (captureTimeoutId) {
+          clearTimeout(captureTimeoutId);
+          captureTimeoutId = null;
+        }
         if (photo?.uri) {
           // Re-verify 3D cone bounds after shutter latency before accepting frame
           if (
@@ -470,7 +485,9 @@ export function GuidedCaptureScreen({
               shouldUnlockFocus = false;
               Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
               holdTargetIdRef.current = null;
-              holdStartMsRef.current = null;
+              holdAccumulatedMsRef.current = 0;
+              holdLastTickMsRef.current = null;
+              holdDriftStartMsRef.current = null;
               setHoldProgress(0);
               setIsHoldingStable(false);
               cooldownUntilRef.current = Date.now() + 750;
@@ -507,6 +524,9 @@ export function GuidedCaptureScreen({
       } catch {
         // Keep capture loop resilient if a frame fails transiently
       } finally {
+        if (captureTimeoutId) {
+          clearTimeout(captureTimeoutId);
+        }
         if (shouldUnlockFocus) {
           cooldownUntilRef.current = Date.now() + 450;
           clearFocusPulseTimer();
@@ -635,10 +655,12 @@ export function GuidedCaptureScreen({
           setAlignmentState(align);
 
           const isLinearSteady = linearShakeRef.current <= LINEAR_SHAKE_THRESHOLD_G;
+          const isInsideBoxNow = Boolean(
+            closest && isTargetStrictlyInsideBox(closest.target, basis, effectiveRefYaw)
+          );
           const isAlignedNow = Boolean(closest && align?.is3AxisAligned);
-          const isFullySteady = Boolean(align?.isFullLocked && isLinearSteady);
           const wasHolding =
-            holdTargetIdRef.current !== null && holdStartMsRef.current !== null;
+            holdTargetIdRef.current !== null && holdAccumulatedMsRef.current > 0;
 
           if (
             closest &&
@@ -692,36 +714,76 @@ export function GuidedCaptureScreen({
             }
           }
 
-          if (
-            closest &&
-            isFullySteady &&
+          const canAdvanceDwell =
+            Boolean(closest) &&
+            isInsideBoxNow &&
             !guideVisibleRef.current &&
             cameraReadyRef.current &&
             !stitchActiveRef.current &&
             !isCapturingRef.current &&
-            now >= cooldownUntilRef.current
-          ) {
-            if (holdTargetIdRef.current !== closest.target.id || holdStartMsRef.current === null) {
+            now >= cooldownUntilRef.current;
+
+          if (canAdvanceDwell && closest) {
+            if (holdTargetIdRef.current !== closest.target.id) {
               holdTargetIdRef.current = closest.target.id;
-              holdStartMsRef.current = now;
+              holdAccumulatedMsRef.current = 0;
+              holdLastTickMsRef.current = now;
+              holdDriftStartMsRef.current = null;
               setHoldProgress(0);
               setIsHoldingStable(true);
               triggerRefocusPulseRef.current();
             } else {
-              const elapsed = now - holdStartMsRef.current;
-              if (elapsed >= 280 && now >= refocusBannerUntilRef.current) {
+              holdDriftStartMsRef.current = null;
+              const dt =
+                holdLastTickMsRef.current !== null
+                  ? Math.min(120, Math.max(0, now - holdLastTickMsRef.current))
+                  : 0;
+              holdLastTickMsRef.current = now;
+              holdAccumulatedMsRef.current += dt;
+              if (holdAccumulatedMsRef.current >= 280 && now >= refocusBannerUntilRef.current) {
                 steadyWarningUntilRef.current = 0;
                 setSteadyBannerSafe(null);
               }
-              const progress = Math.min(1, elapsed / TARGET_DWELL_MS);
+              const progress = Math.min(1, holdAccumulatedMsRef.current / TARGET_DWELL_MS);
               setHoldProgress(progress);
-              if (elapsed >= TARGET_DWELL_MS) {
+              setIsHoldingStable(true);
+              if (progress >= 1) {
                 void snapPhotoRef.current(closest.target);
               }
             }
-          } else if (holdStartMsRef.current !== null || holdTargetIdRef.current !== null) {
+          } else if (
+            holdTargetIdRef.current !== null &&
+            holdAccumulatedMsRef.current > 0 &&
+            !guideVisibleRef.current &&
+            !stitchActiveRef.current &&
+            !isCapturingRef.current &&
+            now >= cooldownUntilRef.current
+          ) {
+            // Pause briefly on <250ms micro-drifts rather than resetting accumulated progress
+            holdLastTickMsRef.current = null;
+            if (holdDriftStartMsRef.current === null) {
+              holdDriftStartMsRef.current = now;
+            } else if (now - holdDriftStartMsRef.current >= 250) {
+              holdTargetIdRef.current = null;
+              holdAccumulatedMsRef.current = 0;
+              holdDriftStartMsRef.current = null;
+              setHoldProgress(0);
+              setIsHoldingStable(false);
+              if (now >= refocusBannerUntilRef.current) {
+                clearFocusPulseTimerRef.current();
+                setFocusMode('off');
+              }
+            }
+          } else if (
+            holdTargetIdRef.current !== null ||
+            holdAccumulatedMsRef.current > 0 ||
+            holdLastTickMsRef.current !== null ||
+            holdDriftStartMsRef.current !== null
+          ) {
             holdTargetIdRef.current = null;
-            holdStartMsRef.current = null;
+            holdAccumulatedMsRef.current = 0;
+            holdLastTickMsRef.current = null;
+            holdDriftStartMsRef.current = null;
             setHoldProgress(0);
             setIsHoldingStable(false);
             if (!isCapturingRef.current && now >= refocusBannerUntilRef.current) {
@@ -751,7 +813,9 @@ export function GuidedCaptureScreen({
 
   const handleReset = useCallback(() => {
     holdTargetIdRef.current = null;
-    holdStartMsRef.current = null;
+    holdAccumulatedMsRef.current = 0;
+    holdLastTickMsRef.current = null;
+    holdDriftStartMsRef.current = null;
     cooldownUntilRef.current = 0;
     activeTargetIndexRef.current = 0;
     consecutiveBlurRetriesRef.current = {};
@@ -894,14 +958,40 @@ export function GuidedCaptureScreen({
     );
   }
 
+  const handleReticlePress = useCallback(() => {
+    if (
+      !isActive ||
+      isCapturingRef.current ||
+      !cameraReadyRef.current ||
+      stitchActiveRef.current ||
+      guideVisibleRef.current
+    ) {
+      return;
+    }
+    const basis = latestBasisRef.current;
+    const refYaw = refYawRef.current;
+    const captured = capturedIdsRef.current;
+    const candidate =
+      nearestUncaptured && !captured.has(nearestUncaptured.target.id) &&
+      isTargetStrictlyInsideBox(nearestUncaptured.target, basis, refYaw)
+        ? nearestUncaptured.target
+        : GUIDED_CAPTURE_SEQUENCE.find(
+            (t) => !captured.has(t.id) && isTargetStrictlyInsideBox(t, basis, refYaw)
+          );
+    if (candidate) {
+      void snapPhoto(candidate);
+    }
+  }, [isActive, nearestUncaptured, snapPhoto]);
+
   const reticleColor = is3AxisAligned ? colors.ok : colors.accent;
   const adjacentEdges = nearestUncaptured
     ? getAdjacentRowTargets(nearestUncaptured.target)
     : { leftId: null, rightId: null };
   const hasLeftAdjacent = Boolean(adjacentEdges.leftId && capturedTargetIds.has(adjacentEdges.leftId));
   const hasRightAdjacent = Boolean(adjacentEdges.rightId && capturedTargetIds.has(adjacentEdges.rightId));
-  const isPolarTarget = nearestUncaptured ? Math.abs(nearestUncaptured.target.pitchDeg) >= 75 : false;
-  const clampedVisualRoll = isPolarTarget ? 0 : Math.max(-45, Math.min(45, rollDeg));
+  const isPolarTarget = nearestUncaptured ? Math.abs(nearestUncaptured.target.pitchDeg) >= 70 : false;
+  const attenuatedVisualRoll = attenuateRollAtHighPitch(rollDeg, pitchDeg);
+  const clampedVisualRoll = isPolarTarget ? 0 : Math.max(-45, Math.min(45, attenuatedVisualRoll));
   const lastCapturedFrame = frames.length > 0 ? frames[frames.length - 1] : null;
   const trailingSide: 'left' | 'right' =
     guidanceDelta && guidanceDelta.yawDeltaDeg < -2 ? 'right' : 'left';
@@ -1147,9 +1237,15 @@ export function GuidedCaptureScreen({
           </View>
         ) : null}
 
-        {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring */}
-        <View style={[StyleSheet.absoluteFill, styles.reticleLayer]}>
-          <View style={styles.reticleBox}>
+        {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring (tap to capture immediately when aligned) */}
+        <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
+          <Pressable
+            onPress={handleReticlePress}
+            hitSlop={12}
+            accessibilityRole="button"
+            accessibilityLabel="Capture aligned target"
+            style={styles.reticleBox}
+          >
             <View style={styles.reticleHaloRing} />
             <CircularProgressRing
               size={78}
@@ -1189,7 +1285,7 @@ export function GuidedCaptureScreen({
                 ]}
               />
             )}
-          </View>
+          </Pressable>
         </View>
 
         {/* Floating Steadiness / Refocus / Inside-Box Banner */}
