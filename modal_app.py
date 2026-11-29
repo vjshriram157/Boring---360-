@@ -6,11 +6,12 @@ import modal
 
 APP_NAME = "boring360"
 ROOT_DIR = Path(__file__).resolve().parent
+MODAL_STORAGE_ROOT = "/data/boring360"
 
 app = modal.App(APP_NAME)
 
 outputs_volume = modal.Volume.from_name("boring360-outputs", create_if_missing=True)
-sessions_volume = modal.Volume.from_name("boring360-sessions", create_if_missing=True)
+jobs_dict = modal.Dict.from_name("boring360-jobs", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -54,22 +55,19 @@ image = (
     image=image,
     cpu=8.0,
     memory=8192,
-    max_containers=1,
-    scaledown_window=60,
+    scaledown_window=300,
     timeout=900,
     volumes={
-        "/data": outputs_volume,
-        "/vol/sessions": sessions_volume,
+        MODAL_STORAGE_ROOT: outputs_volume,
     },
 )
 @modal.concurrent(max_inputs=32)
 @modal.wsgi_app()
 def web():
-    import threading
-
-    os.environ["BORING360_OUTPUT_DIR"] = "/data/outputs"
-    os.environ["BORING360_UPLOAD_DIR"] = "/tmp/boring360_uploads"
-    os.environ["BORING360_SESSION_DIR"] = "/vol/sessions"
+    os.environ["BORING360_STORAGE_ROOT"] = MODAL_STORAGE_ROOT
+    os.environ["BORING360_OUTPUT_DIR"] = f"{MODAL_STORAGE_ROOT}/outputs"
+    os.environ["BORING360_UPLOAD_DIR"] = f"{MODAL_STORAGE_ROOT}/uploads"
+    os.environ["BORING360_SESSION_DIR"] = f"{MODAL_STORAGE_ROOT}/sessions"
     os.environ["AI_TARGET_OUTPUT_WIDTH"] = "4096"
     os.environ["AI_ENHANCE_TIMEOUT_SEC"] = "360"
     os.environ.setdefault("TORCH_HOME", "/app/weights/torch")
@@ -78,71 +76,10 @@ def web():
     if "/app" not in sys.path:
         sys.path.insert(0, "/app")
 
-    from flask import request as flask_request
-    from app import app as flask_app
+    import app as app_module
 
-    committed_jobs: set[str] = set()
-    volume_lock = threading.Lock()
-    commit_pending = threading.Event()
-
-    def _background_session_commit():
-        while True:
-            commit_pending.wait()
-            commit_pending.clear()
-            with volume_lock:
-                try:
-                    sessions_volume.commit()
-                except Exception:
-                    pass
-
-    commit_worker = threading.Thread(target=_background_session_commit, daemon=True)
-    commit_worker.start()
-
-    @flask_app.before_request
-    def _ensure_session_volume_loaded():
-        path = flask_request.path
-        if path.startswith("/session/") and path != "/session/start":
-            parts = path.split("/")
-            if len(parts) >= 3 and parts[2]:
-                session_path = os.path.join("/vol/sessions", parts[2])
-                if not os.path.isdir(session_path):
-                    with volume_lock:
-                        try:
-                            sessions_volume.reload()
-                        except Exception:
-                            pass
-
-    @flask_app.after_request
-    def _commit_completed_outputs(response):
-        path = flask_request.path
-        if path == "/session/start" and response.status_code < 300:
-            with volume_lock:
-                try:
-                    sessions_volume.commit()
-                except Exception:
-                    pass
-        elif path.startswith("/session/") and path.endswith("/frame") and response.status_code < 300:
-            # Coalesced background commit avoids blocking concurrent single-frame uploads
-            commit_pending.set()
-        elif path.startswith("/session/") and path.endswith("/stitch") and response.status_code < 300:
-            with volume_lock:
-                try:
-                    sessions_volume.commit()
-                except Exception:
-                    pass
-        elif (
-            (path.startswith("/stitch/status/") or path.startswith("/status/"))
-            and response.status_code == 200
-            and response.is_json
-        ):
-            data = response.get_json(silent=True) or {}
-            job_id = data.get("job_id")
-            if data.get("status") == "completed" and job_id and job_id not in committed_jobs:
-                try:
-                    outputs_volume.commit()
-                    committed_jobs.add(str(job_id))
-                except Exception:
-                    pass
-        return response
-
-    return flask_app
+    app_module.configure_modal_persistence(
+        jobs_dict=jobs_dict,
+        storage_volume=outputs_volume,
+    )
+    return app_module.app

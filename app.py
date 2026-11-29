@@ -28,9 +28,10 @@ from ai_enhancer import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_ROOT = Path(os.environ.get("BORING360_UPLOAD_DIR", str(BASE_DIR / "uploads")))
-OUTPUT_ROOT = Path(os.environ.get("BORING360_OUTPUT_DIR", str(BASE_DIR / "outputs")))
-SESSION_ROOT = Path(os.environ.get("BORING360_SESSION_DIR", str(BASE_DIR / "sessions")))
+STORAGE_ROOT = Path(os.environ.get("BORING360_STORAGE_ROOT", str(BASE_DIR)))
+UPLOAD_ROOT = Path(os.environ.get("BORING360_UPLOAD_DIR", str(STORAGE_ROOT / "uploads")))
+OUTPUT_ROOT = Path(os.environ.get("BORING360_OUTPUT_DIR", str(STORAGE_ROOT / "outputs")))
+SESSION_ROOT = Path(os.environ.get("BORING360_SESSION_DIR", str(STORAGE_ROOT / "sessions")))
 HUGIN_BIN_DIR = Path(r"C:\Program Files\Hugin\bin")
 
 UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
@@ -38,6 +39,7 @@ OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 SESSION_ROOT.mkdir(parents=True, exist_ok=True)
 SESSION_RETENTION_SEC = 3600.0
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
 MAX_INPUT_EDGE_PX = 2048
@@ -59,8 +61,81 @@ ENHANCER.initialize()
 
 STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
-STITCH_JOB_TTL_SEC = 1800
-STITCH_RETRIEVED_GRACE_SEC = 600
+STITCH_JOB_TTL_SEC = 3600
+STITCH_RETRIEVED_GRACE_SEC = 900
+
+_MODAL_JOBS_DICT: Any = None
+_MODAL_STORAGE_VOLUME: Any = None
+_VOLUME_SYNC_LOCK = threading.Lock()
+
+
+def configure_modal_persistence(
+    jobs_dict: Any = None,
+    storage_volume: Any = None,
+) -> None:
+    """
+    Inject Modal shared persistence primitives (`modal.Dict` and `modal.Volume`) into the
+    Flask backend. When left unset (local runs), in-memory dict + local disk storage are used.
+    """
+    global _MODAL_JOBS_DICT, _MODAL_STORAGE_VOLUME, STORAGE_ROOT, UPLOAD_ROOT, OUTPUT_ROOT, SESSION_ROOT
+    _MODAL_JOBS_DICT = jobs_dict
+    _MODAL_STORAGE_VOLUME = storage_volume
+    STORAGE_ROOT = Path(os.environ.get("BORING360_STORAGE_ROOT", str(BASE_DIR)))
+    UPLOAD_ROOT = Path(os.environ.get("BORING360_UPLOAD_DIR", str(STORAGE_ROOT / "uploads")))
+    OUTPUT_ROOT = Path(os.environ.get("BORING360_OUTPUT_DIR", str(STORAGE_ROOT / "outputs")))
+    SESSION_ROOT = Path(os.environ.get("BORING360_SESSION_DIR", str(STORAGE_ROOT / "sessions")))
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+def _commit_modal_storage() -> None:
+    """Commit shared `/data/boring360` volume changes so any container replica sees them."""
+    if _MODAL_STORAGE_VOLUME is None:
+        return
+    with _VOLUME_SYNC_LOCK:
+        try:
+            _MODAL_STORAGE_VOLUME.commit()
+        except Exception as exc:
+            logger.warning("Modal volume commit skipped: %s", exc)
+
+
+def _reload_modal_storage() -> None:
+    """Reload shared `/data/boring360` volume on a replica before reading remote files."""
+    if _MODAL_STORAGE_VOLUME is None:
+        return
+    with _VOLUME_SYNC_LOCK:
+        try:
+            _MODAL_STORAGE_VOLUME.reload()
+        except Exception as exc:
+            logger.warning("Modal volume reload skipped: %s", exc)
+
+
+def _persist_job_snapshot(target_job_id: str, snapshot: dict[str, Any]) -> None:
+    if _MODAL_JOBS_DICT is None:
+        return
+    try:
+        _MODAL_JOBS_DICT[target_job_id] = dict(snapshot)
+    except Exception as exc:
+        logger.warning("Failed persisting job %s to Modal Dict: %s", target_job_id, exc)
+
+
+def _load_job_snapshot(target_job_id: str) -> dict[str, Any] | None:
+    with STITCH_JOBS_LOCK:
+        local_hit = STITCH_JOBS.get(target_job_id)
+        local_copy = dict(local_hit) if local_hit is not None else None
+
+    if _MODAL_JOBS_DICT is not None:
+        try:
+            remote_hit = _MODAL_JOBS_DICT.get(target_job_id)
+            if isinstance(remote_hit, dict):
+                with STITCH_JOBS_LOCK:
+                    STITCH_JOBS[target_job_id] = dict(remote_hit)
+                return dict(remote_hit)
+        except Exception as exc:
+            logger.warning("Failed reading job %s from Modal Dict: %s", target_job_id, exc)
+
+    return local_copy
 
 
 def _prune_expired_jobs_locked(now: float) -> None:
@@ -73,16 +148,40 @@ def _prune_expired_jobs_locked(now: float) -> None:
     ]
     for jid in expired:
         STITCH_JOBS.pop(jid, None)
+        if _MODAL_JOBS_DICT is not None:
+            try:
+                _MODAL_JOBS_DICT.pop(jid, None)
+            except Exception:
+                pass
+
+
+def _create_stitch_job(target_job_id: str, record: dict[str, Any]) -> None:
+    now = time.time()
+    snapshot = dict(record)
+    with STITCH_JOBS_LOCK:
+        _prune_expired_jobs_locked(now)
+        STITCH_JOBS[target_job_id] = dict(snapshot)
+    _persist_job_snapshot(target_job_id, snapshot)
 
 
 def _update_stitch_job(target_job_id: str, **fields: Any) -> None:
     now = time.time()
     with STITCH_JOBS_LOCK:
         job = STITCH_JOBS.get(target_job_id)
+        if job is None and _MODAL_JOBS_DICT is not None:
+            try:
+                remote = _MODAL_JOBS_DICT.get(target_job_id)
+                if isinstance(remote, dict):
+                    job = dict(remote)
+            except Exception:
+                job = None
         if job is None:
             return
         job.update(fields)
         job["updated_at"] = now
+        STITCH_JOBS[target_job_id] = job
+        snapshot = dict(job)
+    _persist_job_snapshot(target_job_id, snapshot)
 
 
 def resolve_hugin_tool(tool_name: str) -> str:
@@ -1972,7 +2071,45 @@ def health():
 
 @app.route("/outputs/<path:filename>", methods=["GET"])
 def serve_output(filename: str):
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    target_path = (OUTPUT_ROOT / filename).resolve()
+    try:
+        target_path.relative_to(OUTPUT_ROOT.resolve())
+    except ValueError:
+        return jsonify({"error": "Invalid output filename."}), 400
+    if not target_path.is_file():
+        _reload_modal_storage()
+    if not target_path.is_file():
+        return jsonify({"error": "Panorama output not found."}), 404
     return send_from_directory(str(OUTPUT_ROOT), filename)
+
+
+@app.route("/result/<job_id>", methods=["GET"])
+def stitch_result(job_id: str):
+    if not _JOB_ID_RE.fullmatch(job_id or ""):
+        return jsonify({"error": "Invalid job ID."}), 400
+
+    job = _load_job_snapshot(job_id)
+    if job is not None:
+        status = job.get("status")
+        if status in {"queued", "stitching", "enhancing"}:
+            return jsonify(job), 202
+        if status == "failed":
+            return jsonify({"error": job.get("error") or "Stitching failed.", "job_id": job_id}), 422
+        if request.args.get("format") == "json":
+            return jsonify(job.get("result") or job), 200
+
+    filename = f"pano_{job_id}.jpg"
+    if job and isinstance(job.get("filename"), str) and job["filename"].strip():
+        filename = Path(job["filename"]).name
+
+    target_path = OUTPUT_ROOT / filename
+    if not target_path.is_file():
+        _reload_modal_storage()
+    if not target_path.is_file():
+        return jsonify({"error": "Panorama result not found or expired.", "job_id": job_id}), 404
+
+    return send_from_directory(str(OUTPUT_ROOT), filename, mimetype="image/jpeg")
 
 
 def _run_stitch_job(
@@ -2071,6 +2208,7 @@ def _run_stitch_job(
             result_payload["fallback_reason"] = hugin_error
 
         done_ts = time.time()
+        _commit_modal_storage()
         _update_stitch_job(
             job_id,
             status="completed",
@@ -2146,9 +2284,9 @@ def stitch():
 
         initial_label = "Preparing cloud studio..."
         now = time.time()
-        with STITCH_JOBS_LOCK:
-            _prune_expired_jobs_locked(now)
-            STITCH_JOBS[job_id] = {
+        _create_stitch_job(
+            job_id,
+            {
                 "job_id": job_id,
                 "status": "queued",
                 "progress": 5,
@@ -2158,7 +2296,9 @@ def stitch():
                 "ai_quality": ai_quality,
                 "created_at": now,
                 "updated_at": now,
-            }
+            },
+        )
+        _commit_modal_storage()
 
         worker = threading.Thread(
             target=_run_stitch_job,
@@ -2257,6 +2397,7 @@ def session_start():
         "total_frames": int(total_frames) if str(total_frames or "").isdigit() else None,
     }
     (session_dir / "session_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    _commit_modal_storage()
     logger.info("Started upload session %s (ai_quality=%s)", session_id, ai_quality)
     return jsonify({"ok": True, "session_id": session_id, "ai_quality": ai_quality}), 200
 
@@ -2268,6 +2409,8 @@ def session_upload_frame(session_id: str):
         return jsonify({"error": "Invalid session ID."}), 400
 
     session_dir = SESSION_ROOT / safe_id
+    if not session_dir.is_dir():
+        _reload_modal_storage()
     if not session_dir.is_dir():
         return jsonify({"error": "Upload session not found or expired."}), 404
 
@@ -2318,6 +2461,7 @@ def session_upload_frame(session_id: str):
         raw_path.unlink(missing_ok=True)
         tmp_norm_path.unlink(missing_ok=True)
 
+    _commit_modal_storage()
     return (
         jsonify(
             {
@@ -2338,6 +2482,8 @@ def session_start_stitch(session_id: str):
         return jsonify({"error": "Invalid session ID."}), 400
 
     session_dir = SESSION_ROOT / safe_id
+    if not session_dir.is_dir():
+        _reload_modal_storage()
     if not session_dir.is_dir():
         return jsonify({"error": "Upload session not found or expired."}), 404
 
@@ -2449,9 +2595,9 @@ def session_start_stitch(session_id: str):
 
         initial_label = "Preparing cloud studio..."
         now = time.time()
-        with STITCH_JOBS_LOCK:
-            _prune_expired_jobs_locked(now)
-            STITCH_JOBS[job_id] = {
+        _create_stitch_job(
+            job_id,
+            {
                 "job_id": job_id,
                 "status": "queued",
                 "progress": 5,
@@ -2461,7 +2607,9 @@ def session_start_stitch(session_id: str):
                 "ai_quality": ai_quality,
                 "created_at": now,
                 "updated_at": now,
-            }
+            },
+        )
+        _commit_modal_storage()
 
         worker = threading.Thread(
             target=_run_stitch_job,
@@ -2505,18 +2653,32 @@ def session_start_stitch(session_id: str):
 @app.route("/stitch/status/<job_id>", methods=["GET"])
 def stitch_status(job_id: str):
     now = time.time()
-    with STITCH_JOBS_LOCK:
-        _prune_expired_jobs_locked(now)
-        job = STITCH_JOBS.get(job_id)
-        if job is None:
-            return jsonify({"error": "Stitch job not found or expired.", "job_id": job_id}), 404
-        snapshot = dict(job)
-        # Shrink retention window after terminal status is retrieved while keeping retry safety
-        if job.get("status") in {"completed", "failed"}:
-            job["expires_at"] = min(
-                float(job.get("expires_at", now + STITCH_RETRIEVED_GRACE_SEC)),
-                now + STITCH_RETRIEVED_GRACE_SEC,
-            )
+    job = _load_job_snapshot(job_id)
+    if job is not None and job.get("status") in {"completed", "failed"}:
+        exp = float(job.get("expires_at", now + STITCH_JOB_TTL_SEC))
+        if now >= exp:
+            with STITCH_JOBS_LOCK:
+                STITCH_JOBS.pop(job_id, None)
+            if _MODAL_JOBS_DICT is not None:
+                try:
+                    _MODAL_JOBS_DICT.pop(job_id, None)
+                except Exception:
+                    pass
+            job = None
+
+    if job is None:
+        return jsonify({"error": "Stitch job not found or expired.", "job_id": job_id}), 404
+
+    snapshot = dict(job)
+    # Keep completed/failed metadata retained for at least STITCH_RETRIEVED_GRACE_SEC after polling
+    if snapshot.get("status") in {"completed", "failed"}:
+        new_expiry = min(
+            float(snapshot.get("expires_at", now + STITCH_RETRIEVED_GRACE_SEC)),
+            now + STITCH_RETRIEVED_GRACE_SEC,
+        )
+        if new_expiry != snapshot.get("expires_at"):
+            _update_stitch_job(job_id, expires_at=new_expiry)
+            snapshot["expires_at"] = new_expiry
     return jsonify(snapshot), 200
 
 
