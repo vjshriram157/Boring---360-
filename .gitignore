@@ -1,0 +1,60 @@
+# Python & virtual environments
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environment & secrets
+.env
+.env*
+!.env.example
+modal.toml
+.modal.toml
+google-services.json
+**/google-services.json
+*.jks
+*.keystore
+keystore.properties
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+
+# Node / Expo / Android build artifacts
+node_modules/
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/web-build/
+mobile/android/app/build/
+mobile/android/.gradle/
+mobile/android/.cxx/
+mobile/android/local.properties
+*.apk
+*.aab
+
+# AI weights, binaries & local capture/output files
+*.pt
+*.pth
+*.onnx
+*.part
+weights/*.pt
+weights/*.pth
+weights/*.onnx
+weights/*.part
+bin/
+uploads/
+outputs/
+sessions/
+*.tif
+*.tiff
+*.pto
+
+# Agent tooling & OS files
+.agents/
+skills-lock.json
+.DS_Store
+Thumbs.db

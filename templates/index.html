@@ -1,0 +1,1632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Boring360 — Optical 360° Panorama Workbench</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.css" />
+  <script src="https://cdn.jsdelivr.net/npm/pannellum@2.5.6/build/pannellum.js"></script>
+  <style>
+    :root {
+      --bg-canvas: #090a0d;
+      --bg-panel: #101217;
+      --bg-elevated: #171a21;
+      --bg-interactive: #1e222b;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #f4f4f6;
+      --text-secondary: #a1a7b4;
+      --text-muted: #707787;
+      --accent: #e5a93c;
+      --accent-hover: #f0b84f;
+      --accent-ink: #090a0d;
+      --accent-tint: rgba(229, 169, 60, 0.12);
+      --accent-border: rgba(229, 169, 60, 0.36);
+      --ok: #22c55e;
+      --ok-tint: rgba(34, 197, 94, 0.12);
+      --ok-border: rgba(34, 197, 94, 0.35);
+      --warn: #f59e0b;
+      --warn-tint: rgba(245, 158, 11, 0.12);
+      --warn-border: rgba(245, 158, 11, 0.35);
+      --danger: #ef4444;
+      --danger-tint: rgba(239, 68, 68, 0.12);
+      --danger-border: rgba(239, 68, 68, 0.38);
+      --font-sans: "Archivo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --t-fast: 150ms;
+      --t-med: 220ms;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    ::selection {
+      background: rgba(229, 169, 60, 0.28);
+      color: var(--text-primary);
+    }
+
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: var(--bg-canvas);
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: #272b36;
+      border-radius: 999px;
+      border: 2px solid var(--bg-canvas);
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: #383e4e;
+    }
+
+    html, body {
+      height: 100%;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      background-color: var(--bg-canvas);
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Studio Bar */
+    .topbar {
+      height: 60px;
+      flex-shrink: 0;
+      padding: 0 1.25rem;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      color: var(--accent);
+    }
+
+    .brand-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .topbar-divider {
+      width: 1px;
+      height: 18px;
+      background: var(--border-subtle);
+      flex-shrink: 0;
+    }
+
+    .pipeline-spec {
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .health-wrapper {
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .health-pill {
+      height: 36px;
+      padding: 0 0.85rem;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      cursor: pointer;
+      transition: border-color var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+    }
+
+    .health-pill:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-interactive);
+      color: var(--text-primary);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .status-dot.ok {
+      background: var(--ok);
+    }
+
+    .status-dot.warn {
+      background: var(--warn);
+    }
+
+    .status-dot.err {
+      background: var(--danger);
+    }
+
+    .health-popover {
+      position: fixed;
+      top: 66px;
+      right: 1.25rem;
+      width: 280px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 0.9rem;
+      z-index: 50;
+      display: none;
+    }
+
+    .health-popover.open {
+      display: block;
+    }
+
+    .health-popover-title {
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--text-primary);
+      margin-bottom: 0.65rem;
+    }
+
+    .tool-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.4rem 0.65rem;
+      font-size: 0.78rem;
+    }
+
+    .tool-item {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      color: var(--text-secondary);
+    }
+
+    .tool-item .status-dot {
+      width: 6px;
+      height: 6px;
+    }
+
+    /* Main Asymmetric Workbench */
+    .workbench {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 400px minmax(0, 1fr);
+      min-height: 0;
+    }
+
+    /* Left Rail: Source Plates & Controls */
+    .ingest-rail {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .rail-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .section-title {
+      font-size: 1rem;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+
+    .section-meta {
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+    }
+
+    /* Aperture Dropzone */
+    .dropzone {
+      position: relative;
+      border: 1.5px dashed var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--bg-canvas);
+      padding: 1.65rem 1.25rem;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .dropzone:hover,
+    .dropzone.dragover {
+      border-color: var(--accent);
+      background: rgba(229, 169, 60, 0.05);
+    }
+
+    .dropzone-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+    }
+
+    .dropzone-title {
+      font-size: 0.9375rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .dropzone-hint {
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+      max-width: 28ch;
+    }
+
+    /* Contact-Sheet Preview Grid */
+    .filmstrip-empty {
+      padding: 1.15rem;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: flex-start;
+      gap: 0.7rem;
+    }
+
+    .filmstrip-empty svg {
+      flex-shrink: 0;
+      color: var(--accent);
+      margin-top: 2px;
+    }
+
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.65rem;
+    }
+
+    .frame-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: border-color var(--t-fast) var(--ease-out);
+    }
+
+    .frame-card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .frame-thumb {
+      position: relative;
+      aspect-ratio: 16 / 10;
+      background: var(--bg-canvas);
+      overflow: hidden;
+    }
+
+    .frame-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .frame-index {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      padding: 0.15rem 0.42rem;
+      border-radius: 5px;
+      background: rgba(9, 10, 13, 0.86);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .frame-bar {
+      padding: 0.4rem 0.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.35rem;
+    }
+
+    .frame-name {
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .frame-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+    }
+
+    .icon-btn:hover:not(:disabled) {
+      background: var(--bg-interactive);
+      color: var(--text-primary);
+    }
+
+    .icon-btn.danger:hover:not(:disabled) {
+      background: var(--danger-tint);
+      color: #fca5a5;
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.28;
+      cursor: not-allowed;
+    }
+
+    /* Pipeline Spec Table */
+    .spec-grid {
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 0.95rem;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem 1rem;
+    }
+
+    .spec-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 0.12rem;
+    }
+
+    .spec-label {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .spec-val {
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    /* Rail Footer (Sticky CTA) */
+    .rail-footer {
+      padding: 1rem 1.25rem 1.25rem;
+      border-top: 1px solid var(--border-subtle);
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+
+    .status-banner {
+      display: none;
+      align-items: flex-start;
+      gap: 0.65rem;
+      padding: 0.75rem 0.9rem;
+      border-radius: var(--radius-md);
+      font-size: 0.84rem;
+      line-height: 1.4;
+    }
+
+    .status-banner.visible {
+      display: flex;
+    }
+
+    .status-banner.loading {
+      background: var(--accent-tint);
+      border: 1px solid var(--accent-border);
+      color: #fde68a;
+    }
+
+    .status-banner.error {
+      background: var(--danger-tint);
+      border: 1px solid var(--danger-border);
+      color: #fecaca;
+    }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      margin-top: 2px;
+      border: 2px solid rgba(229, 169, 60, 0.28);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .cta-row {
+      display: flex;
+      gap: 0.6rem;
+    }
+
+    .btn {
+      min-height: 44px;
+      padding: 0 1.05rem;
+      border-radius: var(--radius-md);
+      border: 1px solid transparent;
+      font-family: var(--font-sans);
+      font-size: 0.9rem;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      text-decoration: none;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), opacity var(--t-fast) var(--ease-out);
+    }
+
+    .btn-primary {
+      flex: 1;
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background: var(--bg-elevated);
+      border-color: var(--border-subtle);
+      color: var(--text-primary);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--bg-interactive);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary[aria-pressed="true"] {
+      background: var(--accent-tint);
+      border-color: var(--accent-border);
+      color: #fde68a;
+    }
+
+    /* Right Stage: Equirectangular Viewport */
+    .stage {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      background: var(--bg-canvas);
+      padding: 1.25rem;
+      gap: 1rem;
+    }
+
+    .stage-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.85rem;
+    }
+
+    .stage-title-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .stage-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+    }
+
+    .telemetry-pills {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 500;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+
+    .pill.hugin {
+      background: var(--ok-tint);
+      border-color: var(--ok-border);
+      color: #86efac;
+    }
+
+    .pill.opencv {
+      background: var(--warn-tint);
+      border-color: var(--warn-border);
+      color: #fde68a;
+    }
+
+    .stage-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.55rem;
+    }
+
+    .viewport-shell {
+      position: relative;
+      flex: 1;
+      min-height: 520px;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-subtle);
+      background: #060709;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    #panorama {
+      width: 100%;
+      height: 100%;
+      flex: 1;
+      min-height: 520px;
+      display: none;
+    }
+
+    #panorama.active {
+      display: block;
+    }
+
+    /* Empty Projection Stage (before first stitch) */
+    .stage-empty {
+      flex: 1;
+      min-height: 520px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 2.5rem 1.5rem;
+      text-align: center;
+      position: relative;
+    }
+
+    .stage-empty.hidden {
+      display: none;
+    }
+
+    .reticle-svg {
+      width: 240px;
+      max-width: 72%;
+      height: auto;
+      color: var(--text-muted);
+      margin-bottom: 1.5rem;
+      opacity: 0.85;
+    }
+
+    .empty-heading {
+      font-size: 1.25rem;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      margin-bottom: 0.45rem;
+    }
+
+    .empty-copy {
+      font-size: 0.9375rem;
+      color: var(--text-secondary);
+      max-width: 52ch;
+      margin-bottom: 1.75rem;
+    }
+
+    .workflow-steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.85rem;
+      width: 100%;
+      max-width: 680px;
+      text-align: left;
+    }
+
+    .workflow-step {
+      padding: 0.9rem 1rem;
+      border-radius: var(--radius-md);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+
+    .step-head {
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .step-head svg {
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .step-desc {
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Loading Overlay on Viewport */
+    .stage-loading-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(9, 10, 13, 0.82);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.9rem;
+      padding: 2rem;
+      z-index: 20;
+      text-align: center;
+    }
+
+    .stage-loading-overlay.visible {
+      display: flex;
+    }
+
+    .stage-spinner {
+      width: 36px;
+      height: 36px;
+      border: 3px solid rgba(229, 169, 60, 0.22);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.85s linear infinite;
+    }
+
+    .stage-loading-title {
+      font-size: 1rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .stage-loading-sub {
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      max-width: 44ch;
+    }
+
+    /* Session History Strip */
+    .stage-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+    }
+
+    .history-strip {
+      display: none;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .history-strip.visible {
+      display: flex;
+    }
+
+    .history-chip {
+      height: 32px;
+      padding: 0 0.7rem;
+      border-radius: 8px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: border-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+    }
+
+    .history-chip:hover,
+    .history-chip.active {
+      border-color: var(--accent-border);
+      color: var(--text-primary);
+      background: var(--accent-tint);
+    }
+
+    /* Custom Pannellum Theme Overrides */
+    .pnlm-container {
+      background: #060709 !important;
+      font-family: var(--font-sans) !important;
+    }
+
+    .pnlm-controls-container {
+      top: 14px !important;
+      left: 14px !important;
+    }
+
+    .pnlm-control {
+      background-color: rgba(16, 18, 23, 0.88) !important;
+      border: 1px solid rgba(255, 255, 255, 0.14) !important;
+      border-radius: 8px !important;
+      color: var(--text-primary) !important;
+      box-shadow: none !important;
+    }
+
+    .pnlm-control:hover {
+      background-color: rgba(30, 34, 43, 0.96) !important;
+      border-color: var(--accent-border) !important;
+    }
+
+    .pnlm-load-box {
+      background-color: rgba(16, 18, 23, 0.92) !important;
+      border: 1px solid var(--border-strong) !important;
+      border-radius: var(--radius-md) !important;
+      color: var(--text-primary) !important;
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 1024px) {
+      .workbench {
+        grid-template-columns: 1fr;
+      }
+
+      .ingest-rail {
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .preview-grid {
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      }
+
+      .viewport-shell,
+      #panorama,
+      .stage-empty {
+        min-height: 440px;
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar {
+        padding: 0 0.9rem;
+      }
+
+      .topbar-divider,
+      .pipeline-spec {
+        display: none;
+      }
+
+      .rail-scroll,
+      .rail-footer,
+      .stage {
+        padding: 1rem;
+      }
+
+      .workflow-steps {
+        grid-template-columns: 1fr;
+      }
+
+      .viewport-shell,
+      #panorama,
+      .stage-empty {
+        min-height: 340px;
+      }
+
+      .cta-row {
+        flex-direction: column;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="9" ry="3.8" />
+          <path d="M12 3a13 13 0 0 1 0 18" />
+          <path d="M12 3a13 13 0 0 0 0 18" />
+        </svg>
+      </div>
+      <span class="brand-title">Boring360</span>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <span class="pipeline-spec">Equirectangular 360° · Hugin CLI + OpenCV Fallback</span>
+    </div>
+
+    <div class="health-wrapper">
+      <button type="button" class="health-pill" id="healthBtn" aria-expanded="false" aria-controls="healthPopover">
+        <span class="status-dot" id="healthDot" aria-hidden="true"></span>
+        <span id="healthText">Checking engines…</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </button>
+      <div class="health-popover" id="healthPopover" role="region" aria-label="Stitching engine diagnostics">
+        <div class="health-popover-title">Local Stitching Engines</div>
+        <div class="tool-list" id="toolList">
+          <span class="tool-item">Loading status…</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <aside class="ingest-rail" aria-label="Source image uploader and stitch controls">
+      <div class="rail-scroll">
+        <div class="section-head">
+          <h1 class="section-title">Source Frames</h1>
+          <span class="section-meta tabular" id="fileSummary">0 selected</span>
+        </div>
+
+        <input id="fileInput" type="file" accept="image/jpeg,image/png,image/tiff,image/webp,image/bmp,.jpg,.jpeg,.png,.tif,.tiff,.webp,.bmp" multiple hidden />
+
+        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload overlapping source photos">
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+          </div>
+          <div class="dropzone-title">Drop overlapping photos or browse</div>
+          <div class="dropzone-hint">Select 2 or more frames (JPG, PNG, TIFF, WebP) with 25–40% overlap</div>
+        </div>
+
+        <div class="filmstrip-empty" id="filmstripEmpty">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <line x1="12" y1="8" x2="12" y2="12" />
+            <line x1="12" y1="16" x2="12.01" y2="16" />
+          </svg>
+          <span>Frames stay in upload order. Add at least two overlapping images to enable stitching.</span>
+        </div>
+
+        <div class="preview-grid" id="previewGrid" aria-live="polite"></div>
+
+        <div class="spec-grid" aria-label="Stitching parameters">
+          <div class="spec-cell">
+            <span class="spec-label">Projection</span>
+            <span class="spec-val">Equirectangular (360°)</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-label">Blender</span>
+            <span class="spec-val">Enblend · Wrap · Q92</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-label">Fallback</span>
+            <span class="spec-val">OpenCV Stitcher</span>
+          </div>
+          <div class="spec-cell">
+            <span class="spec-label">Cleanup</span>
+            <span class="spec-val">Auto-purge job uploads</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rail-footer">
+        <div class="status-banner" id="statusBanner" role="status" aria-live="polite">
+          <div class="spinner" id="statusSpinner" style="display: none;" aria-hidden="true"></div>
+          <span id="statusMessage"></span>
+        </div>
+
+        <div class="cta-row">
+          <button type="button" class="btn btn-secondary" id="clearBtn" disabled>Clear</button>
+          <button type="button" class="btn btn-primary" id="stitchBtn" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M3.6 9h16.8M3.6 15h16.8" />
+            </svg>
+            <span>Stitch 360° Panorama</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <section class="stage" aria-label="Interactive 360 degree panorama viewer">
+      <div class="stage-header">
+        <div class="stage-title-wrap">
+          <h2 class="stage-title">360° Projection Stage</h2>
+          <div class="telemetry-pills">
+            <span class="pill" id="engineBadge">Awaiting stitch</span>
+            <span class="pill mono" id="jobBadge" style="display: none;"></span>
+            <span class="pill mono" id="dimBadge" style="display: none;"></span>
+          </div>
+        </div>
+
+        <div class="stage-actions">
+          <button type="button" class="btn btn-secondary" id="resetViewBtn" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+            <span>Reset View</span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="autoRotateBtn" aria-pressed="false" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+            <span>Auto-Rotate</span>
+          </button>
+          <button type="button" class="btn btn-secondary" id="fullscreenBtn" disabled>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+            <span>Fullscreen</span>
+          </button>
+          <a class="btn btn-primary" id="downloadBtn" href="#" download aria-disabled="true" style="pointer-events: none; opacity: 0.42;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>Download JPEG</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="viewport-shell">
+        <div class="stage-empty" id="stageEmpty">
+          <svg class="reticle-svg" viewBox="0 0 260 140" fill="none" stroke="currentColor" aria-hidden="true">
+            <rect x="10" y="10" width="240" height="120" rx="10" stroke-width="1" stroke-opacity="0.35" />
+            <ellipse cx="130" cy="70" rx="120" ry="32" stroke-width="1" stroke-opacity="0.3" stroke-dasharray="4 4" />
+            <ellipse cx="130" cy="70" rx="58" ry="60" stroke-width="1" stroke-opacity="0.28" />
+            <line x1="10" y1="70" x2="250" y2="70" stroke-width="1" stroke-opacity="0.4" />
+            <line x1="130" y1="10" x2="130" y2="130" stroke-width="1" stroke-opacity="0.4" />
+            <circle cx="130" cy="70" r="4" fill="#e5a93c" stroke="none" />
+          </svg>
+          <div class="empty-heading">Equirectangular Stage Ready</div>
+          <p class="empty-copy">Upload overlapping source frames on the left to align control points, project into 360° spherical coordinates, and inspect the blended JPEG interactively.</p>
+          <div class="workflow-steps">
+            <div class="workflow-step">
+              <div class="step-head">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <polyline points="21 15 16 10 5 21" />
+                </svg>
+                <span>1. Ingest Plates</span>
+              </div>
+              <p class="step-desc">Drop multi-angle exposures and adjust sequence order if needed.</p>
+            </div>
+            <div class="workflow-step">
+              <div class="step-head">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>2. Hugin Pipeline</span>
+              </div>
+              <p class="step-desc">Runs cpfind, autooptimiser, nona, and enblend with OpenCV fallback.</p>
+            </div>
+            <div class="workflow-step">
+              <div class="step-head">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+                <span>3. Inspect &amp; Export</span>
+              </div>
+              <p class="step-desc">Pan, zoom, verify seams in fullscreen, and download the 360° JPEG.</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="panorama" aria-label="Interactive Pannellum 360 viewer"></div>
+
+        <div class="stage-loading-overlay" id="stageLoading">
+          <div class="stage-spinner" aria-hidden="true"></div>
+          <div class="stage-loading-title" id="stageLoadingTitle">Stitching 360° Equirectangular Panorama</div>
+          <div class="stage-loading-sub" id="stageLoadingSub">Aligning control points and blending seams via Hugin CLI…</div>
+        </div>
+      </div>
+
+      <div class="stage-footer">
+        <span id="viewerHint">Drag to orbit · Scroll to zoom · Fullscreen button for immersive inspection</span>
+        <div class="history-strip" id="historyStrip" aria-label="Recent stitches in this session"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const fileInput = document.getElementById("fileInput");
+    const dropzone = document.getElementById("dropzone");
+    const previewGrid = document.getElementById("previewGrid");
+    const filmstripEmpty = document.getElementById("filmstripEmpty");
+    const fileSummary = document.getElementById("fileSummary");
+    const clearBtn = document.getElementById("clearBtn");
+    const stitchBtn = document.getElementById("stitchBtn");
+    const statusBanner = document.getElementById("statusBanner");
+    const statusSpinner = document.getElementById("statusSpinner");
+    const statusMessage = document.getElementById("statusMessage");
+    const stageEmpty = document.getElementById("stageEmpty");
+    const stageLoading = document.getElementById("stageLoading");
+    const stageLoadingTitle = document.getElementById("stageLoadingTitle");
+    const stageLoadingSub = document.getElementById("stageLoadingSub");
+    const panoramaEl = document.getElementById("panorama");
+    const engineBadge = document.getElementById("engineBadge");
+    const jobBadge = document.getElementById("jobBadge");
+    const dimBadge = document.getElementById("dimBadge");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const autoRotateBtn = document.getElementById("autoRotateBtn");
+    const resetViewBtn = document.getElementById("resetViewBtn");
+    const fullscreenBtn = document.getElementById("fullscreenBtn");
+    const viewerHint = document.getElementById("viewerHint");
+    const historyStrip = document.getElementById("historyStrip");
+    const healthBtn = document.getElementById("healthBtn");
+    const healthPopover = document.getElementById("healthPopover");
+    const healthDot = document.getElementById("healthDot");
+    const healthText = document.getElementById("healthText");
+    const toolList = document.getElementById("toolList");
+
+    let selectedFiles = [];
+    let previewUrls = [];
+    let viewerInstance = null;
+    let isAutoRotating = false;
+    let timerInterval = null;
+    let isStitching = false;
+    const sessionHistory = [];
+    let activeJobId = null;
+
+    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    function formatBytes(bytes) {
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    async function checkHealth() {
+      try {
+        const res = await fetch("/health");
+        if (!res.ok) throw new Error("Health endpoint failed");
+        const data = await res.json();
+        healthDot.className = data.hugin_ready ? "status-dot ok" : "status-dot warn";
+        healthText.textContent = data.hugin_ready
+          ? `Engines Ready · OpenCV ${data.opencv_version}`
+          : `OpenCV ${data.opencv_version} Only`;
+
+        const tools = data.hugin_tools || {};
+        toolList.innerHTML = "";
+        Object.entries(tools).forEach(([name, ready]) => {
+          const item = document.createElement("div");
+          item.className = "tool-item mono";
+          const dot = document.createElement("span");
+          dot.className = `status-dot ${ready ? "ok" : "err"}`;
+          dot.setAttribute("aria-hidden", "true");
+          const label = document.createElement("span");
+          label.textContent = name;
+          item.append(dot, label);
+          toolList.appendChild(item);
+        });
+      } catch {
+        healthDot.className = "status-dot err";
+        healthText.textContent = "Server Offline";
+        toolList.innerHTML = '<span class="tool-item">Unable to reach /health</span>';
+      }
+    }
+
+    healthBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const open = healthPopover.classList.toggle("open");
+      healthBtn.setAttribute("aria-expanded", String(open));
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!healthPopover.contains(e.target) && e.target !== healthBtn) {
+        healthPopover.classList.remove("open");
+        healthBtn.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    function clearPreviews() {
+      previewUrls.forEach((url) => URL.revokeObjectURL(url));
+      previewUrls = [];
+      previewGrid.innerHTML = "";
+    }
+
+    function renderFileList() {
+      clearPreviews();
+
+      if (selectedFiles.length === 0) {
+        fileSummary.textContent = "0 selected";
+        filmstripEmpty.style.display = "flex";
+        clearBtn.disabled = true;
+        stitchBtn.disabled = true;
+        return;
+      }
+
+      const totalSize = selectedFiles.reduce((sum, f) => sum + f.size, 0);
+      fileSummary.textContent = `${selectedFiles.length} frame${selectedFiles.length === 1 ? "" : "s"} · ${formatBytes(totalSize)}`;
+      filmstripEmpty.style.display = "none";
+      clearBtn.disabled = isStitching;
+      stitchBtn.disabled = isStitching || selectedFiles.length < 2;
+
+      selectedFiles.forEach((file, index) => {
+        const url = URL.createObjectURL(file);
+        previewUrls.push(url);
+
+        const card = document.createElement("div");
+        card.className = "frame-card";
+
+        const thumb = document.createElement("div");
+        thumb.className = "frame-thumb";
+
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = `Frame ${index + 1}: ${file.name}`;
+
+        const idxBadge = document.createElement("span");
+        idxBadge.className = "frame-index";
+        idxBadge.textContent = String(index + 1).padStart(2, "0");
+
+        thumb.append(img, idxBadge);
+
+        const bar = document.createElement("div");
+        bar.className = "frame-bar";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "frame-name";
+        nameEl.title = `${file.name} (${formatBytes(file.size)})`;
+        nameEl.textContent = file.name;
+
+        const controls = document.createElement("div");
+        controls.className = "frame-controls";
+
+        const moveLeftBtn = document.createElement("button");
+        moveLeftBtn.type = "button";
+        moveLeftBtn.className = "icon-btn";
+        moveLeftBtn.disabled = isStitching || index === 0;
+        moveLeftBtn.setAttribute("aria-label", `Move ${file.name} earlier`);
+        moveLeftBtn.title = "Move earlier";
+        moveLeftBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>';
+        moveLeftBtn.addEventListener("click", () => {
+          [selectedFiles[index - 1], selectedFiles[index]] = [selectedFiles[index], selectedFiles[index - 1]];
+          renderFileList();
+        });
+
+        const moveRightBtn = document.createElement("button");
+        moveRightBtn.type = "button";
+        moveRightBtn.className = "icon-btn";
+        moveRightBtn.disabled = isStitching || index === selectedFiles.length - 1;
+        moveRightBtn.setAttribute("aria-label", `Move ${file.name} later`);
+        moveRightBtn.title = "Move later";
+        moveRightBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
+        moveRightBtn.addEventListener("click", () => {
+          [selectedFiles[index], selectedFiles[index + 1]] = [selectedFiles[index + 1], selectedFiles[index]];
+          renderFileList();
+        });
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "icon-btn danger";
+        removeBtn.disabled = isStitching;
+        removeBtn.setAttribute("aria-label", `Remove ${file.name}`);
+        removeBtn.title = "Remove frame";
+        removeBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+        removeBtn.addEventListener("click", () => {
+          selectedFiles.splice(index, 1);
+          renderFileList();
+        });
+
+        controls.append(moveLeftBtn, moveRightBtn, removeBtn);
+        bar.append(nameEl, controls);
+        card.append(thumb, bar);
+        previewGrid.appendChild(card);
+      });
+    }
+
+    function addFiles(fileList) {
+      if (isStitching) return;
+      const incoming = Array.from(fileList).filter(
+        (f) => f.type.startsWith("image/") || /\.(jpe?g|png|tiff?|webp|bmp)$/i.test(f.name)
+      );
+      if (!incoming.length) return;
+      selectedFiles = selectedFiles.concat(incoming);
+      hideStatus();
+      renderFileList();
+    }
+
+    function showLoading(msg) {
+      statusBanner.className = "status-banner visible loading";
+      statusSpinner.style.display = "block";
+      statusMessage.textContent = msg;
+    }
+
+    function showError(msg) {
+      statusBanner.className = "status-banner visible error";
+      statusSpinner.style.display = "none";
+      statusMessage.textContent = msg;
+    }
+
+    function hideStatus() {
+      statusBanner.className = "status-banner";
+      statusSpinner.style.display = "none";
+      statusMessage.textContent = "";
+    }
+
+    dropzone.addEventListener("click", () => fileInput.click());
+    dropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+
+    fileInput.addEventListener("change", (e) => {
+      addFiles(e.target.files);
+      fileInput.value = "";
+    });
+
+    ["dragenter", "dragover"].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.add("dragover");
+      });
+    });
+
+    ["dragleave", "drop"].forEach((evt) => {
+      dropzone.addEventListener(evt, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove("dragover");
+      });
+    });
+
+    dropzone.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files) {
+        addFiles(e.dataTransfer.files);
+      }
+    });
+
+    clearBtn.addEventListener("click", () => {
+      if (isStitching) return;
+      selectedFiles = [];
+      hideStatus();
+      renderFileList();
+    });
+
+    function setViewerControlsEnabled(enabled) {
+      resetViewBtn.disabled = !enabled;
+      autoRotateBtn.disabled = !enabled;
+      fullscreenBtn.disabled = !enabled;
+      if (enabled) {
+        downloadBtn.removeAttribute("aria-disabled");
+        downloadBtn.style.pointerEvents = "auto";
+        downloadBtn.style.opacity = "1";
+      } else {
+        downloadBtn.setAttribute("aria-disabled", "true");
+        downloadBtn.style.pointerEvents = "none";
+        downloadBtn.style.opacity = "0.42";
+      }
+    }
+
+    function mountViewer(imageUrl, width, height, haov, vaov) {
+      stageEmpty.classList.add("hidden");
+      panoramaEl.classList.add("active");
+
+      if (viewerInstance && typeof viewerInstance.destroy === "function") {
+        viewerInstance.destroy();
+        viewerInstance = null;
+      }
+
+      isAutoRotating = false;
+      autoRotateBtn.setAttribute("aria-pressed", "false");
+
+      const config = {
+        type: "equirectangular",
+        panorama: `${imageUrl}?t=${Date.now()}`,
+        autoLoad: true,
+        showZoomCtrl: true,
+        showFullscreenCtrl: true,
+        mouseZoom: true,
+        compass: false,
+      };
+
+      if (typeof haov === "number" && typeof vaov === "number" && haov > 0 && vaov > 0) {
+        const clampedHaov = Math.max(30, Math.min(360, haov));
+        const clampedVaov = Math.max(20, Math.min(180, vaov));
+        config.haov = clampedHaov;
+        config.vaov = clampedVaov;
+        config.minPitch = -clampedVaov / 2;
+        config.maxPitch = clampedVaov / 2;
+        if (clampedHaov < 350) {
+          config.minYaw = -clampedHaov / 2;
+          config.maxYaw = clampedHaov / 2;
+          config.hfov = Math.min(95, Math.max(45, clampedHaov * 0.72));
+        }
+      } else if (width && height && width / height > 2.05) {
+        const computedVaov = Math.max(30, Math.min(180, Math.round((360 * height) / width)));
+        config.haov = 360;
+        config.vaov = computedVaov;
+        config.minPitch = -computedVaov / 2;
+        config.maxPitch = computedVaov / 2;
+      }
+
+      viewerInstance = pannellum.viewer("panorama", config);
+      setViewerControlsEnabled(true);
+    }
+
+    function loadResultIntoStage(data) {
+      activeJobId = data.job_id;
+      engineBadge.className = `pill ${data.engine === "hugin" ? "hugin" : "opencv"}`;
+      engineBadge.textContent = data.engine === "hugin" ? "Engine: Hugin CLI" : "Engine: OpenCV Fallback";
+
+      jobBadge.style.display = "inline-flex";
+      jobBadge.textContent = `#${data.job_id}`;
+
+      if (data.width && data.height) {
+        dimBadge.style.display = "inline-flex";
+        dimBadge.textContent = `${data.width} × ${data.height} px`;
+      } else {
+        dimBadge.style.display = "none";
+      }
+
+      downloadBtn.href = data.output_url;
+      downloadBtn.download = data.filename || `pano_${data.job_id}.jpg`;
+
+      viewerHint.textContent = data.fallback_reason
+        ? "OpenCV fallback engaged due to low texture or Hugin alignment failure."
+        : "Drag to orbit · Scroll to zoom · Fullscreen button for immersive inspection";
+
+      mountViewer(data.output_url, data.width, data.height, data.haov, data.vaov);
+      renderHistoryStrip();
+    }
+
+    function renderHistoryStrip() {
+      if (sessionHistory.length <= 1) {
+        historyStrip.classList.remove("visible");
+        historyStrip.innerHTML = "";
+        return;
+      }
+      historyStrip.classList.add("visible");
+      historyStrip.innerHTML = "";
+      sessionHistory.forEach((item, idx) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `history-chip ${item.job_id === activeJobId ? "active" : ""}`;
+        chip.textContent = `Stitch ${idx + 1} (${item.engine})`;
+        chip.addEventListener("click", () => loadResultIntoStage(item));
+        historyStrip.appendChild(chip);
+      });
+    }
+
+    resetViewBtn.addEventListener("click", () => {
+      if (!viewerInstance) return;
+      viewerInstance.setPitch(0);
+      viewerInstance.setYaw(0);
+      viewerInstance.setHfov(100);
+    });
+
+    autoRotateBtn.addEventListener("click", () => {
+      if (!viewerInstance) return;
+      isAutoRotating = !isAutoRotating;
+      autoRotateBtn.setAttribute("aria-pressed", String(isAutoRotating));
+      if (isAutoRotating) {
+        viewerInstance.startAutoRotate(prefersReducedMotion ? -0.6 : -2);
+      } else {
+        viewerInstance.stopAutoRotate();
+      }
+    });
+
+    fullscreenBtn.addEventListener("click", () => {
+      if (!viewerInstance) return;
+      viewerInstance.toggleFullscreen();
+    });
+
+    stitchBtn.addEventListener("click", async () => {
+      if (isStitching) return;
+      if (selectedFiles.length < 2) {
+        showError("Select at least 2 overlapping images to start stitching.");
+        return;
+      }
+
+      const formData = new FormData();
+      selectedFiles.forEach((file) => formData.append("images", file));
+
+      isStitching = true;
+      renderFileList();
+      const startTime = Date.now();
+      showLoading("Running Hugin CLI pipeline… 0s");
+      stageLoading.classList.add("visible");
+      stageLoadingTitle.textContent = "Stitching 360° Equirectangular Panorama";
+      stageLoadingSub.textContent = `Processing ${selectedFiles.length} frames through pto_gen → cpfind → autooptimiser → nona → enblend (0s)`;
+
+      clearInterval(timerInterval);
+      timerInterval = setInterval(() => {
+        const secs = Math.floor((Date.now() - startTime) / 1000);
+        statusMessage.textContent = `Running Hugin CLI pipeline… ${secs}s`;
+        stageLoadingSub.textContent = `Processing ${selectedFiles.length} frames through pto_gen → cpfind → autooptimiser → nona → enblend (${secs}s)`;
+      }, 1000);
+
+      try {
+        const response = await fetch("/stitch", {
+          method: "POST",
+          body: formData,
+        });
+        let data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.error || `Server returned ${response.status}`);
+        }
+
+        if (response.status === 202 && data.job_id) {
+          const deadline = Date.now() + 300000;
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 2500));
+            const pollResp = await fetch(`/stitch/status/${encodeURIComponent(data.job_id)}`);
+            const pollData = await pollResp.json();
+            if (!pollResp.ok) {
+              throw new Error(pollData.error || `Status check failed (${pollResp.status})`);
+            }
+            if (pollData.stage_label) {
+              statusMessage.textContent = pollData.stage_label;
+              stageLoadingSub.textContent = `${pollData.stage_label} (${Math.floor((Date.now() - startTime) / 1000)}s)`;
+            }
+            if (pollData.status === "completed") {
+              data = pollData.result || pollData;
+              break;
+            }
+            if (pollData.status === "failed") {
+              throw new Error(pollData.error || "Stitching failed.");
+            }
+          }
+          if (!data.output_url) {
+            throw new Error("Stitching timed out waiting for server job.");
+          }
+        }
+
+        hideStatus();
+        sessionHistory.push(data);
+        loadResultIntoStage(data);
+      } catch (err) {
+        showError(`${err.message || "Stitching failed."} Try uploading frames with clearer visual overlap.`);
+      } finally {
+        clearInterval(timerInterval);
+        stageLoading.classList.remove("visible");
+        isStitching = false;
+        renderFileList();
+      }
+    });
+
+    checkHealth();
+  </script>
+</body>
+</html>

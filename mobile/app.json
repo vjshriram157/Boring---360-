@@ -1,0 +1,85 @@
+{
+  "expo": {
+    "name": "Boring360",
+    "slug": "boring360",
+    "scheme": [
+      "boring360",
+      "com.vijayshriram.boring360"
+    ],
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#08090C",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true
+        },
+        "NSMotionUsageDescription": "Allow Boring360 to use motion sensors for 360° gyroscope look."
+      }
+    },
+    "android": {
+      "package": "com.vijayshriram.boring360",
+      "googleServicesFile": "./google-services.json",
+      "adaptiveIcon": {
+        "backgroundColor": "#08090C",
+        "foregroundImage": "./assets/adaptive-icon.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Boring360 to select overlapping photos for 360° stitching.",
+          "cameraPermission": "Allow Boring360 to capture overlapping photos for 360° stitching.",
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow Boring360 to access your photo library.",
+          "savePhotosPermission": "Allow Boring360 to save stitched 360° panoramas to your gallery.",
+          "granularPermissions": [
+            "photo"
+          ]
+        }
+      ],
+      "expo-sharing",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Boring360 to use your camera for guided 360° sphere capture.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": false
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 140,
+          "resizeMode": "contain",
+          "backgroundColor": "#08090C"
+        }
+      ],
+      "expo-web-browser",
+      "@react-native-google-signin/google-signin"
+    ]
+  }
+}

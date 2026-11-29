@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: boring360-backend
+    runtime: docker
+    plan: standard
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "5000"

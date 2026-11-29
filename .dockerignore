@@ -1,0 +1,13 @@
+venv/
+mobile/
+uploads/
+outputs/
+bin/
+__pycache__/
+.agents/
+.git/
+*.apk
+weights/*.onnx
+weights/*.pth
+weights/*.part
+skills-lock.json
