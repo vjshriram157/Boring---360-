@@ -20,6 +20,7 @@ interface StitchingScreenProps {
   frameCount: number;
   aiQuality: AiQualityPreset;
   stitchProgress: StitchProgress;
+  onContinueInBackground?: () => void;
   onCancel: () => void;
 }
 
@@ -85,6 +86,7 @@ export function StitchingScreen({
   frameCount,
   aiQuality,
   stitchProgress,
+  onContinueInBackground,
   onCancel,
 }: StitchingScreenProps) {
   const insets = useSafeAreaInsets();
@@ -132,6 +134,7 @@ export function StitchingScreen({
   });
 
   const stage = deriveConsumerStage(stitchProgress, frameCount, aiQuality);
+  const isUploadedToCloud = stitchProgress.phase !== 'uploading';
   const ringSize = 184;
   const ringStroke = 5;
   const ringRadius = (ringSize - ringStroke * 2) / 2;
@@ -223,17 +226,42 @@ export function StitchingScreen({
             <Text style={styles.metaPct}>{stage.pct}%</Text>
           </View>
         </View>
+
+        {isUploadedToCloud ? (
+          <View style={styles.reassuranceCard}>
+            <View style={styles.reassuranceHeader}>
+              <Ionicons name="cloud-done-outline" size={18} color="#FACC15" />
+              <Text style={styles.reassuranceTitle}>Stitching in the Cloud</Text>
+            </View>
+            <Text style={styles.reassuranceBody}>
+              Your frames are safely uploaded. Feel free to leave or close the app; we'll notify you on your phone as soon as your 360° panorama is ready.
+            </Text>
+          </View>
+        ) : null}
       </View>
 
-      {/* Bottom Cancel Action */}
-      <Pressable
-        onPress={onCancel}
-        style={({ pressed }) => [styles.cancelBtn, pressed && styles.pressed]}
-        accessibilityLabel="Cancel stitching"
-      >
-        <Ionicons name="close-circle-outline" size={18} color={colors.textSecondary} />
-        <Text style={styles.cancelText}>Cancel Processing</Text>
-      </Pressable>
+      {/* Bottom Background / Cancel Actions */}
+      <View style={styles.bottomActions}>
+        {isUploadedToCloud && onContinueInBackground ? (
+          <Pressable
+            onPress={onContinueInBackground}
+            style={({ pressed }) => [styles.backgroundBtn, pressed && styles.pressed]}
+            accessibilityLabel="Continue stitching in background"
+          >
+            <Ionicons name="notifications-outline" size={18} color="#FACC15" />
+            <Text style={styles.backgroundBtnText}>Continue in Background</Text>
+          </Pressable>
+        ) : null}
+
+        <Pressable
+          onPress={onCancel}
+          style={({ pressed }) => [styles.cancelBtn, pressed && styles.pressed]}
+          accessibilityLabel="Cancel stitching"
+        >
+          <Ionicons name="close-circle-outline" size={18} color={colors.textSecondary} />
+          <Text style={styles.cancelText}>Cancel Processing</Text>
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -375,6 +403,53 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+  },
+  reassuranceCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: radii.md,
+    backgroundColor: '#141417',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.30)',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 6,
+  },
+  reassuranceHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  reassuranceTitle: {
+    color: '#FEF08A',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  reassuranceBody: {
+    color: colors.textSecondary,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  bottomActions: {
+    alignItems: 'center',
+    gap: 10,
+  },
+  backgroundBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 22,
+    height: 46,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(250, 204, 21, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.45)',
+  },
+  backgroundBtnText: {
+    color: '#FEF08A',
+    fontSize: 14,
+    fontWeight: '700',
   },
   cancelBtn: {
     alignSelf: 'center',

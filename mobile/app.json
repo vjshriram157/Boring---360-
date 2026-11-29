@@ -79,7 +79,14 @@
         }
       ],
       "expo-web-browser",
-      "@react-native-google-signin/google-signin"
+      "@react-native-google-signin/google-signin",
+      [
+        "expo-notifications",
+        {
+          "color": "#FACC15",
+          "defaultChannel": "boring360-stitch"
+        }
+      ]
     ]
   }
 }

@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
-import type { AiQualityPreset, SelectedFrame, StitchResponse } from '../types';
+import type { AiQualityPreset, PanoramaHistoryItem, SelectedFrame, StitchResponse } from '../types';
 
 export const DEFAULT_SERVER_URL = 'https://vijay-shriram157--boring360-web.us-east.modal.run';
 const AI_QUALITY_STORAGE_KEY = '@boring360/ai_quality';
@@ -432,10 +432,11 @@ export function buildStitchMultipartFormData(
 }
 
 const POLL_INTERVAL_MS = 2500;
+const POLL_MAX_BACKOFF_MS = 12000;
 const POLL_REQUEST_TIMEOUT_MS = 15000;
-const MAX_POLL_WAIT_MS = 6 * 60 * 1000;
+export const MAX_POLL_WAIT_MS = 15 * 60 * 1000;
 
-interface StitchStatusPayload {
+export interface StitchStatusPayload {
   job_id?: string;
   status?: 'queued' | 'stitching' | 'enhancing' | 'completed' | 'failed' | string;
   progress?: number;
@@ -443,6 +444,76 @@ interface StitchStatusPayload {
   error?: string;
   output_url?: string;
   result?: StitchResponse;
+}
+
+/** Build a viewer-ready PanoramaHistoryItem from a completed cloud StitchResponse. */
+export function resolveStitchResponseToHistoryItem(
+  result: StitchResponse,
+  serverUrl: string,
+  frameCount: number,
+  elapsedSeconds: number
+): PanoramaHistoryItem {
+  return {
+    ...result,
+    fullImageUrl: resolveOutputUrl(result.output_url, serverUrl),
+    createdAt: Date.now(),
+    frameCount,
+    elapsedSeconds,
+  };
+}
+
+/**
+ * Perform a single status poll against `GET /status/{jobId}` (falling back cleanly to
+ * `GET /stitch/status/{jobId}` if a server does not expose the `/status` alias).
+ */
+export async function fetchStitchStatusOnce(
+  serverUrl: string,
+  jobId: string,
+  parentSignal?: AbortSignal
+): Promise<StitchStatusPayload> {
+  const base = serverUrl.replace(/\/+$/, '');
+  const signal = parentSignal ?? new AbortController().signal;
+  const encodedId = encodeURIComponent(jobId);
+
+  let resp = await fetchWithTimeout(
+    `${base}/status/${encodedId}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    POLL_REQUEST_TIMEOUT_MS,
+    signal
+  );
+
+  if (resp.status === 404 || resp.status === 405) {
+    resp = await fetchWithTimeout(
+      `${base}/stitch/status/${encodedId}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      POLL_REQUEST_TIMEOUT_MS,
+      signal
+    );
+  }
+
+  let payload: StitchStatusPayload | null = null;
+  try {
+    payload = (await resp.json()) as StitchStatusPayload;
+  } catch {
+    payload = null;
+  }
+
+  if (!resp.ok) {
+    const errInfo = formatHttpErrorDetail(
+      resp.status,
+      payload ? JSON.stringify(payload) : '',
+      'Cloud studio status check failed'
+    );
+    throw new UploadRequestError(errInfo.message, errInfo.retryable);
+  }
+
+  return payload ?? { job_id: jobId, status: 'stitching' };
 }
 
 class UploadRequestError extends Error {
@@ -670,6 +741,11 @@ export function stitchPanorama(
     aiQuality?: AiQualityPreset;
     onUploadProgress?: (fraction: number, stageLabel?: string) => void;
     onUploadComplete?: () => void;
+    onJobQueued?: (jobInfo: {
+      jobId: string;
+      serverUrl: string;
+      aiQuality: AiQualityPreset;
+    }) => void;
     onProgress?: (stageLabel: string, progress: number, status?: string) => void;
   } = {}
 ): StitchUploadHandle {
@@ -887,43 +963,22 @@ export function stitchPanorama(
       const pollOnce = async () => {
         if (cancelled) return;
         if (Date.now() >= deadline) {
-          reject(new Error('Processing took longer than expected. Please try again.'));
+          reject(new Error('Processing took longer than 15 minutes. Please try again.'));
           return;
         }
 
         try {
-          const resp = await fetchWithTimeout(
-            `${base}/stitch/status/${encodeURIComponent(jobId)}`,
-            {
-              method: 'GET',
-              headers: { Accept: 'application/json' },
-            },
-            POLL_REQUEST_TIMEOUT_MS,
-            masterAbortController.signal
-          );
-          let payload: StitchStatusPayload | null = null;
-          try {
-            payload = (await resp.json()) as StitchStatusPayload;
-          } catch {
-            payload = null;
-          }
-
+          const payload = await fetchStitchStatusOnce(base, jobId, masterAbortController.signal);
           if (cancelled) return;
 
-          if (!resp.ok) {
-            const msg = payload?.error || `Cloud studio returned HTTP ${resp.status}.`;
-            reject(new Error(msg));
-            return;
-          }
-
           consecutiveNetworkErrors = 0;
-          const status = payload?.status || 'stitching';
-          const progress = typeof payload?.progress === 'number' ? payload.progress : 25;
-          const stageLabel = formatConsumerStageLabel(payload?.stage_label, status);
+          const status = payload.status || 'stitching';
+          const progress = typeof payload.progress === 'number' ? payload.progress : 25;
+          const stageLabel = formatConsumerStageLabel(payload.stage_label, status);
           callbacks.onProgress?.(stageLabel, progress, status);
 
           if (status === 'completed') {
-            const finalResult = (payload?.result ?? payload) as StitchResponse | null;
+            const finalResult = (payload.result ?? payload) as StitchResponse | null;
             if (finalResult && typeof finalResult.output_url === 'string') {
               resolve(finalResult);
             } else {
@@ -933,7 +988,7 @@ export function stitchPanorama(
           }
 
           if (status === 'failed') {
-            reject(new Error(payload?.error || 'Could not stitch panorama from these photos.'));
+            reject(new Error(payload.error || 'Could not stitch panorama from these photos.'));
             return;
           }
 
@@ -942,8 +997,9 @@ export function stitchPanorama(
           }, POLL_INTERVAL_MS);
         } catch (pollErr) {
           if (cancelled) return;
+          const isRetryable = pollErr instanceof UploadRequestError ? pollErr.retryable : true;
           consecutiveNetworkErrors += 1;
-          if (consecutiveNetworkErrors >= 5 || Date.now() >= deadline) {
+          if (!isRetryable || consecutiveNetworkErrors >= 60 || Date.now() >= deadline) {
             const msg =
               pollErr instanceof Error && pollErr.message
                 ? pollErr.message
@@ -951,9 +1007,13 @@ export function stitchPanorama(
             reject(new Error(msg));
             return;
           }
+          const retryDelayMs = Math.min(
+            POLL_MAX_BACKOFF_MS,
+            POLL_INTERVAL_MS * Math.min(5, 1 + Math.floor(consecutiveNetworkErrors / 3))
+          );
           pollTimer = setTimeout(() => {
             void pollOnce();
-          }, POLL_INTERVAL_MS);
+          }, retryDelayMs);
         }
       };
 
@@ -1069,6 +1129,7 @@ export function stitchPanorama(
 
         cleanupTempUploads();
         callbacks.onUploadProgress?.(1, `Uploaded ${total}/${total} frames`);
+        callbacks.onJobQueued?.({ jobId: queued.jobId, serverUrl: base, aiQuality });
         callbacks.onUploadComplete?.();
         startPollingJob(queued.jobId, queued.stageLabel, queued.progress);
       } catch (err) {
@@ -1099,3 +1160,101 @@ export function stitchPanorama(
 }
 
 export const startStitchUpload = stitchPanorama;
+
+/**
+ * Resume polling an already-queued cloud stitch job (e.g. after app reopen or resume).
+ * Shares the 15-minute window and resilient transient network backoff.
+ */
+export function pollStitchJobUntilDone(
+  jobId: string,
+  serverUrl: string,
+  callbacks: {
+    startedAt?: number;
+    onProgress?: (stageLabel: string, progress: number, status?: string) => void;
+  } = {}
+): StitchUploadHandle {
+  const masterAbortController = new AbortController();
+  let cancelled = false;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelReject: ((err: Error) => void) | null = null;
+
+  const promise = new Promise<StitchResponse>((resolve, reject) => {
+    cancelReject = reject;
+    const baseTime = callbacks.startedAt ?? Date.now();
+    const deadline = baseTime + MAX_POLL_WAIT_MS;
+    let consecutiveNetworkErrors = 0;
+
+    const pollOnce = async () => {
+      if (cancelled) return;
+      if (Date.now() >= deadline) {
+        reject(new Error('Processing took longer than 15 minutes. Please try again.'));
+        return;
+      }
+
+      try {
+        const payload = await fetchStitchStatusOnce(serverUrl, jobId, masterAbortController.signal);
+        if (cancelled) return;
+
+        consecutiveNetworkErrors = 0;
+        const status = payload.status || 'stitching';
+        const progress = typeof payload.progress === 'number' ? payload.progress : 25;
+        const stageLabel = formatConsumerStageLabel(payload.stage_label, status);
+        callbacks.onProgress?.(stageLabel, progress, status);
+
+        if (status === 'completed') {
+          const finalResult = (payload.result ?? payload) as StitchResponse | null;
+          if (finalResult && typeof finalResult.output_url === 'string') {
+            resolve(finalResult);
+          } else {
+            reject(new Error('Panorama finished without a valid image URL.'));
+          }
+          return;
+        }
+
+        if (status === 'failed') {
+          reject(new Error(payload.error || 'Could not stitch panorama from these photos.'));
+          return;
+        }
+
+        pollTimer = setTimeout(() => {
+          void pollOnce();
+        }, POLL_INTERVAL_MS);
+      } catch (pollErr) {
+        if (cancelled) return;
+        const isRetryable = pollErr instanceof UploadRequestError ? pollErr.retryable : true;
+        consecutiveNetworkErrors += 1;
+        if (!isRetryable || consecutiveNetworkErrors >= 60 || Date.now() >= deadline) {
+          const msg =
+            pollErr instanceof Error && pollErr.message
+              ? pollErr.message
+              : 'Connection interrupted while processing your panorama.';
+          reject(new Error(msg));
+          return;
+        }
+        const retryDelayMs = Math.min(
+          POLL_MAX_BACKOFF_MS,
+          POLL_INTERVAL_MS * Math.min(5, 1 + Math.floor(consecutiveNetworkErrors / 3))
+        );
+        pollTimer = setTimeout(() => {
+          void pollOnce();
+        }, retryDelayMs);
+      }
+    };
+
+    void pollOnce();
+  });
+
+  return {
+    promise,
+    abort: () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      masterAbortController.abort();
+      cancelReject?.(new Error('Stitching request cancelled.'));
+    },
+  };
+}

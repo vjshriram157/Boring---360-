@@ -60,7 +60,7 @@ ENHANCER.initialize()
 STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
 STITCH_JOB_TTL_SEC = 1800
-STITCH_RETRIEVED_GRACE_SEC = 120
+STITCH_RETRIEVED_GRACE_SEC = 600
 
 
 def _prune_expired_jobs_locked(now: float) -> None:
@@ -883,7 +883,7 @@ def apply_exclusive_object_ownership_masks(
     if eff_w <= 0 or eff_h <= 0:
         return 0
 
-    candidates: list[dict[str, Any]] = []
+    prep_inputs: list[dict[str, Any]] = []
     for f_idx, frame in enumerate(frames):
         valid_count = frame["orig_valid_count"]
         if valid_count < 400:
@@ -892,45 +892,91 @@ def apply_exclusive_object_ownership_masks(
         rgb = frame["rgba"][:, :, :3].copy()
         rgb[~frame["valid"]] = 114
         dist_map = cv2.distanceTransform(frame["valid"].astype(np.uint8), cv2.DIST_L2, 5)
+        prep_inputs.append(
+            {
+                "f_idx": f_idx,
+                "frame": frame,
+                "rgb": rgb,
+                "dist_map": dist_map,
+                "valid_count": valid_count,
+            }
+        )
 
+    candidates: list[dict[str, Any]] = []
+    yolo_batch_size = 8
+    for batch_start in range(0, len(prep_inputs), yolo_batch_size):
+        chunk = prep_inputs[batch_start : batch_start + yolo_batch_size]
+        batch_rgbs = [item["rgb"] for item in chunk]
+        batch_results: list[Any] = []
         try:
-            results = yolo_model.predict(rgb, conf=0.28, verbose=False, retina_masks=True)
+            raw_results = yolo_model.predict(
+                batch_rgbs,
+                batch=len(batch_rgbs),
+                conf=0.28,
+                verbose=False,
+                retina_masks=True,
+            )
+            batch_results = list(raw_results) if raw_results is not None else []
         except Exception as exc:
-            logger.warning("YOLO segmentation failed on %s: %s", frame["path"].name, exc)
-            continue
+            logger.warning("Batched YOLO segmentation failed (%s); falling back per-frame.", exc)
+            batch_results = []
+            for item in chunk:
+                try:
+                    single = yolo_model.predict(
+                        item["rgb"],
+                        conf=0.28,
+                        verbose=False,
+                        retina_masks=True,
+                    )
+                    batch_results.append(single[0] if single else None)
+                except Exception as inner_exc:
+                    logger.warning(
+                        "YOLO segmentation failed on %s: %s",
+                        item["frame"]["path"].name,
+                        inner_exc,
+                    )
+                    batch_results.append(None)
 
-        if not results:
-            continue
-        res = results[0]
-        if res.masks is None or res.boxes is None:
-            continue
-
-        masks_data = res.masks.data.cpu().numpy()
-        cls_ids = res.boxes.cls.cpu().numpy()
-        fh, fw = frame["h"], frame["w"]
-
-        for obj_idx in range(len(masks_data)):
-            raw_m = masks_data[obj_idx]
-            if raw_m.shape[0] != fh or raw_m.shape[1] != fw:
-                raw_m = cv2.resize(raw_m.astype(np.float32), (fw, fh), interpolation=cv2.INTER_NEAREST)
-            local_mask = (raw_m > 0.5) & frame["valid"]
-            area = int(np.count_nonzero(local_mask))
-            if area < 120 or area > int(0.70 * valid_count):
+        for item, res in zip(chunk, batch_results):
+            if res is None or res.masks is None or res.boxes is None:
                 continue
 
-            mean_dist = float(dist_map[local_mask].mean())
-            min_dist = float(dist_map[local_mask].min())
-            completeness_score = float(area) * (1.0 + 0.08 * mean_dist) * (1.0 if min_dist >= 4.0 else 0.45)
+            f_idx = item["f_idx"]
+            frame = item["frame"]
+            dist_map = item["dist_map"]
+            valid_count = item["valid_count"]
+            masks_data = res.masks.data.cpu().numpy()
+            cls_ids = res.boxes.cls.cpu().numpy()
+            fh, fw = frame["h"], frame["w"]
 
-            candidates.append(
-                {
-                    "frame_idx": f_idx,
-                    "cls_id": int(cls_ids[obj_idx]) if obj_idx < len(cls_ids) else -1,
-                    "score": completeness_score,
-                    "area": area,
-                    "local_mask": local_mask,
-                }
-            )
+            for obj_idx in range(len(masks_data)):
+                raw_m = masks_data[obj_idx]
+                if raw_m.shape[0] != fh or raw_m.shape[1] != fw:
+                    raw_m = cv2.resize(
+                        raw_m.astype(np.float32), (fw, fh), interpolation=cv2.INTER_NEAREST
+                    )
+                local_mask = (raw_m > 0.5) & frame["valid"]
+                area = int(np.count_nonzero(local_mask))
+                if area < 120 or area > int(0.70 * valid_count):
+                    continue
+
+                mean_dist = float(dist_map[local_mask].mean())
+                min_dist = float(dist_map[local_mask].min())
+                completeness_score = (
+                    float(area)
+                    * (1.0 + 0.08 * mean_dist)
+                    * (1.0 if min_dist >= 4.0 else 0.45)
+                )
+
+                candidates.append(
+                    {
+                        "frame_idx": f_idx,
+                        "cls_id": int(cls_ids[obj_idx]) if obj_idx < len(cls_ids) else -1,
+                        "score": completeness_score,
+                        "area": area,
+                        "local_mask": local_mask,
+                    }
+                )
 
     if not candidates:
         return 0
@@ -1180,8 +1226,20 @@ def align_overlaps_with_optical_flow(
         ref_u8 = np.clip(ref_gray, 0, 255).astype(np.uint8)
         frm_norm[~ov_crop] = ref_u8[~ov_crop]
 
+        ch, cw = by1 - by0, bx1 - bx0
         try:
-            flow = dis.calc(ref_u8, frm_norm, None)
+            # Compute DISOpticalFlow at 0.5x resolution on overlap band, then scale 2.0x for full-res cv2.remap
+            if ch >= 32 and cw >= 32:
+                dw = max(16, cw // 2)
+                dh = max(16, ch // 2)
+                ref_half = cv2.resize(ref_u8, (dw, dh), interpolation=cv2.INTER_AREA)
+                frm_half = cv2.resize(frm_norm, (dw, dh), interpolation=cv2.INTER_AREA)
+                flow_half = dis.calc(ref_half, frm_half, None)
+                flow_half[:, :, 0] *= cw / float(dw)
+                flow_half[:, :, 1] *= ch / float(dh)
+                flow = cv2.resize(flow_half, (cw, ch), interpolation=cv2.INTER_LINEAR)
+            else:
+                flow = dis.calc(ref_u8, frm_norm, None)
         except Exception as exc:
             logger.warning("DIS optical flow skipped on %s: %s", f["path"].name, exc)
             _commit_to_ref(f)
@@ -1197,7 +1255,6 @@ def align_overlaps_with_optical_flow(
         ramp = np.clip(1.0 - (non_ov_dist / 28.0), 0.0, 1.0).astype(np.float32)
         flow *= ramp[..., None]
 
-        ch, cw = by1 - by0, bx1 - bx0
         grid_x, grid_y = np.meshgrid(np.arange(cw, dtype=np.float32), np.arange(ch, dtype=np.float32))
         map_x = grid_x + flow[:, :, 0]
         map_y = grid_y + flow[:, :, 1]
@@ -2444,6 +2501,7 @@ def session_start_stitch(session_id: str):
         return jsonify({"error": f"Failed to queue stitch job: {exc}", "job_id": job_id}), 422
 
 
+@app.route("/status/<job_id>", methods=["GET"])
 @app.route("/stitch/status/<job_id>", methods=["GET"])
 def stitch_status(job_id: str):
     now = time.time()

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, StyleSheet, View } from 'react-native';
+import { Alert, AppState, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import * as ImagePicker from 'expo-image-picker';
+import * as Notifications from 'expo-notifications';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
@@ -19,16 +20,31 @@ import { StudioServerModal } from './src/components/StudioServerModal';
 import { getFirebaseAuthInstance } from './src/config/firebase';
 import {
   DEFAULT_SERVER_URL,
+  fetchStitchStatusOnce,
   loadAiQuality,
   loadServerUrl,
+  pollStitchJobUntilDone,
   prewarmCloudStudio,
   resetServerUrl,
   resolveOutputUrl,
+  resolveStitchResponseToHistoryItem,
   saveAiQuality,
   saveServerUrl,
   startStitchUpload,
   type StitchUploadHandle,
 } from './src/services/api';
+import {
+  type ActiveStitchJobRecord,
+  checkPersistedStitchJobStatus,
+  clearActiveStitchJob,
+  defineBackgroundStitchTask,
+  loadActiveStitchJob,
+  registerBackgroundStitchFetch,
+  requestNotificationPermission,
+  saveActiveStitchJob,
+  sendPanoramaReadyNotification,
+  updateActiveStitchJob,
+} from './src/services/backgroundStitchService';
 import {
   deleteSavedPanorama,
   loadSavedPanoramas,
@@ -42,8 +58,10 @@ import type {
   SavedPanoramaItem,
   SelectedFrame,
   StitchProgress,
+  StitchResponse,
 } from './src/types';
 
+defineBackgroundStitchTask();
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
 const GUEST_SESSION_KEY = '@boring360/guest_session';
@@ -102,14 +120,18 @@ function StudioRoot() {
   const [serverModalOpen, setServerModalOpen] = useState(false);
 
   const [frames, setFrames] = useState<SelectedFrame[]>([]);
+  const [activeStitchFrameCount, setActiveStitchFrameCount] = useState<number>(0);
   const [stitchError, setStitchError] = useState<string | null>(null);
   const [stitchProgress, setStitchProgress] = useState<StitchProgress | null>(null);
+  const [isBackgroundedStitch, setIsBackgroundedStitch] = useState(false);
   const [savedPanoramas, setSavedPanoramas] = useState<SavedPanoramaItem[]>([]);
   const [activePanorama, setActivePanorama] = useState<PanoramaHistoryItem | null>(null);
   const [viewerVisible, setViewerVisible] = useState(false);
 
   const uploadHandleRef = useRef<StitchUploadHandle | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isBackgroundedStitchRef = useRef(false);
+  isBackgroundedStitchRef.current = isBackgroundedStitch;
 
   // Load saved 360° collection persisted on-device via explicit "Save to Gallery"
   useEffect(() => {
@@ -234,6 +256,198 @@ function StudioRoot() {
     setStitchError(null);
   }, []);
 
+  const openCompletedStitch = useCallback(
+    async (
+      result: StitchResponse,
+      usedServerUrl: string,
+      frameCount: number,
+      startedAt: number
+    ) => {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      uploadHandleRef.current = null;
+      setStitchProgress(null);
+      setIsBackgroundedStitch(false);
+      await clearActiveStitchJob();
+
+      const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const historyItem = resolveStitchResponseToHistoryItem(
+        result,
+        usedServerUrl,
+        frameCount,
+        elapsed
+      );
+      setActivePanorama(historyItem);
+      setViewerVisible(true);
+    },
+    []
+  );
+
+  const attachForegroundPollToSavedJob = useCallback(
+    (job: ActiveStitchJobRecord) => {
+      if (uploadHandleRef.current) return;
+
+      const startedAt = job.startedAt || Date.now();
+      setActiveStitchFrameCount(job.frameCount);
+      setIsBackgroundedStitch(true);
+      setActiveScreen('home');
+      setStitchError(null);
+      setStitchProgress({
+        phase: job.status === 'enhancing' ? 'enhancing' : 'stitching',
+        uploadProgress: 1,
+        serverProgress: job.serverProgress ?? 20,
+        stageLabel: job.stageLabel || 'Aligning 360° room view...',
+        elapsedSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
+      });
+
+      if (timerRef.current) clearInterval(timerRef.current);
+      timerRef.current = setInterval(() => {
+        const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        setStitchProgress((prev) => (prev ? { ...prev, elapsedSeconds: secs } : null));
+      }, 1000);
+
+      const handle = pollStitchJobUntilDone(job.jobId, job.serverUrl, {
+        startedAt,
+        onProgress: (stageLabel, progress, status) => {
+          setStitchProgress((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  phase: status === 'enhancing' ? 'enhancing' : 'stitching',
+                  uploadProgress: 1,
+                  serverProgress: progress,
+                  stageLabel,
+                }
+              : null
+          );
+          void updateActiveStitchJob({
+            status: status === 'enhancing' ? 'enhancing' : 'stitching',
+            stageLabel,
+            serverProgress: progress,
+          });
+        },
+      });
+      uploadHandleRef.current = handle;
+
+      handle.promise
+        .then(async (result) => {
+          const fullUrl = resolveOutputUrl(result.output_url, job.serverUrl);
+          if (AppState.currentState !== 'active') {
+            await saveActiveStitchJob({
+              ...job,
+              status: 'completed',
+              stageLabel: 'Ready',
+              serverProgress: 100,
+              result,
+              notifiedCompleted: true,
+            });
+            await sendPanoramaReadyNotification(result.job_id, fullUrl);
+            uploadHandleRef.current = null;
+            return;
+          }
+          await openCompletedStitch(result, job.serverUrl, job.frameCount, startedAt);
+        })
+        .catch(async (err) => {
+          const message = err instanceof Error ? err.message : 'Unable to stitch panorama.';
+          if (timerRef.current) {
+            clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          uploadHandleRef.current = null;
+          setStitchProgress(null);
+          setIsBackgroundedStitch(false);
+          await clearActiveStitchJob();
+          if (message !== 'Stitching request cancelled.') {
+            setStitchError(message);
+          }
+        });
+    },
+    [openCompletedStitch]
+  );
+
+  const syncPersistedStitchJob = useCallback(async () => {
+    const job = await checkPersistedStitchJobStatus();
+    if (!job) return;
+
+    if (job.status === 'completed' && job.result) {
+      await openCompletedStitch(job.result, job.serverUrl, job.frameCount, job.startedAt);
+      return;
+    }
+
+    if (job.status === 'failed') {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
+      uploadHandleRef.current = null;
+      setStitchProgress(null);
+      setIsBackgroundedStitch(false);
+      await clearActiveStitchJob();
+      setStitchError(job.error || 'Could not stitch panorama in the cloud.');
+      return;
+    }
+
+    if (!uploadHandleRef.current) {
+      attachForegroundPollToSavedJob(job);
+    }
+  }, [attachForegroundPollToSavedJob, openCompletedStitch]);
+
+  useEffect(() => {
+    void syncPersistedStitchJob();
+
+    Notifications.getLastNotificationResponseAsync()
+      .then(async (response) => {
+        const data = response?.notification.request.content.data as
+          | { jobId?: string }
+          | undefined;
+        if (!data?.jobId) return;
+        const job = await loadActiveStitchJob();
+        if (job && job.jobId === data.jobId && job.result) {
+          await openCompletedStitch(job.result, job.serverUrl, job.frameCount, job.startedAt);
+          return;
+        }
+        const activeUrl = job?.serverUrl || (await loadServerUrl());
+        const status = await fetchStitchStatusOnce(activeUrl, data.jobId).catch(() => null);
+        const result = (status?.result ?? status) as StitchResponse | null;
+        if (status?.status === 'completed' && result?.output_url) {
+          await openCompletedStitch(result, activeUrl, job?.frameCount ?? 0, job?.startedAt ?? Date.now());
+        }
+      })
+      .catch(() => {});
+
+    const notifSub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const data = response.notification.request.content.data as { jobId?: string } | undefined;
+      void (async () => {
+        const job = await loadActiveStitchJob();
+        if (job && (!data?.jobId || job.jobId === data.jobId) && job.result) {
+          await openCompletedStitch(job.result, job.serverUrl, job.frameCount, job.startedAt);
+          return;
+        }
+        if (data?.jobId) {
+          const activeUrl = job?.serverUrl || (await loadServerUrl());
+          const status = await fetchStitchStatusOnce(activeUrl, data.jobId).catch(() => null);
+          const result = (status?.result ?? status) as StitchResponse | null;
+          if (status?.status === 'completed' && result?.output_url) {
+            await openCompletedStitch(result, activeUrl, job?.frameCount ?? 0, job?.startedAt ?? Date.now());
+          }
+        }
+      })();
+    });
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void syncPersistedStitchJob();
+      }
+    });
+
+    return () => {
+      notifSub.remove();
+      appStateSub.remove();
+    };
+  }, [openCompletedStitch, syncPersistedStitchJob]);
+
   const handleCancelStitch = useCallback(() => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
@@ -242,14 +456,25 @@ function StudioRoot() {
     uploadHandleRef.current?.abort();
     uploadHandleRef.current = null;
     setStitchProgress(null);
+    setIsBackgroundedStitch(false);
+    void clearActiveStitchJob();
+  }, []);
+
+  const handleContinueInBackground = useCallback(() => {
+    setIsBackgroundedStitch(true);
+    setActiveScreen('home');
   }, []);
 
   const runStitchForFrames = useCallback(
     async (targetFrames: SelectedFrame[]) => {
       if (stitchProgress || targetFrames.length < 3) return;
       setStitchError(null);
+      setIsBackgroundedStitch(false);
+      setActiveStitchFrameCount(targetFrames.length);
+      void requestNotificationPermission();
 
       const startedAt = Date.now();
+      const queuedJobRef: { current: ActiveStitchJobRecord | null } = { current: null };
       setStitchProgress({
         phase: 'uploading',
         uploadProgress: 0,
@@ -278,6 +503,23 @@ function StudioRoot() {
               : null
           );
         },
+        onJobQueued: ({ jobId, serverUrl: queuedServerUrl, aiQuality: queuedQuality }) => {
+          const record: ActiveStitchJobRecord = {
+            jobId,
+            serverUrl: queuedServerUrl,
+            enhance: true,
+            aiQuality: queuedQuality,
+            frameCount: targetFrames.length,
+            startedAt,
+            status: 'stitching',
+            stageLabel: 'Aligning 360° room view...',
+            serverProgress: 8,
+            notifiedCompleted: false,
+          };
+          queuedJobRef.current = record;
+          void saveActiveStitchJob(record);
+          void registerBackgroundStitchFetch();
+        },
         onUploadComplete: () => {
           setStitchProgress((prev) =>
             prev
@@ -292,57 +534,71 @@ function StudioRoot() {
           );
         },
         onProgress: (stageLabel, progress, status) => {
+          const normalizedStatus =
+            status === 'uploading'
+              ? 'uploading'
+              : status === 'enhancing'
+                ? 'enhancing'
+                : 'stitching';
           setStitchProgress((prev) =>
             prev
               ? {
                   ...prev,
-                  phase:
-                    status === 'uploading'
-                      ? 'uploading'
-                      : status === 'enhancing'
-                        ? 'enhancing'
-                        : 'stitching',
+                  phase: normalizedStatus,
                   uploadProgress: status === 'uploading' ? prev.uploadProgress : 1,
                   serverProgress: progress,
                   stageLabel,
                 }
               : null
           );
+          if (normalizedStatus !== 'uploading') {
+            void updateActiveStitchJob({
+              status: normalizedStatus,
+              stageLabel,
+              serverProgress: progress,
+            });
+          }
         },
       });
       uploadHandleRef.current = handle;
 
       try {
         const result = await handle.promise;
-        const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-        const activeUrl = await loadServerUrl();
+        const activeUrl = queuedJobRef.current?.serverUrl || (await loadServerUrl());
         const fullImageUrl = resolveOutputUrl(result.output_url, activeUrl);
 
-        const historyItem: PanoramaHistoryItem = {
-          ...result,
-          fullImageUrl,
-          createdAt: Date.now(),
-          frameCount: targetFrames.length,
-          elapsedSeconds: elapsed,
-        };
+        if (AppState.currentState !== 'active') {
+          if (queuedJobRef.current) {
+            await saveActiveStitchJob({
+              ...queuedJobRef.current,
+              status: 'completed',
+              stageLabel: 'Ready',
+              serverProgress: 100,
+              result,
+              notifiedCompleted: true,
+            });
+          }
+          await sendPanoramaReadyNotification(result.job_id, fullImageUrl);
+          return;
+        }
 
-        setActivePanorama(historyItem);
-        setViewerVisible(true);
+        await openCompletedStitch(result, activeUrl, targetFrames.length, startedAt);
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to stitch panorama.';
-        if (message !== 'Stitching request cancelled.') {
-          setStitchError(message);
-        }
-      } finally {
         if (timerRef.current) {
           clearInterval(timerRef.current);
           timerRef.current = null;
         }
         uploadHandleRef.current = null;
         setStitchProgress(null);
+        setIsBackgroundedStitch(false);
+        await clearActiveStitchJob();
+        if (message !== 'Stitching request cancelled.') {
+          setStitchError(message);
+        }
       }
     },
-    [aiQuality, stitchProgress]
+    [aiQuality, openCompletedStitch, stitchProgress]
   );
 
   const handleUploadGalleryAndStitch = useCallback(async () => {
@@ -359,7 +615,7 @@ function StudioRoot() {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
-      selectionLimit: 34,
+      selectionLimit: 44,
       orderedSelection: true,
       quality: 0.9,
       preferredAssetRepresentationMode:
@@ -370,7 +626,7 @@ function StudioRoot() {
       return;
     }
 
-    const picked = result.assets.slice(0, 34).map((asset, idx) => assetToFrame(asset, 'gallery', idx));
+    const picked = result.assets.slice(0, 44).map((asset, idx) => assetToFrame(asset, 'gallery', idx));
     if (picked.length < 3) {
       Alert.alert(
         'Select More Photos',
@@ -412,11 +668,12 @@ function StudioRoot() {
       {!showSplashOverlay && authReady ? (
         user ? (
           <>
-            {stitchProgress ? (
+            {stitchProgress && !isBackgroundedStitch ? (
               <StitchingScreen
-                frameCount={frames.length}
+                frameCount={activeStitchFrameCount || frames.length}
                 aiQuality={aiQuality}
                 stitchProgress={stitchProgress}
+                onContinueInBackground={handleContinueInBackground}
                 onCancel={handleCancelStitch}
               />
             ) : activeScreen === 'camera' ? (
@@ -448,6 +705,7 @@ function StudioRoot() {
                 onOpenServerSettings={() => setServerModalOpen(true)}
                 onOpenProTips={() => setPostureModalMode('tips')}
                 onChangeAiQuality={handleChangeAiQuality}
+                onResumeStitchView={() => setIsBackgroundedStitch(false)}
                 onCancelStitch={handleCancelStitch}
                 onDismissError={() => setStitchError(null)}
                 onOpenSavedPanorama={(saved) => {

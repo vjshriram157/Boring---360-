@@ -34,6 +34,7 @@ interface HomeScreenProps {
   onOpenServerSettings: () => void;
   onOpenProTips: () => void;
   onChangeAiQuality: (quality: AiQualityPreset) => void;
+  onResumeStitchView?: () => void;
   onCancelStitch: () => void;
   onDismissError: () => void;
   onOpenSavedPanorama: (item: SavedPanoramaItem) => void;
@@ -78,6 +79,7 @@ export function HomeScreen({
   onOpenServerSettings,
   onOpenProTips,
   onChangeAiQuality,
+  onResumeStitchView,
   onCancelStitch,
   onDismissError,
   onOpenSavedPanorama,
@@ -145,23 +147,41 @@ export function HomeScreen({
       >
         {/* Active Cloud Stitch Progress / Error Card */}
         {stitchProgress ? (
-          <View style={styles.statusCard}>
+          <Pressable
+            onPress={onResumeStitchView}
+            disabled={!onResumeStitchView}
+            style={({ pressed }) => [styles.statusCard, pressed && onResumeStitchView && styles.cardPressed]}
+          >
             <View style={styles.statusHeader}>
               <ActivityIndicator size="small" color={colors.ok} />
-              <Text style={styles.statusTitle} numberOfLines={1}>
-                {stitchProgress.phase === 'uploading'
-                  ? `Uploading photos (${Math.round(stitchProgress.uploadProgress * 100)}%)...`
-                  : stitchProgress.stageLabel || 'Preparing cloud studio...'}
-              </Text>
+              <View style={styles.statusTextCol}>
+                <Text style={styles.statusTitle} numberOfLines={1}>
+                  {stitchProgress.phase === 'uploading'
+                    ? `Uploading photos (${Math.round(stitchProgress.uploadProgress * 100)}%)...`
+                    : 'Cloud Stitch in Progress…'}
+                </Text>
+                {stitchProgress.phase !== 'uploading' ? (
+                  <Text style={styles.statusSub} numberOfLines={1}>
+                    {stitchProgress.stageLabel || 'We’ll notify you when your 360° view is ready'}
+                  </Text>
+                ) : null}
+              </View>
               <Text style={styles.statusTimer}>{formatElapsed(stitchProgress.elapsedSeconds)}</Text>
-              <Pressable onPress={onCancelStitch} hitSlop={8} accessibilityLabel="Cancel stitching">
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onCancelStitch();
+                }}
+                hitSlop={8}
+                accessibilityLabel="Cancel stitching"
+              >
                 <Ionicons name="close" size={18} color={colors.textSecondary} />
               </Pressable>
             </View>
             <View style={styles.progressTrack}>
               <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
             </View>
-          </View>
+          </Pressable>
         ) : stitchError ? (
           <View style={[styles.statusCard, styles.errorCard]}>
             <View style={styles.statusHeader}>
@@ -840,11 +860,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
-  statusTitle: {
+  statusTextCol: {
     flex: 1,
+    gap: 2,
+  },
+  statusTitle: {
     color: colors.textPrimary,
     fontSize: 13.5,
-    fontWeight: '600',
+    fontWeight: '700',
+  },
+  statusSub: {
+    color: colors.textSecondary,
+    fontSize: 11.5,
   },
   statusTimer: {
     color: colors.textSecondary,

@@ -131,7 +131,7 @@ def web():
                 except Exception:
                     pass
         elif (
-            path.startswith("/stitch/status/")
+            (path.startswith("/stitch/status/") or path.startswith("/status/"))
             and response.status_code == 200
             and response.is_json
         ):
