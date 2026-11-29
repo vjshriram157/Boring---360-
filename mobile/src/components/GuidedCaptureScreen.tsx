@@ -49,6 +49,7 @@ import {
   LINEAR_SHAKE_THRESHOLD_G,
   type ProjectedTarget,
   projectTargetToScreen,
+  safeFinite,
   type SharpnessEvaluation,
   SPHERE_ROW_GROUPS,
   SPHERE_TARGETS,
@@ -129,7 +130,60 @@ async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvalu
   }
 }
 
-export function GuidedCaptureScreen({
+interface CaptureErrorBoundaryState {
+  hasError: boolean;
+}
+
+class CaptureErrorBoundary extends React.Component<
+  { onExit: () => void; children: React.ReactNode },
+  CaptureErrorBoundaryState
+> {
+  state: CaptureErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): CaptureErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    console.error('GuidedCaptureScreen crashed:', error);
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError) {
+      return (
+        <View style={styles.permissionRoot}>
+          <View style={styles.permissionPanel}>
+            <Ionicons name="warning-outline" size={28} color={colors.accent} />
+            <Text style={styles.permissionTitle}>Camera Capture Interrupted</Text>
+            <Pressable
+              onPress={() => this.setState({ hasError: false })}
+              style={({ pressed }) => [styles.permissionBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.permissionBtnText}>Retry Camera</Text>
+            </Pressable>
+            <Pressable
+              onPress={this.props.onExit}
+              style={({ pressed }) => [styles.permissionSecondary, pressed && styles.pressed]}
+            >
+              <Text style={styles.permissionSecondaryText}>Back to Home</Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function GuidedCaptureScreen(props: GuidedCaptureScreenProps) {
+  return (
+    <CaptureErrorBoundary onExit={props.onExit}>
+      <GuidedCaptureScreenInner {...props} />
+    </CaptureErrorBoundary>
+  );
+}
+
+function GuidedCaptureScreenInner({
   isActive = true,
   serverUrl,
   frames,
@@ -593,6 +647,7 @@ export function GuidedCaptureScreen({
 
         DeviceMotion.setUpdateInterval(16);
         subscription = DeviceMotion.addListener((data: DeviceMotionMeasurement) => {
+          try {
           if (!data.rotation) return;
           // Anchor directly to Android hardware-fused TYPE_ROTATION_VECTOR attitude (alpha, beta, gamma)
           const basis = getCameraBasis(
@@ -791,6 +846,9 @@ export function GuidedCaptureScreen({
               setFocusMode('off');
             }
           }
+          } catch {
+            // Ignore transient malformed sensor frames
+          }
         });
       } catch {
         if (active) setMotionSensorAvailable(false);
@@ -835,6 +893,32 @@ export function GuidedCaptureScreen({
     setHoldProgress(0);
     onResetCapture();
   }, [clearFocusPulseTimer, onResetCapture, setSteadyBannerSafe]);
+
+  const handleReticlePress = useCallback(() => {
+    if (
+      !isActive ||
+      isCapturingRef.current ||
+      !cameraReadyRef.current ||
+      stitchActiveRef.current ||
+      guideVisibleRef.current
+    ) {
+      return;
+    }
+    const basis = latestBasisRef.current;
+    const refYaw = refYawRef.current;
+    const captured = capturedIdsRef.current;
+    const candidate =
+      nearestUncaptured &&
+      !captured.has(nearestUncaptured.target.id) &&
+      isTargetStrictlyInsideBox(nearestUncaptured.target, basis, refYaw)
+        ? nearestUncaptured.target
+        : GUIDED_CAPTURE_SEQUENCE.find(
+            (t) => !captured.has(t.id) && isTargetStrictlyInsideBox(t, basis, refYaw)
+          );
+    if (candidate) {
+      void snapPhoto(candidate);
+    }
+  }, [isActive, nearestUncaptured, snapPhoto]);
 
   const capturedSphereCount = capturedTargetIds.size;
   const coveragePct = Math.round((capturedSphereCount / SPHERE_TARGETS.length) * 100);
@@ -958,31 +1042,6 @@ export function GuidedCaptureScreen({
     );
   }
 
-  const handleReticlePress = useCallback(() => {
-    if (
-      !isActive ||
-      isCapturingRef.current ||
-      !cameraReadyRef.current ||
-      stitchActiveRef.current ||
-      guideVisibleRef.current
-    ) {
-      return;
-    }
-    const basis = latestBasisRef.current;
-    const refYaw = refYawRef.current;
-    const captured = capturedIdsRef.current;
-    const candidate =
-      nearestUncaptured && !captured.has(nearestUncaptured.target.id) &&
-      isTargetStrictlyInsideBox(nearestUncaptured.target, basis, refYaw)
-        ? nearestUncaptured.target
-        : GUIDED_CAPTURE_SEQUENCE.find(
-            (t) => !captured.has(t.id) && isTargetStrictlyInsideBox(t, basis, refYaw)
-          );
-    if (candidate) {
-      void snapPhoto(candidate);
-    }
-  }, [isActive, nearestUncaptured, snapPhoto]);
-
   const reticleColor = is3AxisAligned ? colors.ok : colors.accent;
   const adjacentEdges = nearestUncaptured
     ? getAdjacentRowTargets(nearestUncaptured.target)
@@ -991,7 +1050,9 @@ export function GuidedCaptureScreen({
   const hasRightAdjacent = Boolean(adjacentEdges.rightId && capturedTargetIds.has(adjacentEdges.rightId));
   const isPolarTarget = nearestUncaptured ? Math.abs(nearestUncaptured.target.pitchDeg) >= 70 : false;
   const attenuatedVisualRoll = attenuateRollAtHighPitch(rollDeg, pitchDeg);
-  const clampedVisualRoll = isPolarTarget ? 0 : Math.max(-45, Math.min(45, attenuatedVisualRoll));
+  const clampedVisualRoll = isPolarTarget
+    ? 0
+    : safeFinite(Math.max(-45, Math.min(45, attenuatedVisualRoll)), 0);
   const lastCapturedFrame = frames.length > 0 ? frames[frames.length - 1] : null;
   const trailingSide: 'left' | 'right' =
     guidanceDelta && guidanceDelta.yawDeltaDeg < -2 ? 'right' : 'left';
@@ -1239,9 +1300,8 @@ export function GuidedCaptureScreen({
 
         {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring (tap to capture immediately when aligned) */}
         <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
-          <Pressable
-            onPress={handleReticlePress}
-            hitSlop={12}
+          <View
+            onTouchEnd={handleReticlePress}
             accessibilityRole="button"
             accessibilityLabel="Capture aligned target"
             style={styles.reticleBox}
@@ -1285,7 +1345,7 @@ export function GuidedCaptureScreen({
                 ]}
               />
             )}
-          </Pressable>
+          </View>
         </View>
 
         {/* Floating Steadiness / Refocus / Inside-Box Banner */}

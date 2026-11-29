@@ -14,6 +14,10 @@ export const LINEAR_SHAKE_THRESHOLD_G = 0.045;
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
+export function safeFinite(value: number, fallback = 0): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -270,8 +274,8 @@ export function getCameraBasis(alpha: number, beta: number, gamma: number): Came
   };
   const forward = normalize(rawForward);
 
-  const worldYawRad = Math.atan2(forward.x, forward.z);
-  const pitchDeg = Math.asin(clamp(forward.y, -1, 1)) * RAD_TO_DEG;
+  const worldYawRad = safeFinite(Math.atan2(forward.x, forward.z), 0);
+  const pitchDeg = safeFinite(Math.asin(clamp(forward.y, -1, 1)) * RAD_TO_DEG, 0);
 
   // Pitch-invariant sideways roll relative to the vertical (+Y) world meridian plane
   let rollDeg = 0;
@@ -280,9 +284,9 @@ export function getCameraBasis(alpha: number, beta: number, gamma: number): Came
   if (horizLen > 0.08) {
     const worldRight = { x: horizRight.x / horizLen, y: 0, z: horizRight.z / horizLen };
     const worldUp = normalize(cross(forward, worldRight));
-    rollDeg = Math.atan2(dot(up, worldRight), dot(up, worldUp)) * RAD_TO_DEG;
+    rollDeg = safeFinite(Math.atan2(dot(up, worldRight), dot(up, worldUp)) * RAD_TO_DEG, 0);
   } else {
-    rollDeg = Math.atan2(right.y, up.y) * RAD_TO_DEG;
+    rollDeg = safeFinite(Math.atan2(right.y, up.y) * RAD_TO_DEG, 0);
   }
 
   return { quaternion, right, up, forward, worldYawRad, pitchDeg, rollDeg };
@@ -379,10 +383,12 @@ export function computeTargetVectorMetrics(
  * stays level and steady near the ceiling or floor instead of tilting diagonally.
  */
 export function attenuateRollAtHighPitch(rollDeg: number, pitchDeg: number): number {
-  const absPitch = Math.abs(pitchDeg);
-  if (absPitch <= 50) return rollDeg;
+  const safeRoll = safeFinite(rollDeg, 0);
+  const safePitch = safeFinite(pitchDeg, 0);
+  const absPitch = Math.abs(safePitch);
+  if (absPitch <= 50) return safeRoll;
   const factor = Math.max(0, 1 - (absPitch - 50) / 22);
-  return rollDeg * factor;
+  return safeFinite(safeRoll * factor, 0);
 }
 
 /**
@@ -395,18 +401,20 @@ export function isTargetStrictlyInsideBox(
   basis: CameraBasis,
   referenceYawRad: number
 ): boolean {
-  const { angularErrorDeg } = computeTargetVectorMetrics(target, basis, referenceYawRad);
-  const isPoleTarget = Math.abs(target.pitchDeg) >= 70;
+  const { angularErrorDeg } = computeTargetVectorMetrics(
+    target,
+    basis,
+    safeFinite(referenceYawRad, 0)
+  );
+  const safeErr = safeFinite(angularErrorDeg, 180);
+  const isPoleTarget = Math.abs(safeFinite(target.pitchDeg, 0)) >= 70;
 
   if (isPoleTarget) {
-    return angularErrorDeg <= TARGET_POLE_LOCK_THRESHOLD_DEG;
+    return safeErr <= TARGET_POLE_LOCK_THRESHOLD_DEG;
   }
 
   const effectiveRoll = Math.abs(attenuateRollAtHighPitch(basis.rollDeg, basis.pitchDeg));
-  return (
-    angularErrorDeg <= TARGET_LOCK_THRESHOLD_DEG &&
-    effectiveRoll <= TARGET_ROLL_LOCK_THRESHOLD_DEG
-  );
+  return safeErr <= TARGET_LOCK_THRESHOLD_DEG && effectiveRoll <= TARGET_ROLL_LOCK_THRESHOLD_DEG;
 }
 
 /**
@@ -462,21 +470,26 @@ export function evaluateTargetAlignment(
   angularVelDegPerSec: number,
   precomputedMetrics?: ReturnType<typeof computeTargetVectorMetrics>
 ): TargetAlignmentState {
-  const isPoleTarget = Math.abs(target.pitchDeg) >= 70;
-  const metrics = precomputedMetrics ?? computeTargetVectorMetrics(target, basis, referenceYawRad);
+  const isPoleTarget = Math.abs(safeFinite(target.pitchDeg, 0)) >= 70;
+  const safeRefYaw = safeFinite(referenceYawRad, 0);
+  const safeVel = safeFinite(angularVelDegPerSec, 0);
+  const metrics = precomputedMetrics ?? computeTargetVectorMetrics(target, basis, safeRefYaw);
+  const safeAngErr = safeFinite(metrics.angularErrorDeg, 180);
+  const safeYawDiff = safeFinite(metrics.horizontalErrorDeg, 0);
+  const safePitchDiff = safeFinite(metrics.verticalErrorDeg, 0);
 
   if (isPoleTarget) {
-    const isPositionAligned = metrics.angularErrorDeg <= TARGET_POLE_LOCK_THRESHOLD_DEG;
+    const isPositionAligned = safeAngErr <= TARGET_POLE_LOCK_THRESHOLD_DEG;
     const isLevelAligned = true;
-    const isSteady = angularVelDegPerSec <= TARGET_POLE_STABILITY_DEG_PER_SEC;
+    const isSteady = safeVel <= TARGET_POLE_STABILITY_DEG_PER_SEC;
     const is3AxisAligned = isPositionAligned;
     const isFullLocked = is3AxisAligned && isSteady;
 
     return {
       isPoleTarget: true,
-      angularErrorDeg: metrics.angularErrorDeg,
-      yawDiffDeg: metrics.horizontalErrorDeg,
-      pitchDiffDeg: metrics.verticalErrorDeg,
+      angularErrorDeg: safeAngErr,
+      yawDiffDeg: safeYawDiff,
+      pitchDiffDeg: safePitchDiff,
       rollDeg: 0,
       isPositionAligned,
       isLevelAligned,
@@ -487,17 +500,17 @@ export function evaluateTargetAlignment(
   }
 
   const attenuatedRoll = attenuateRollAtHighPitch(basis.rollDeg, basis.pitchDeg);
-  const isPositionAligned = metrics.angularErrorDeg <= TARGET_LOCK_THRESHOLD_DEG;
+  const isPositionAligned = safeAngErr <= TARGET_LOCK_THRESHOLD_DEG;
   const isLevelAligned = Math.abs(attenuatedRoll) <= TARGET_ROLL_LOCK_THRESHOLD_DEG;
-  const isSteady = angularVelDegPerSec <= TARGET_STABILITY_DEG_PER_SEC;
+  const isSteady = safeVel <= TARGET_STABILITY_DEG_PER_SEC;
   const is3AxisAligned = isPositionAligned && isLevelAligned;
   const isFullLocked = is3AxisAligned && isSteady;
 
   return {
     isPoleTarget: false,
-    angularErrorDeg: metrics.angularErrorDeg,
-    yawDiffDeg: metrics.horizontalErrorDeg,
-    pitchDiffDeg: metrics.verticalErrorDeg,
+    angularErrorDeg: safeAngErr,
+    yawDiffDeg: safeYawDiff,
+    pitchDiffDeg: safePitchDiff,
     rollDeg: attenuatedRoll,
     isPositionAligned,
     isLevelAligned,
