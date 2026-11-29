@@ -29,11 +29,17 @@ import {
   startStitchUpload,
   type StitchUploadHandle,
 } from './src/services/api';
+import {
+  deleteSavedPanorama,
+  loadSavedPanoramas,
+  savedItemToViewerItem,
+} from './src/services/collectionStorage';
 import { colors } from './src/theme';
 import type {
   AiQualityPreset,
   AppUserSession,
   PanoramaHistoryItem,
+  SavedPanoramaItem,
   SelectedFrame,
   StitchProgress,
 } from './src/types';
@@ -98,12 +104,25 @@ function StudioRoot() {
   const [frames, setFrames] = useState<SelectedFrame[]>([]);
   const [stitchError, setStitchError] = useState<string | null>(null);
   const [stitchProgress, setStitchProgress] = useState<StitchProgress | null>(null);
-  const [history, setHistory] = useState<PanoramaHistoryItem[]>([]);
+  const [savedPanoramas, setSavedPanoramas] = useState<SavedPanoramaItem[]>([]);
   const [activePanorama, setActivePanorama] = useState<PanoramaHistoryItem | null>(null);
   const [viewerVisible, setViewerVisible] = useState(false);
 
   const uploadHandleRef = useRef<StitchUploadHandle | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Load saved 360° collection persisted on-device via explicit "Save to Gallery"
+  useEffect(() => {
+    let active = true;
+    loadSavedPanoramas()
+      .then((items) => {
+        if (active) setSavedPanoramas(items);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Restore Firebase or Guest session on cold start
   useEffect(() => {
@@ -307,7 +326,6 @@ function StudioRoot() {
           elapsedSeconds: elapsed,
         };
 
-        setHistory((prev) => [historyItem, ...prev.slice(0, 9)]);
         setActivePanorama(historyItem);
         setViewerVisible(true);
       } catch (err) {
@@ -421,7 +439,7 @@ function StudioRoot() {
                 user={user}
                 aiQuality={aiQuality}
                 serverUrl={serverUrl}
-                history={history}
+                savedPanoramas={savedPanoramas}
                 stitchProgress={stitchProgress}
                 stitchError={stitchError}
                 onStartCapture={handleStartGuidedCapture}
@@ -432,9 +450,12 @@ function StudioRoot() {
                 onChangeAiQuality={handleChangeAiQuality}
                 onCancelStitch={handleCancelStitch}
                 onDismissError={() => setStitchError(null)}
-                onOpenPanorama={(item) => {
-                  setActivePanorama(item);
+                onOpenSavedPanorama={(saved) => {
+                  setActivePanorama(savedItemToViewerItem(saved));
                   setViewerVisible(true);
+                }}
+                onDeleteSavedPanorama={(id) => {
+                  void deleteSavedPanorama(id).then(setSavedPanoramas);
                 }}
               />
             )}
@@ -462,6 +483,19 @@ function StudioRoot() {
             <PanoramaViewerModal
               visible={viewerVisible}
               item={activePanorama}
+              isSavedToCollection={
+                activePanorama
+                  ? savedPanoramas.some(
+                      (saved) => saved.jobId === activePanorama.job_id || saved.id === activePanorama.job_id
+                    )
+                  : false
+              }
+              onSavedToCollection={(savedEntry) => {
+                setSavedPanoramas((prev) => [
+                  savedEntry,
+                  ...prev.filter((entry) => entry.id !== savedEntry.id && entry.jobId !== savedEntry.jobId),
+                ]);
+              }}
               onClose={() => setViewerVisible(false)}
             />
           </>

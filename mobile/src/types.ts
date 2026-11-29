@@ -67,6 +67,23 @@ export interface PanoramaHistoryItem extends StitchResponse {
   elapsedSeconds: number;
 }
 
+export interface SavedPanoramaItem {
+  id: string;
+  jobId: string;
+  title: string;
+  localUri: string;
+  createdAt: number;
+  frameCount: number;
+  isEnhanced: boolean;
+  width: number | null;
+  height: number | null;
+  haov?: number;
+  vaov?: number;
+  isFull360?: boolean;
+  engine?: string;
+  aiQuality?: AiQualityPreset | string;
+}
+
 export type ConnectionState = 'idle' | 'checking' | 'ready' | 'opencv_only' | 'offline';
 
 export interface StitchProgress {

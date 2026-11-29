@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Modal,
   Pressable,
@@ -16,7 +17,7 @@ import { colors, monoFont, radii, spacing } from '../theme';
 import type {
   AiQualityPreset,
   AppUserSession,
-  PanoramaHistoryItem,
+  SavedPanoramaItem,
   StitchProgress,
 } from '../types';
 
@@ -24,7 +25,7 @@ interface HomeScreenProps {
   user: AppUserSession;
   aiQuality: AiQualityPreset;
   serverUrl: string;
-  history: PanoramaHistoryItem[];
+  savedPanoramas: SavedPanoramaItem[];
   stitchProgress: StitchProgress | null;
   stitchError: string | null;
   onStartCapture: () => void;
@@ -35,7 +36,8 @@ interface HomeScreenProps {
   onChangeAiQuality: (quality: AiQualityPreset) => void;
   onCancelStitch: () => void;
   onDismissError: () => void;
-  onOpenPanorama: (item: PanoramaHistoryItem) => void;
+  onOpenSavedPanorama: (item: SavedPanoramaItem) => void;
+  onDeleteSavedPanorama: (id: string) => void;
 }
 
 function formatElapsed(totalSeconds: number): string {
@@ -44,11 +46,30 @@ function formatElapsed(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function formatSavedDate(timestamp: number): string {
+  try {
+    const d = new Date(timestamp);
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (sameDay) {
+      return `Today · ${timeStr}`;
+    }
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    return `${dateStr} · ${timeStr}`;
+  } catch {
+    return 'Saved locally';
+  }
+}
+
 export function HomeScreen({
   user,
   aiQuality,
   serverUrl,
-  history,
+  savedPanoramas,
   stitchProgress,
   stitchError,
   onStartCapture,
@@ -59,7 +80,8 @@ export function HomeScreen({
   onChangeAiQuality,
   onCancelStitch,
   onDismissError,
-  onOpenPanorama,
+  onOpenSavedPanorama,
+  onDeleteSavedPanorama,
 }: HomeScreenProps) {
   const insets = useSafeAreaInsets();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -74,32 +96,51 @@ export function HomeScreen({
       : Math.max(12, Math.min(100, Math.round(stitchProgress.serverProgress ?? 20)))
     : 0;
 
-  return (
-    <View style={[styles.root, { paddingTop: insets.top + 8, paddingBottom: Math.max(16, insets.bottom + 12) }]}>
-      {/* Clean Header with Boring360 branding + Three-Dot Menu */}
-      <View style={styles.header}>
-        <View style={styles.brandRow}>
-          <View style={styles.logoFrame}>
-            <SphereLogo size={26} />
-          </View>
-          <View>
-            <Text style={styles.brandName}>Boring360</Text>
-            <Text style={styles.brandTag}>Boring360 360° Studio</Text>
-          </View>
-        </View>
+  const confirmDelete = (item: SavedPanoramaItem) => {
+    Alert.alert(
+      'Remove from Collection?',
+      'This deletes the saved panorama from your Boring360 Home collection (your Photos app copy remains untouched).',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => onDeleteSavedPanorama(item.id),
+        },
+      ]
+    );
+  };
 
-        <Pressable
-          onPress={() => setMenuOpen(true)}
-          style={({ pressed }) => [styles.menuBtn, pressed && styles.pressed]}
-          accessibilityLabel="Open menu"
-          hitSlop={8}
-        >
-          <Ionicons name="ellipsis-vertical" size={20} color={colors.textPrimary} />
-        </Pressable>
+  return (
+    <View style={styles.root}>
+      <View style={[styles.topContainer, { paddingTop: insets.top + 8 }]}>
+        {/* Clean Header with Boring360 branding + Three-Dot Menu */}
+        <View style={styles.header}>
+          <View style={styles.brandRow}>
+            <View style={styles.logoFrame}>
+              <SphereLogo size={26} />
+            </View>
+            <View>
+              <Text style={styles.brandName}>Boring360</Text>
+              <Text style={styles.brandTag}>
+                {aiQuality === '4k' ? '4K Studio · Saved 360° Gallery' : '2K Studio · Saved 360° Gallery'}
+              </Text>
+            </View>
+          </View>
+
+          <Pressable
+            onPress={() => setMenuOpen(true)}
+            style={({ pressed }) => [styles.menuBtn, pressed && styles.pressed]}
+            accessibilityLabel="Open menu"
+            hitSlop={8}
+          >
+            <Ionicons name="ellipsis-vertical" size={20} color={colors.textPrimary} />
+          </Pressable>
+        </View>
       </View>
 
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: Math.max(24, insets.bottom + 112) }]}
         showsVerticalScrollIndicator={false}
       >
         {/* Active Cloud Stitch Progress / Error Card */}
@@ -135,109 +176,136 @@ export function HomeScreen({
           </View>
         ) : null}
 
-        {/* Hero Intro */}
-        <View style={styles.heroBlock}>
-          <View style={styles.qualityPill}>
-            <View style={styles.qualityDot} />
-            <Text style={styles.qualityPillText}>
-              {aiQuality === '4k' ? '4K ULTRA CLARITY' : '2K STANDARD CLARITY'}
-            </Text>
+        {/* Saved 360° Collection Header */}
+        <View style={styles.collectionHeader}>
+          <View style={styles.collectionTitleRow}>
+            <Text style={styles.collectionHeading}>Saved 360° Collection</Text>
+            <View style={styles.countPill}>
+              <Text style={styles.countPillText}>{savedPanoramas.length}</Text>
+            </View>
           </View>
-          <Text style={styles.heroTitle}>Create lifelike 360° spheres.</Text>
-          <Text style={styles.heroSubtitle}>
-            Capture a guided 34-frame room sphere or upload existing photos for seamless 360° stitching and 4K clarity enhancement.
+          <Text style={styles.collectionSub}>
+            Tap any saved panorama to explore in 360° or Tiny Planet mode.
           </Text>
         </View>
 
-        {/* Action Card 1: Capture 360° Panorama */}
+        {/* Saved 360° Collection Cards or Empty State */}
+        {savedPanoramas.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <View style={styles.emptyIconRing}>
+              <Ionicons name="planet-outline" size={32} color="#FACC15" />
+            </View>
+            <Text style={styles.emptyTitle}>No saved panoramas yet</Text>
+            <Text style={styles.emptyBody}>
+              Capture a 34-frame sphere or import photos to stitch. When you tap{' '}
+              <Text style={styles.emptyHighlight}>Save to Gallery</Text> in the 360° viewer, your panorama will appear here offline.
+            </Text>
+            <Pressable
+              onPress={onStartCapture}
+              disabled={isStitching}
+              style={({ pressed }) => [
+                styles.emptyCaptureBtn,
+                pressed && !isStitching && styles.cardPressed,
+                isStitching && styles.disabled,
+              ]}
+            >
+              <Ionicons name="aperture-outline" size={18} color="#09090B" />
+              <Text style={styles.emptyCaptureBtnText}>Start 34-Frame Capture</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <View style={styles.galleryList}>
+            {savedPanoramas.map((item) => (
+              <Pressable
+                key={item.id}
+                onPress={() => onOpenSavedPanorama(item)}
+                style={({ pressed }) => [styles.galleryCard, pressed && styles.cardPressed]}
+                accessibilityLabel={`Open ${item.title} in 360 viewer`}
+              >
+                <View style={styles.thumbFrame}>
+                  <Image
+                    source={{ uri: item.localUri }}
+                    style={styles.galleryThumb}
+                    resizeMode="cover"
+                  />
+                  <View style={styles.thumbTopBadges}>
+                    <View style={styles.thumbBadgeDark}>
+                      <Ionicons name="globe-outline" size={12} color="#FACC15" />
+                      <Text style={styles.thumbBadgeText}>360°</Text>
+                    </View>
+                    <View style={styles.thumbBadgeDark}>
+                      <Text style={styles.thumbBadgeText}>
+                        {item.aiQuality === '2k' ? '2K' : '4K'}
+                        {item.isEnhanced ? ' · AI' : ''}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <Pressable
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      confirmDelete(item);
+                    }}
+                    hitSlop={10}
+                    style={({ pressed }) => [styles.deleteBtn, pressed && styles.pressed]}
+                    accessibilityLabel={`Delete ${item.title}`}
+                  >
+                    <Ionicons name="trash-outline" size={16} color="#FCA5A5" />
+                  </Pressable>
+                </View>
+
+                <View style={styles.galleryMetaRow}>
+                  <View style={styles.galleryMetaText}>
+                    <Text style={styles.galleryTitle} numberOfLines={1}>
+                      {item.title}
+                    </Text>
+                    <Text style={styles.gallerySub} numberOfLines={1}>
+                      {formatSavedDate(item.createdAt)}
+                      {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
+                      {item.frameCount > 0 ? ` · ${item.frameCount} shots` : ''}
+                    </Text>
+                  </View>
+                  <View style={styles.openPill}>
+                    <Text style={styles.openPillText}>View 360°</Text>
+                    <Ionicons name="chevron-forward" size={14} color="#09090B" />
+                  </View>
+                </View>
+              </Pressable>
+            ))}
+          </View>
+        )}
+      </ScrollView>
+
+      {/* Sticky Bottom Capture & Import Bar */}
+      <View style={[styles.bottomBar, { paddingBottom: Math.max(16, insets.bottom + 10) }]}>
         <Pressable
           onPress={onStartCapture}
           disabled={isStitching}
           style={({ pressed }) => [
-            styles.primaryCard,
+            styles.captureFab,
             pressed && !isStitching && styles.cardPressed,
             isStitching && styles.disabled,
           ]}
-          accessibilityLabel="Capture 360 degree panorama"
+          accessibilityLabel="Capture new 360 panorama"
         >
-          <View style={styles.cardTopRow}>
-            <View style={[styles.cardIconWrap, styles.primaryIconWrap]}>
-              <Ionicons name="aperture-outline" size={24} color="#FACC15" />
-            </View>
-            <View style={styles.guidedBadge}>
-              <Text style={styles.guidedBadgeText}>34-FRAME SPHERE</Text>
-            </View>
-          </View>
-
-          <Text style={styles.cardTitle}>Capture 360° Panorama</Text>
-          <Text style={styles.cardBody}>
-            Guided room capture with automatic horizon leveling, optical focus lock, and blur guard.
-          </Text>
-
-          <View style={styles.primaryCtaPill}>
-            <Text style={styles.primaryCtaText}>Launch Guided Camera</Text>
-            <Ionicons name="arrow-forward" size={17} color="#09090B" />
-          </View>
+          <Ionicons name="add" size={20} color="#09090B" />
+          <Text style={styles.captureFabText}>Capture New 360°</Text>
         </Pressable>
 
-        {/* Action Card 2: Upload Photos to Stitch */}
         <Pressable
           onPress={onUploadGallery}
           disabled={isStitching}
           style={({ pressed }) => [
-            styles.secondaryCard,
+            styles.importBtn,
             pressed && !isStitching && styles.cardPressed,
             isStitching && styles.disabled,
           ]}
-          accessibilityLabel="Upload photos to stitch"
+          accessibilityLabel="Import photos to stitch"
         >
-          <View style={styles.cardTopRow}>
-            <View style={[styles.cardIconWrap, styles.secondaryIconWrap]}>
-              <Ionicons name="images-outline" size={22} color={colors.textPrimary} />
-            </View>
-            <View style={styles.libraryBadge}>
-              <Text style={styles.libraryBadgeText}>UP TO 30 PHOTOS</Text>
-            </View>
-          </View>
-
-          <Text style={styles.cardTitle}>Upload Photos to Stitch</Text>
-          <Text style={styles.cardBody}>
-            Select overlapping shots from your photo library to automatically align, stitch, and enhance in 360°.
-          </Text>
-
-          <View style={styles.cardFooter}>
-            <Text style={styles.secondaryCtaText}>Select from Gallery</Text>
-            <Ionicons name="chevron-forward" size={17} color={colors.textSecondary} />
-          </View>
+          <Ionicons name="images-outline" size={19} color={colors.textPrimary} />
+          <Text style={styles.importBtnText}>Import</Text>
         </Pressable>
-
-        {/* Recent Stitched Panoramas */}
-        {history.length > 0 ? (
-          <View style={styles.recentSection}>
-            <Text style={styles.sectionLabel}>RECENT PANORAMAS</Text>
-            <View style={styles.recentList}>
-              {history.slice(0, 4).map((item) => (
-                <Pressable
-                  key={item.job_id}
-                  onPress={() => onOpenPanorama(item)}
-                  style={({ pressed }) => [styles.recentCard, pressed && styles.cardPressed]}
-                >
-                  <Image source={{ uri: item.fullImageUrl }} style={styles.recentThumb} resizeMode="cover" />
-                  <View style={styles.recentMeta}>
-                    <Text style={styles.recentTitle}>
-                      {item.is_full_360 ? 'Full 360° Sphere' : 'Wide Panorama'}
-                    </Text>
-                    <Text style={styles.recentSub}>
-                      {item.width && item.height ? `${item.width}×${item.height}` : 'HD'} · {item.frameCount} photos
-                    </Text>
-                  </View>
-                  <Ionicons name="globe-outline" size={18} color={colors.ok} />
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
-      </ScrollView>
+      </View>
 
       {/* Three-Dot Consumer Menu */}
       <Modal
@@ -465,13 +533,15 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: colors.canvas,
+  },
+  topContainer: {
     paddingHorizontal: spacing.xl,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.xl,
+    marginBottom: spacing.md,
   },
   brandRow: {
     flexDirection: 'row',
@@ -520,8 +590,239 @@ const styles = StyleSheet.create({
     opacity: 0.5,
   },
   scrollContent: {
-    paddingBottom: 28,
+    paddingHorizontal: spacing.xl,
+    paddingTop: 6,
     gap: 16,
+  },
+  collectionHeader: {
+    gap: 4,
+  },
+  collectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  collectionHeading: {
+    color: colors.textPrimary,
+    fontSize: 22,
+    fontWeight: '800',
+    letterSpacing: -0.5,
+  },
+  countPill: {
+    minWidth: 26,
+    height: 24,
+    paddingHorizontal: 8,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(250, 204, 21, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  countPillText: {
+    color: '#FACC15',
+    fontFamily: monoFont,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  collectionSub: {
+    color: colors.textSecondary,
+    fontSize: 13.5,
+    lineHeight: 19,
+  },
+  emptyCard: {
+    marginTop: 12,
+    borderRadius: radii.lg,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    padding: 26,
+    alignItems: 'center',
+    gap: 12,
+  },
+  emptyIconRing: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    backgroundColor: 'rgba(250, 204, 21, 0.10)',
+    borderWidth: 1,
+    borderColor: 'rgba(250, 204, 21, 0.32)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
+  },
+  emptyTitle: {
+    color: colors.textPrimary,
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: -0.3,
+  },
+  emptyBody: {
+    color: colors.textSecondary,
+    fontSize: 13.5,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  emptyHighlight: {
+    color: colors.textPrimary,
+    fontWeight: '700',
+  },
+  emptyCaptureBtn: {
+    marginTop: 6,
+    height: 44,
+    paddingHorizontal: 20,
+    borderRadius: radii.pill,
+    backgroundColor: '#FACC15',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  emptyCaptureBtnText: {
+    color: '#09090B',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  galleryList: {
+    gap: 14,
+  },
+  galleryCard: {
+    borderRadius: radii.lg,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    overflow: 'hidden',
+  },
+  thumbFrame: {
+    position: 'relative',
+    width: '100%',
+    aspectRatio: 2,
+    backgroundColor: '#121216',
+  },
+  galleryThumb: {
+    width: '100%',
+    height: '100%',
+  },
+  thumbTopBadges: {
+    position: 'absolute',
+    top: 10,
+    left: 10,
+    flexDirection: 'row',
+    gap: 6,
+  },
+  thumbBadgeDark: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: radii.pill,
+    backgroundColor: 'rgba(9, 9, 11, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  thumbBadgeText: {
+    color: colors.textPrimary,
+    fontFamily: monoFont,
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  deleteBtn: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(9, 9, 11, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(252, 165, 165, 0.28)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  galleryMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+  },
+  galleryMetaText: {
+    flex: 1,
+    gap: 3,
+  },
+  galleryTitle: {
+    color: colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  gallerySub: {
+    color: colors.textSecondary,
+    fontFamily: monoFont,
+    fontSize: 11.5,
+  },
+  openPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    height: 32,
+    paddingHorizontal: 12,
+    borderRadius: radii.pill,
+    backgroundColor: '#FACC15',
+  },
+  openPillText: {
+    color: '#09090B',
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  bottomBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: spacing.xl,
+    paddingTop: 12,
+    backgroundColor: 'rgba(9, 9, 11, 0.94)',
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSubtle,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  captureFab: {
+    flex: 1,
+    height: 50,
+    borderRadius: radii.pill,
+    backgroundColor: '#FACC15',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  captureFabText: {
+    color: '#09090B',
+    fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  importBtn: {
+    height: 50,
+    paddingHorizontal: 16,
+    borderRadius: radii.pill,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  importBtnText: {
+    color: colors.textPrimary,
+    fontSize: 14,
+    fontWeight: '600',
   },
   statusCard: {
     borderRadius: radii.md,

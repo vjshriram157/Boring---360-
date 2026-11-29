@@ -820,6 +820,22 @@ def _paint_local_mask_onto_canvas(
             canvas_mask[y0:y1, x0:x1] |= local_mask[ly0:ly1, (x0 - ox) : (x1 - ox)]
 
 
+def _dilate_canvas_mask_wrapped(
+    canvas_mask: np.ndarray,
+    radius_px: int,
+    is_full_360: bool,
+) -> np.ndarray:
+    """Dilate a full-canvas boolean mask, wrapping horizontally across ±180° when full 360°."""
+    ksize = max(3, radius_px * 2 + 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    u8 = canvas_mask.astype(np.uint8)
+    if is_full_360 and canvas_mask.shape[1] > radius_px * 2:
+        padded = np.concatenate([u8[:, -radius_px:], u8, u8[:, :radius_px]], axis=1)
+        dilated = cv2.dilate(padded, kernel, iterations=1)
+        return dilated[:, radius_px:-radius_px] > 0
+    return cv2.dilate(u8, kernel, iterations=1) > 0
+
+
 def apply_exclusive_object_ownership_masks(
     remapped_tifs: list[Path],
     canvas_w: int,
@@ -830,7 +846,8 @@ def apply_exclusive_object_ownership_masks(
     Detect foreground objects across `nona`-warped RGBA TIFFs (`remapped*.tif`), score each
     frame's object mask by completeness (valid area + distance from frame border), keep 100%
     of each object in the single winning frame's alpha channel, and zero out overlapping
-    loser frames' alpha channels (dilated by ~12px within winner bounds) before `enblend`.
+    loser frames' alpha channels (wrap-aware ±180° matching and 24px dilation within winner
+    bounds) before optical-flow alignment and `enblend`.
     """
     if len(remapped_tifs) < 2:
         return 0
@@ -920,7 +937,6 @@ def apply_exclusive_object_ownership_masks(
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     claimed_canvas = np.zeros((eff_h, eff_w), dtype=bool)
-    dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))  # ~12px radius dilation
     masked_losers = 0
     clusters_handled = 0
 
@@ -931,34 +947,34 @@ def apply_exclusive_object_ownership_masks(
         if not np.any(win_local):
             continue
 
-        # Check if this object was already claimed by a higher-scoring winner in another frame
-        already_claimed = _extract_canvas_slice(
-            claimed_canvas,
+        # Paint candidate onto wrap-aware canvas so ±180° straddling masks match seamlessly
+        cand_canvas = np.zeros((eff_h, eff_w), dtype=bool)
+        _paint_local_mask_onto_canvas(
+            cand_canvas,
+            win_local,
             win_frame["ox"],
             win_frame["oy"],
-            win_frame["w"],
-            win_frame["h"],
             is_full_360,
         )
-        overlap_ratio = float(np.count_nonzero(win_local & already_claimed)) / float(max(1, cand["area"]))
-        if overlap_ratio >= 0.25:
+
+        # Check wrap-aware IoU / intersection against already-claimed winners
+        inter_area = int(np.count_nonzero(cand_canvas & claimed_canvas))
+        overlap_ratio = float(inter_area) / float(max(1, cand["area"]))
+        if overlap_ratio >= 0.22:
             continue
 
-        # Dilate winner mask by ~12px while staying strictly inside winner's valid alpha (zero holes!)
-        win_dilated = (
-            cv2.dilate(win_local.astype(np.uint8), dilate_kernel, iterations=1) > 0
-        ) & win_frame["valid"]
-
-        winner_canvas = np.zeros((eff_h, eff_w), dtype=bool)
+        # Build winner's valid canvas mask and wrap-dilate object mask by 24px within winner bounds
+        win_valid_canvas = np.zeros((eff_h, eff_w), dtype=bool)
         _paint_local_mask_onto_canvas(
-            winner_canvas,
-            win_dilated,
+            win_valid_canvas,
+            win_frame["valid"],
             win_frame["ox"],
             win_frame["oy"],
             is_full_360,
         )
+        winner_canvas = _dilate_canvas_mask_wrapped(cand_canvas, radius_px=24, is_full_360=is_full_360) & win_valid_canvas
 
-        # Ensure winner frame preserves this object even if an earlier winner grazed it
+        # Ensure winner frame retains 100% of this object
         win_frame["rgba"][win_local, 3] = 255
         win_frame["valid"] |= win_local
         claimed_canvas |= winner_canvas
@@ -1000,11 +1016,211 @@ def apply_exclusive_object_ownership_masks(
 
     if clusters_handled > 0:
         logger.info(
-            "Object ownership masking: preserved %d foreground object(s) in winner frames; masked %d overlapping loser region(s).",
+            "Object ownership masking (24px wrap-aware): preserved %d foreground object(s); masked %d overlapping loser region(s).",
             clusters_handled,
             masked_losers,
         )
     return clusters_handled
+
+
+def align_overlaps_with_optical_flow(
+    remapped_tifs: list[Path],
+    canvas_w: int,
+    canvas_h: int,
+    is_full_360: bool,
+    max_shift_px: float = 14.0,
+) -> int:
+    """
+    Apply dense DIS optical-flow micro-alignment (`DISOPTICAL_FLOW_PRESET_MEDIUM`) inside
+    overlap bands between `nona`-warped frames, smoothly warping border transitions via a
+    28px feathered alpha ramp so architectural edges align cleanly before `enblend`.
+    """
+    if len(remapped_tifs) < 2 or canvas_w <= 0 or canvas_h <= 0:
+        return 0
+    if not hasattr(cv2, "DISOpticalFlow_create"):
+        return 0
+
+    frames: list[dict[str, Any]] = []
+    for tif_path in remapped_tifs:
+        rgba, ox, oy, tags = _read_remapped_tiff_with_offset(tif_path)
+        valid = rgba[:, :, 3] > 128
+        frames.append(
+            {
+                "path": tif_path,
+                "rgba": rgba,
+                "ox": ox,
+                "oy": oy,
+                "w": rgba.shape[1],
+                "h": rgba.shape[0],
+                "tags": tags,
+                "valid": valid,
+                "valid_count": int(np.count_nonzero(valid)),
+            }
+        )
+
+    # Seed reference mosaic with the largest/most-central horizon frame
+    anchor_idx = max(
+        range(len(frames)),
+        key=lambda i: (
+            frames[i]["valid_count"]
+            * (1.0 - 0.35 * abs((frames[i]["oy"] + frames[i]["h"] * 0.5) / max(1.0, float(canvas_h)) - 0.5))
+        ),
+    )
+
+    ref_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+    ref_valid = np.zeros((canvas_h, canvas_w), dtype=bool)
+
+    def _commit_to_ref(f: dict[str, Any]) -> None:
+        h, w = f["h"], f["w"]
+        ox, oy = f["ox"], f["oy"]
+        y0 = max(0, oy)
+        y1 = min(canvas_h, oy + h)
+        if y1 <= y0:
+            return
+        ly0, ly1 = y0 - oy, y1 - oy
+        if is_full_360:
+            xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
+            loc_valid = f["valid"][ly0:ly1, :]
+            sub_ref_v = ref_valid[y0:y1, xs]
+            write_mask = loc_valid & (~sub_ref_v)
+            if np.any(write_mask):
+                sub_ref_rgb = ref_rgb[y0:y1, xs]
+                sub_ref_rgb[write_mask] = f["rgba"][ly0:ly1, :, :3][write_mask]
+                ref_rgb[y0:y1, xs] = sub_ref_rgb
+                sub_ref_v[write_mask] = True
+                ref_valid[y0:y1, xs] = sub_ref_v
+        else:
+            x0 = max(0, ox)
+            x1 = min(canvas_w, ox + w)
+            if x1 <= x0:
+                return
+            lx0, lx1 = x0 - ox, x1 - ox
+            loc_valid = f["valid"][ly0:ly1, lx0:lx1]
+            write_mask = loc_valid & (~ref_valid[y0:y1, x0:x1])
+            if np.any(write_mask):
+                sub_rgb = ref_rgb[y0:y1, x0:x1]
+                sub_rgb[write_mask] = f["rgba"][ly0:ly1, lx0:lx1, :3][write_mask]
+                ref_valid[y0:y1, x0:x1] |= write_mask
+
+    _commit_to_ref(frames[anchor_idx])
+    remaining = {i for i in range(len(frames)) if i != anchor_idx}
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    erode_k = np.ones((5, 5), dtype=np.uint8)
+    aligned_count = 0
+
+    while remaining:
+        best_idx = None
+        best_overlap_count = -1
+        best_ref_slice = None
+        best_ref_valid_slice = None
+
+        for idx in remaining:
+            f = frames[idx]
+            if f["valid_count"] < 600:
+                best_idx = idx if best_idx is None else best_idx
+                continue
+            rv = _extract_canvas_slice(ref_valid, f["ox"], f["oy"], f["w"], f["h"], is_full_360)
+            ov_count = int(np.count_nonzero(rv & f["valid"]))
+            if ov_count > best_overlap_count:
+                best_overlap_count = ov_count
+                best_idx = idx
+                best_ref_valid_slice = rv
+
+        if best_idx is None:
+            break
+        remaining.remove(best_idx)
+        f = frames[best_idx]
+
+        if best_overlap_count < 800 or best_ref_valid_slice is None:
+            _commit_to_ref(f)
+            continue
+
+        # Extract reference RGB patch matching frame `f` (wrap-aware when full 360°)
+        h, w = f["h"], f["w"]
+        ox, oy = f["ox"], f["oy"]
+        ref_slice_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+        y0 = max(0, oy)
+        y1 = min(canvas_h, oy + h)
+        if y1 > y0:
+            ly0, ly1 = y0 - oy, y1 - oy
+            if is_full_360:
+                xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
+                ref_slice_rgb[ly0:ly1, :] = ref_rgb[y0:y1, xs]
+            else:
+                x0 = max(0, ox)
+                x1 = min(canvas_w, ox + w)
+                if x1 > x0:
+                    ref_slice_rgb[ly0:ly1, (x0 - ox) : (x1 - ox)] = ref_rgb[y0:y1, x0:x1]
+
+        overlap = (cv2.erode(f["valid"].astype(np.uint8), erode_k, iterations=1) > 0) & best_ref_valid_slice
+        ys, xs = np.where(overlap)
+        if len(ys) < 600:
+            _commit_to_ref(f)
+            continue
+
+        pad = 24
+        by0 = max(0, int(ys.min()) - pad)
+        by1 = min(h, int(ys.max()) + pad + 1)
+        bx0 = max(0, int(xs.min()) - pad)
+        bx1 = min(w, int(xs.max()) + pad + 1)
+        if (by1 - by0) < 32 or (bx1 - bx0) < 32:
+            _commit_to_ref(f)
+            continue
+
+        ov_crop = overlap[by0:by1, bx0:bx1]
+        ref_gray = cv2.cvtColor(ref_slice_rgb[by0:by1, bx0:bx1], cv2.COLOR_RGB2GRAY).astype(np.float32)
+        frm_gray = cv2.cvtColor(f["rgba"][by0:by1, bx0:bx1, :3], cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+        # Normalize frame luminance to reference mean/std inside overlap so exposure doesn't bias flow
+        ref_mean = float(ref_gray[ov_crop].mean())
+        ref_std = max(5.0, float(ref_gray[ov_crop].std()))
+        frm_mean = float(frm_gray[ov_crop].mean())
+        frm_std = max(5.0, float(frm_gray[ov_crop].std()))
+        frm_norm = np.clip((frm_gray - frm_mean) * (ref_std / frm_std) + ref_mean, 0, 255).astype(np.uint8)
+        ref_u8 = np.clip(ref_gray, 0, 255).astype(np.uint8)
+        frm_norm[~ov_crop] = ref_u8[~ov_crop]
+
+        try:
+            flow = dis.calc(ref_u8, frm_norm, None)
+        except Exception as exc:
+            logger.warning("DIS optical flow skipped on %s: %s", f["path"].name, exc)
+            _commit_to_ref(f)
+            continue
+
+        # Smooth & clamp flow field so architectural lines straighten cleanly without warping artifacts
+        flow = np.clip(flow, -max_shift_px, max_shift_px)
+        flow = cv2.GaussianBlur(flow, (21, 21), 6.0)
+        flow = np.clip(flow, -max_shift_px, max_shift_px)
+
+        # Feathered 28px ramp decaying from 1.0 inside overlap -> 0.0 into non-overlapping interior
+        non_ov_dist = cv2.distanceTransform((~ov_crop).astype(np.uint8), cv2.DIST_L2, 5)
+        ramp = np.clip(1.0 - (non_ov_dist / 28.0), 0.0, 1.0).astype(np.float32)
+        flow *= ramp[..., None]
+
+        ch, cw = by1 - by0, bx1 - bx0
+        grid_x, grid_y = np.meshgrid(np.arange(cw, dtype=np.float32), np.arange(ch, dtype=np.float32))
+        map_x = grid_x + flow[:, :, 0]
+        map_y = grid_y + flow[:, :, 1]
+
+        crop_rgba = f["rgba"][by0:by1, bx0:bx1]
+        warped_rgb = cv2.remap(
+            crop_rgba[:, :, :3],
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        # Keep original frame valid alpha boundary strictly intact so no holes are opened
+        orig_alpha = crop_rgba[:, :, 3]
+        f["rgba"][by0:by1, bx0:bx1, :3] = np.where(orig_alpha[..., None] > 0, warped_rgb, crop_rgba[:, :, :3])
+
+        _write_remapped_tiff_preserving_tags(f["path"], f["rgba"], f["tags"])
+        aligned_count += 1
+        _commit_to_ref(f)
+
+    if aligned_count > 0:
+        logger.info("Optical-flow overlap micro-alignment refined %d warped frame(s).", aligned_count)
+    return aligned_count
 
 
 def compute_seam_defect_mask(
@@ -1137,10 +1353,12 @@ def compute_seam_defect_mask(
 def heal_seams_with_lama(
     bgr: np.ndarray,
     seam_defect_mask: np.ndarray | None,
+    is_full_360: bool = False,
 ) -> np.ndarray:
     """
     Run SimpleLama inpainting strictly on padded bounding-box crops around detected seam defects
-    and composite only the masked seam pixels back onto the panorama with a 3px soft feather.
+    and unmapped black/transparent voids, compositing only the masked pixels back onto the
+    panorama with a soft feathered boundary. Handles ±180° wraparound when `is_full_360=True`.
     """
     if seam_defect_mask is None:
         return bgr
@@ -1148,23 +1366,36 @@ def heal_seams_with_lama(
     mask = seam_defect_mask
     if mask.shape[0] != h or mask.shape[1] != w:
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-    if int(cv2.countNonZero(mask)) < 24:
+    if int(cv2.countNonZero(mask)) < 12:
         return bgr
 
     lama = _get_lama_model()
     if lama is None:
-        return bgr
+        # Clean classical fallback if SimpleLama is unavailable locally
+        return cv2.inpaint(bgr, (mask > 127).astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats((mask > 127).astype(np.uint8), connectivity=8)
+    # Shift horizontally by w//2 temporarily when full-360 defects straddle the x=0/x=w wrap edge
+    rolled = False
+    work_bgr = bgr
+    work_mask = (mask > 127).astype(np.uint8)
+    if is_full_360 and w >= 128 and (np.any(work_mask[:, 0]) or np.any(work_mask[:, -1])):
+        shift = w // 2
+        work_bgr = np.roll(bgr, shift, axis=1)
+        work_mask = np.roll(work_mask, shift, axis=1)
+        rolled = True
+    else:
+        work_bgr = bgr.copy()
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(work_mask, connectivity=8)
     if num_labels <= 1:
         return bgr
 
-    result_bgr = bgr.copy()
+    result_bgr = work_bgr.copy()
     healed_regions = 0
 
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 24:
+        if area < 12:
             continue
         bx = int(stats[lbl, cv2.CC_STAT_LEFT])
         by = int(stats[lbl, cv2.CC_STAT_TOP])
@@ -1221,20 +1452,79 @@ def heal_seams_with_lama(
         except Exception as exc:
             logger.warning("LaMa seam healing skipped for region %d: %s", lbl, exc)
 
+    if rolled:
+        result_bgr = np.roll(result_bgr, -(w // 2), axis=1)
+
     if healed_regions > 0:
-        logger.info("LaMa seam healing repaired %d high-gradient seam defect region(s).", healed_regions)
+        logger.info("LaMa healing repaired %d seam/void region(s).", healed_regions)
     return result_bgr
+
+
+def _detect_unmapped_black_void_mask(
+    bgr: np.ndarray,
+    alpha: np.ndarray,
+    is_full_360: bool,
+) -> np.ndarray | None:
+    """
+    Detect remaining unmapped voids after `enblend` (`alpha == 0` or pure-black boundary/polar
+    crescent gaps such as zenith/nadir voids or narrow vertical frame gaps) and dilate by 8px.
+    """
+    h, w = bgr.shape[:2]
+    alpha_void = alpha < 128
+
+    # Pure digital black pixels (RGB <= 3) in polar caps or touching alpha voids
+    pure_black = (bgr[:, :, 0] <= 3) & (bgr[:, :, 1] <= 3) & (bgr[:, :, 2] <= 3)
+    void_candidates = alpha_void.copy()
+
+    if np.any(pure_black):
+        polar_band = np.zeros((h, w), dtype=bool)
+        polar_h = max(16, int(0.14 * h))
+        polar_band[:polar_h, :] = True
+        polar_band[h - polar_h :, :] = True
+
+        num_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(pure_black.astype(np.uint8), connectivity=8)
+        for lbl in range(1, num_lbl):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            if area < 16:
+                continue
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            comp = lbls == lbl
+            touches_edge = (by == 0) or ((by + bh) >= h) or (not is_full_360 and (bx == 0 or (bx + bw) >= w))
+            in_polar = bool(np.any(comp & polar_band))
+            touches_alpha = bool(np.any(comp & cv2.dilate(alpha_void.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0))
+            is_narrow_vertical_gap = bw <= max(24, int(0.03 * w)) and bh >= max(32, int(0.08 * h))
+            if touches_edge or in_polar or touches_alpha or is_narrow_vertical_gap:
+                # Cap single void component to <= 12% of canvas to avoid touching genuine dark rooms
+                if area <= int(0.12 * w * h):
+                    void_candidates |= comp
+
+    if int(np.count_nonzero(void_candidates)) == 0:
+        return None
+
+    # Dilate void mask by 8px so LaMa blends seamlessly into surrounding ceiling/wall texture
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    u8 = void_candidates.astype(np.uint8) * 255
+    if is_full_360 and w > 16:
+        padded = np.concatenate([u8[:, -8:], u8, u8[:, :8]], axis=1)
+        dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, 8:-8]
+    else:
+        dilated = cv2.dilate(u8, dilate_k, iterations=1)
+    return dilated
 
 
 def inpaint_tiny_pinholes(
     stitched_tif_path: Path,
     output_jpg_path: Path,
     seam_defect_mask: np.ndarray | None = None,
+    is_full_360: bool = False,
 ) -> tuple[int, int]:
     """
-    Convert enblend's RGBA TIFF to 4:4:4 JPEG while running `cv2.inpaint` strictly on
-    isolated interior alpha-zero pinholes narrower than 6px (leaving walls, shadows,
-    and any wider uncaptured regions untouched to avoid blurry Telea smudges).
+    Convert enblend's RGBA TIFF to 4:4:4 JPEG, detect any unmapped alpha-zero / pure-black
+    boundary or polar voids (dilated by 8px), and combine with `seam_defect_mask` for
+    targeted LaMa inpainting so every gap and seam defect fills cleanly.
     """
     with Image.open(stitched_tif_path) as pil_img:
         rgba = np.array(pil_img.convert("RGBA"), dtype=np.uint8)
@@ -1243,33 +1533,22 @@ def inpaint_tiny_pinholes(
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha = rgba[:, :, 3]
 
-    # Identify exact uncaptured pixels via alpha mask (0 = uncovered, 255 = covered)
-    uncaptured = ((alpha < 128).astype(np.uint8)) * 255
-    if int(cv2.countNonZero(uncaptured)) > 0:
-        # Remove any gap >= 6px wide; keep only strictly < 6px pinholes
-        open_kernel = np.ones((6, 6), np.uint8)
-        wide_gaps = cv2.morphologyEx(uncaptured, cv2.MORPH_OPEN, open_kernel)
-        narrow_only = cv2.subtract(uncaptured, wide_gaps)
+    void_mask = _detect_unmapped_black_void_mask(bgr, alpha, is_full_360=is_full_360)
 
-        pinhole_mask = np.zeros((h, w), dtype=np.uint8)
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(narrow_only, connectivity=8)
-        for lbl in range(1, num_labels):
-            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-            by = int(stats[lbl, cv2.CC_STAT_TOP])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            touches_border = bx == 0 or by == 0 or (bx + bw) >= w or (by + bh) >= h
-            # Strictly isolated interior pinholes (< 6px wide and bounded length)
-            if not touches_border and 0 < area <= 35 and min(bw, bh) < 6 and max(bw, bh) < 12:
-                pinhole_mask[labels == lbl] = 255
+    combined_mask: np.ndarray | None = None
+    if seam_defect_mask is not None:
+        sm = seam_defect_mask
+        if sm.shape[0] != h or sm.shape[1] != w:
+            sm = cv2.resize(sm, (w, h), interpolation=cv2.INTER_NEAREST)
+        combined_mask = (sm > 127).astype(np.uint8) * 255
+    if void_mask is not None:
+        if combined_mask is None:
+            combined_mask = void_mask
+        else:
+            combined_mask = cv2.bitwise_or(combined_mask, void_mask)
 
-        if int(cv2.countNonZero(pinhole_mask)) > 0:
-            repaired = cv2.inpaint(bgr, pinhole_mask, 3, cv2.INPAINT_TELEA)
-            fill = pinhole_mask > 0
-            bgr[fill] = repaired[fill]
-
-    bgr = heal_seams_with_lama(bgr, seam_defect_mask)
+    if combined_mask is not None:
+        bgr = heal_seams_with_lama(bgr, combined_mask, is_full_360=is_full_360)
 
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     Image.fromarray(rgb).save(
@@ -1484,6 +1763,16 @@ def stitch_with_hugin(
     except Exception as exc:
         logger.warning("Object-ownership masking skipped: %s", exc)
 
+    try:
+        align_overlaps_with_optical_flow(
+            remapped_tifs,
+            canvas_w=eff_canvas_w,
+            canvas_h=eff_canvas_h,
+            is_full_360=is_full_360,
+        )
+    except Exception as exc:
+        logger.warning("Optical-flow overlap alignment skipped: %s", exc)
+
     seam_defect_mask: np.ndarray | None = None
     try:
         seam_defect_mask = compute_seam_defect_mask(
@@ -1498,7 +1787,7 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Aligning floor & furniture edges...", 52)
 
-    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then <6px pinhole + LaMa seam repair
+    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then void + LaMa seam repair
     stitched_tif = job_dir / "stitched_enblend.tif"
     remapped_names = [p.name for p in remapped_tifs]
     enblend_cmd = [enblend, "--fine-mask", "--optimize", "--levels=29"]
@@ -1513,7 +1802,12 @@ def stitch_with_hugin(
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
         raise RuntimeError("enblend did not produce a valid stitched TIFF.")
 
-    inpaint_tiny_pinholes(stitched_tif, output_path, seam_defect_mask=seam_defect_mask)
+    inpaint_tiny_pinholes(
+        stitched_tif,
+        output_path,
+        seam_defect_mask=seam_defect_mask,
+        is_full_360=is_full_360,
+    )
     stitched_tif.unlink(missing_ok=True)
 
     if not output_path.is_file() or output_path.stat().st_size == 0:

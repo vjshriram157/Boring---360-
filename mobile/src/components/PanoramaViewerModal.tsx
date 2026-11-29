@@ -15,12 +15,15 @@ import { File, Paths } from 'expo-file-system';
 import { Asset, requestPermissionsAsync } from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
+import { savePanoramaToCollection } from '../services/collectionStorage';
 import { colors, monoFont, radii } from '../theme';
-import type { PanoramaHistoryItem } from '../types';
+import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
 
 interface PanoramaViewerModalProps {
   visible: boolean;
   item: PanoramaHistoryItem | null;
+  isSavedToCollection?: boolean;
+  onSavedToCollection?: (saved: SavedPanoramaItem) => void;
   onClose: () => void;
 }
 
@@ -509,7 +512,9 @@ function buildViewerHtml(
       };
 
       var img = new Image();
-      img.crossOrigin = 'anonymous';
+      if (!/^data:/i.test(CFG.imageUrl)) {
+        img.crossOrigin = 'anonymous';
+      }
       img.onload = function () {
         try {
           var maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
@@ -546,13 +551,20 @@ function buildViewerHtml(
 </html>`;
 }
 
-export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerModalProps) {
+export function PanoramaViewerModal({
+  visible,
+  item,
+  isSavedToCollection = false,
+  onSavedToCollection,
+  onClose,
+}: PanoramaViewerModalProps) {
   const insets = useSafeAreaInsets();
   const webViewRef = useRef<WebView<object>>(null);
   const localCacheRef = useRef<Map<string, string>>(new Map());
   const nativeGyroSubRef = useRef<{ remove: () => void } | null>(null);
   const prevRotRef = useRef<{ alpha: number; beta: number } | null>(null);
 
+  const [resolvedImageUrl, setResolvedImageUrl] = useState<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState(true);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [gyroActive, setGyroActive] = useState(false);
@@ -617,6 +629,7 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
       setAutoRotate(false);
       setTinyPlanetMode(false);
       setSavedSuccess(false);
+      setResolvedImageUrl(null);
       return;
     }
     setViewerLoading(true);
@@ -624,18 +637,53 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
     setGyroActive(false);
     setAutoRotate(false);
     setTinyPlanetMode(false);
-    setSavedSuccess(false);
-  }, [visible, item?.job_id, stopNativeGyro]);
+    setSavedSuccess(Boolean(isSavedToCollection));
+  }, [visible, item?.job_id, isSavedToCollection, stopNativeGyro]);
+
+  useEffect(() => {
+    let active = true;
+    if (!visible || !item) {
+      setResolvedImageUrl(null);
+      return;
+    }
+
+    if (item.fullImageUrl.startsWith('file://')) {
+      setResolvedImageUrl(null);
+      const localFile = new File(item.fullImageUrl);
+      if (!localFile.exists) {
+        setViewerLoading(false);
+        setViewerError('Saved panorama file could not be found on this device.');
+        return;
+      }
+      localFile
+        .base64()
+        .then((b64) => {
+          if (!active) return;
+          setResolvedImageUrl(`data:image/jpeg;base64,${b64}`);
+        })
+        .catch(() => {
+          if (!active) return;
+          setViewerLoading(false);
+          setViewerError('Unable to read saved panorama from device storage.');
+        });
+    } else {
+      const separator = item.fullImageUrl.includes('?') ? '&' : '?';
+      setResolvedImageUrl(`${item.fullImageUrl}${separator}t=${item.createdAt}`);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [visible, item]);
 
   useEffect(() => {
     return () => stopNativeGyro();
   }, [stopNativeGyro]);
 
   const html = useMemo(() => {
-    if (!item) return '';
-    const cacheBustedUrl = `${item.fullImageUrl}?t=${item.createdAt}`;
-    return buildViewerHtml(cacheBustedUrl, item.width, item.height, item.haov, item.vaov);
-  }, [item]);
+    if (!item || !resolvedImageUrl) return '';
+    return buildViewerHtml(resolvedImageUrl, item.width, item.height, item.haov, item.vaov);
+  }, [item, resolvedImageUrl]);
 
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     try {
@@ -694,6 +742,14 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
 
   const ensureLocalJpeg = async (): Promise<string> => {
     if (!item) throw new Error('No panorama selected.');
+    if (item.fullImageUrl.startsWith('file://')) {
+      const savedFile = new File(item.fullImageUrl);
+      if (savedFile.exists) {
+        return item.fullImageUrl;
+      }
+      throw new Error('Saved panorama file is missing from device storage.');
+    }
+
     const cached = localCacheRef.current.get(item.fullImageUrl);
     if (cached) {
       const existing = new File(cached);
@@ -711,8 +767,10 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
     return downloaded.uri;
   };
 
+  const isSaved = savedSuccess || Boolean(isSavedToCollection);
+
   const handleSaveToGallery = async () => {
-    if (!item || savingToGallery) return;
+    if (!item || savingToGallery || isSaved) return;
     setSavingToGallery(true);
     try {
       const permission = await requestPermissionsAsync(true, ['photo']);
@@ -726,8 +784,13 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
 
       const localUri = await ensureLocalJpeg();
       await Asset.create(localUri);
+      const savedEntry = await savePanoramaToCollection(item, localUri);
       setSavedSuccess(true);
-      Alert.alert('Saved to Gallery', `${item.filename} has been saved to your Photos.`);
+      onSavedToCollection?.(savedEntry);
+      Alert.alert(
+        'Saved to Gallery',
+        `${item.filename} has been saved to your Photos and added to your Boring360 Collection.`
+      );
     } catch (err) {
       Alert.alert(
         'Save Failed',
@@ -777,24 +840,28 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
       onRequestClose={onClose}
     >
       <View style={styles.container}>
-        <WebView<object>
-          ref={webViewRef}
-          source={{ html, baseUrl: 'https://localhost/' }}
-          style={styles.webview}
-          originWhitelist={['*']}
-          javaScriptEnabled
-          domStorageEnabled
-          allowFileAccess
-          mixedContentMode="always"
-          bounces={false}
-          scrollEnabled={false}
-          overScrollMode="never"
-          onMessage={handleWebViewMessage}
-          onError={() => {
-            setViewerLoading(false);
-            setViewerError('WebView failed to initialize 360° viewer.');
-          }}
-        />
+        {html ? (
+          <WebView<object>
+            ref={webViewRef}
+            source={{ html, baseUrl: 'https://localhost/' }}
+            style={styles.webview}
+            originWhitelist={['*']}
+            javaScriptEnabled
+            domStorageEnabled
+            allowFileAccess
+            mixedContentMode="always"
+            bounces={false}
+            scrollEnabled={false}
+            overScrollMode="never"
+            onMessage={handleWebViewMessage}
+            onError={() => {
+              setViewerLoading(false);
+              setViewerError('WebView failed to initialize 360° viewer.');
+            }}
+          />
+        ) : (
+          <View style={styles.webview} />
+        )}
 
         {viewerLoading ? (
           <View style={styles.centerOverlay} pointerEvents="none">
@@ -917,20 +984,20 @@ export function PanoramaViewerModal({ visible, item, onClose }: PanoramaViewerMo
           <View style={styles.exportRow}>
             <Pressable
               onPress={handleSaveToGallery}
-              disabled={savingToGallery}
-              style={[styles.saveBtn, savedSuccess && styles.saveBtnDone]}
+              disabled={savingToGallery || isSaved}
+              style={[styles.saveBtn, isSaved && styles.saveBtnDone]}
             >
               {savingToGallery ? (
                 <ActivityIndicator size="small" color={colors.accentInk} />
               ) : (
                 <Ionicons
-                  name={savedSuccess ? 'checkmark-circle' : 'download-outline'}
+                  name={isSaved ? 'checkmark-circle' : 'download-outline'}
                   size={18}
                   color={colors.accentInk}
                 />
               )}
               <Text style={styles.saveBtnText}>
-                {savingToGallery ? 'Saving…' : savedSuccess ? 'Saved to Gallery' : 'Save to Gallery'}
+                {savingToGallery ? 'Saving…' : isSaved ? 'Saved to Collection ✓' : 'Save to Gallery'}
               </Text>
             </Pressable>
 
