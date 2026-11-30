@@ -1974,12 +1974,15 @@ def stitch_with_hugin(
         lock_lens_distortion=True,
     )
 
-    # 2. Match control points on adjacent frames only (--multirow) while masking moving sky/fans (--celeste)
+    # 2. Match control points on adjacent frames only (--multirow). --celeste (sky/cloud removal
+    # for outdoor panoramas) is intentionally omitted: on indoor captures it misclassifies plain
+    # painted ceilings as sky and discards them, starving cpfind of the control points needed to
+    # anchor the ceiling-adjacent upper ring to the horizon ring, which lets that ring's yaw drift
+    # and leaves enblend an overlap too thin/inconsistent to blend ("degenerate image/mask geometry").
     run_cli(
         [
             cpfind,
             "--multirow",
-            "--celeste",
             "--ransaciter=2000",
             "--ransacdist=35",
             "--sieve1size=150",
