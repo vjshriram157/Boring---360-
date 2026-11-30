@@ -542,156 +542,6 @@ def pad_equirectangular_canvas(
     return target_w, target_h, 360.0, 180.0
 
 
-def compute_preblend_unmapped_void_mask(
-    remapped_tifs: list[Path],
-    canvas_w: int,
-    canvas_h: int,
-    is_full_360: bool,
-    dilate_px: int = 10,
-) -> np.ndarray | None:
-    """
-    Compute the exact pre-blend alpha-union across all `nona`-warped RGBA TIFFs (`remapped*.tif`).
-    Any pixel where `union_alpha == 0` is an uncaptured ceiling/floor wedge or gap (even if
-    `enblend` later fills it with dark grey). Dilates by 10px for seamless SimpleLaMa synthesis.
-    """
-    if not remapped_tifs or canvas_w <= 0 or canvas_h <= 0:
-        return None
-    union_alpha = np.zeros((canvas_h, canvas_w), dtype=bool)
-    for tif_path in remapped_tifs:
-        rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
-        _paint_local_mask_onto_canvas(
-            union_alpha,
-            rgba[:, :, 3] > 0,
-            ox,
-            oy,
-            is_full_360,
-        )
-    unmapped_union_mask = ~union_alpha
-    if not np.any(unmapped_union_mask):
-        return None
-    dilated = _dilate_canvas_mask_wrapped(
-        unmapped_union_mask,
-        radius_px=max(1, dilate_px),
-        is_full_360=is_full_360,
-    )
-    return dilated.astype(np.uint8) * 255
-
-
-def polish_panorama_with_ai(
-    output_path: Path,
-    is_full_360: bool = True,
-) -> dict[str, Any]:
-    """
-    Run an automatic wrap-aware AI equirectangular seam-refinement pass using `google-genai`
-    (`gemini-2.5-flash-image` / `gemini-2.0-flash-exp-image-generation`) when `GEMINI_API_KEY`
-    is set in the environment. Pads horizontally by ±180° wrap context, edits, and crops back to
-    exact 2:1 equirectangular dimensions. Falls back cleanly on missing key or API failure.
-    """
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return {"ai_polish_applied": False, "ai_polish_reason": "GEMINI_API_KEY not configured"}
-
-    try:
-        import io
-        from google import genai
-        from google.genai import types
-    except Exception as exc:
-        logger.warning("google-genai unavailable for AI seam polish (%s); skipping.", exc)
-        return {"ai_polish_applied": False, "ai_polish_reason": str(exc)}
-
-    try:
-        with Image.open(output_path) as pil_in:
-            rgb_img = pil_in.convert("RGB")
-        orig_w, orig_h = rgb_img.size
-        if orig_w < 64 or orig_h < 32:
-            return {"ai_polish_applied": False, "ai_polish_reason": "Image too small"}
-
-        np_rgb = np.array(rgb_img, dtype=np.uint8)
-        pad_w = max(64, orig_w // 8) if is_full_360 else 0
-        if pad_w > 0:
-            padded_np = np.concatenate([np_rgb[:, -pad_w:], np_rgb, np_rgb[:, :pad_w]], axis=1)
-        else:
-            padded_np = np_rgb
-
-        padded_pil = Image.fromarray(padded_np, mode="RGB")
-        send_pil = padded_pil
-        if padded_pil.width > 2048:
-            scale = 2048.0 / float(padded_pil.width)
-            send_pil = padded_pil.resize(
-                (2048, max(32, int(round(padded_pil.height * scale)))),
-                Image.Resampling.LANCZOS,
-            )
-
-        prompt = (
-            "You are editing an equirectangular 360-degree panorama of an indoor room"
-            + (" with horizontal wrap-around padding on the left and right edges." if is_full_360 else ".")
-            + " Remove any remaining duplicate objects (such as twin or ghosted chairs, lamps, or furniture),"
-            " seamlessly blend any visible frame seam boundaries or ceiling/floor patches, and strictly preserve"
-            " the exact room geometry, perspective, lighting, colors, and fine details. Do not crop, zoom, or"
-            " alter the layout."
-        )
-
-        client = genai.Client(api_key=api_key)
-        polished_bytes: bytes | None = None
-        used_model: str | None = None
-        for model_name in ("gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[prompt, send_pil],
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                    ),
-                )
-                candidates = getattr(response, "candidates", None) or []
-                for cand in candidates:
-                    content = getattr(cand, "content", None)
-                    parts = getattr(content, "parts", None) or []
-                    for part in parts:
-                        inline_data = getattr(part, "inline_data", None)
-                        if inline_data and getattr(inline_data, "data", None):
-                            polished_bytes = bytes(inline_data.data)
-                            used_model = model_name
-                            break
-                    if polished_bytes:
-                        break
-                if polished_bytes:
-                    break
-            except Exception as model_exc:
-                logger.warning("AI seam polish model %s failed (%s).", model_name, model_exc)
-
-        if not polished_bytes:
-            return {"ai_polish_applied": False, "ai_polish_reason": "No image returned by Gemini"}
-
-        edited_pil = Image.open(io.BytesIO(polished_bytes)).convert("RGB")
-        target_padded_w = orig_w + 2 * pad_w
-        if edited_pil.size != (target_padded_w, orig_h):
-            edited_pil = edited_pil.resize((target_padded_w, orig_h), Image.Resampling.LANCZOS)
-
-        if pad_w > 0:
-            final_pil = edited_pil.crop((pad_w, 0, pad_w + orig_w, orig_h))
-        else:
-            final_pil = edited_pil
-
-        if is_full_360:
-            exact_h = max(2, orig_w // 2)
-            if final_pil.size != (orig_w, exact_h):
-                final_pil = final_pil.resize((orig_w, exact_h), Image.Resampling.LANCZOS)
-
-        final_pil.save(
-            str(output_path),
-            format="JPEG",
-            quality=FINAL_JPEG_QUALITY,
-            subsampling=0,
-            optimize=True,
-        )
-        logger.info("Wrap-aware AI seam polish applied via %s (%dx%d).", used_model, final_pil.width, final_pil.height)
-        return {"ai_polish_applied": True, "ai_polish_model": used_model}
-    except Exception as exc:
-        logger.warning("AI equirectangular seam polish failed (%s); keeping Hugin+LaMa+RealESRGAN output.", exc)
-        return {"ai_polish_applied": False, "ai_polish_reason": str(exc)}
-
-
 def apply_post_stitch_enhancement(
     output_path: Path,
     is_full_360: bool,
@@ -2221,19 +2071,11 @@ def stitch_with_hugin(
     except Exception as exc:
         logger.warning("Object-ownership masking skipped: %s", exc)
 
-    # Compute exact pre-blend alpha-union void mask (union_alpha == 0) across all remapped TIFFs
-    # before running enblend so every uncaptured ceiling/floor wedge is healed by SimpleLaMa.
-    preblend_void_mask: np.ndarray | None = None
-    try:
-        preblend_void_mask = compute_preblend_unmapped_void_mask(
-            remapped_tifs,
-            canvas_w=eff_canvas_w,
-            canvas_h=eff_canvas_h,
-            is_full_360=is_full_360,
-            dilate_px=10,
-        )
-    except Exception as exc:
-        logger.warning("Pre-blend alpha-union void mask computation skipped: %s", exc)
+    # Optical-flow rubber-sheet warping is intentionally disabled: dense 2D pixel warping bends
+    # straight door frames, walls, and architectural lines into wavy curves on low-texture indoor
+    # surfaces. Rigid spherical geometry from sensor-prior-locked Hugin already aligns edges at
+    # sub-pixel accuracy; enblend's multi-band blending handles smooth exposure transitions.
+    logger.info("Optical-flow warping disabled — using rigid spherical geometry only.")
 
     if callable(on_stage_update):
         on_stage_update("Blending seams & filling voids...", 52)
@@ -2253,12 +2095,13 @@ def stitch_with_hugin(
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
         raise RuntimeError("enblend did not produce a valid stitched TIFF.")
 
-    # Pass preblend_void_mask so LaMa inpaints ONLY true uncaptured alpha-zero voids (ceiling/floor
-    # wedges), never broad seam bands across walls/ceilings.
+    # Pass seam_defect_mask=None so LaMa inpaints ONLY true alpha-zero unmapped void pixels
+    # (ceiling polar gaps, genuine unmapped regions), not broad seam bands across walls/ceilings
+    # which would cause blurry smooth patches on textured indoor surfaces.
     inpaint_tiny_pinholes(
         stitched_tif,
         output_path,
-        seam_defect_mask=preblend_void_mask,
+        seam_defect_mask=None,
         is_full_360=is_full_360,
     )
     stitched_tif.unlink(missing_ok=True)
@@ -2419,7 +2262,6 @@ def _run_stitch_job(
     output_filename: str,
     output_path: Path,
     ai_quality: str = "4k",
-    enhance: bool = True,
 ) -> None:
     try:
         _update_stitch_job(
@@ -2486,10 +2328,6 @@ def _run_stitch_job(
             height=height,
             ai_quality=ai_quality,
         )
-        if enhance:
-            polish_meta = polish_panorama_with_ai(output_path, is_full_360=is_full_360)
-            ai_meta.update(polish_meta)
-
         result_payload: dict[str, Any] = {
             "job_id": job_id,
             "engine": engine,
