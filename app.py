@@ -867,36 +867,68 @@ def _direct_alpha_composite_remapped_tiffs(
     is_full_360: bool,
 ) -> np.ndarray:
     """
-    Last-resort direct RGBA compositing of `nona`-warped frames onto the equirectangular canvas,
-    bypassing enblend's seam-finding entirely. Used only when every enblend flag combination hits
-    "degenerate image/mask geometry" (too-sparse overlap between frames). Later frames (by capture
-    order) overwrite earlier ones wherever their own alpha is valid, leaving a hard cut at overlaps
-    instead of a blended seam, but preserving the full 360x180 sphere geometry Hugin already solved
-    instead of discarding it for the OpenCV planar fallback.
+    Last-resort compositing of `nona`-warped frames onto the equirectangular canvas, bypassing
+    enblend's seam-finding entirely. Used only when every enblend flag combination hits
+    "degenerate image/mask geometry". Unlike a hard alpha paste, overlaps are blended with
+    `cv2.distanceTransform`-based feathering (each frame's confidence fades from 1.0 at its own
+    center to 0.0 at its valid-region edge, so the seam falls in the middle of the overlap and
+    fades out instead of a visible rectangular cut) plus a simple per-frame exposure/gain
+    compensation (scales each frame's RGB so its own mean luminance matches the panorama's median,
+    reducing visible brightness jumps between frames) before the weighted blend.
     """
-    canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    accum_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    accum_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    accum_alpha = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+
+    frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = []
+    frame_means: list[float] = []
     for tif_path in remapped_tifs:
         rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
-        h, w = rgba.shape[:2]
         valid = rgba[:, :, 3] > 0
+        if not np.any(valid):
+            continue
+        rgb = rgba[:, :, :3].astype(np.float32)
+        gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
+        frame_means.append(float(gray[valid].mean()))
+        weight = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        frames.append((rgb, valid, weight, ox, oy))
+
+    reference_mean = float(np.median(frame_means)) if frame_means else 128.0
+
+    for (rgb, valid, weight, ox, oy), frame_mean in zip(frames, frame_means):
+        gain = reference_mean / max(1.0, frame_mean)
+        gain = float(np.clip(gain, 0.7, 1.4))
+        rgb = np.clip(rgb * gain, 0, 255)
+        h, w = valid.shape[:2]
         y0 = max(0, oy)
         y1 = min(canvas_h, oy + h)
         if y1 <= y0:
             continue
         ly0, ly1 = y0 - oy, y1 - oy
+        local_rgb = rgb[ly0:ly1, :]
+        local_weight = weight[ly0:ly1, :]
+        local_valid = valid[ly0:ly1, :].astype(np.float32)
         if is_full_360:
             xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
-            local_valid = valid[ly0:ly1, :]
-            canvas[y0:y1, xs] = np.where(local_valid[..., None], rgba[ly0:ly1, :, :], canvas[y0:y1, xs])
+            accum_rgb[y0:y1, xs] += local_rgb * local_weight[..., None]
+            accum_weight[y0:y1, xs] += local_weight
+            accum_alpha[y0:y1, xs] = np.maximum(accum_alpha[y0:y1, xs], local_valid * 255.0)
         else:
             x0 = max(0, ox)
             x1 = min(canvas_w, ox + w)
             if x1 > x0:
                 lx0, lx1 = x0 - ox, x1 - ox
-                local_valid = valid[ly0:ly1, lx0:lx1]
-                canvas[y0:y1, x0:x1] = np.where(
-                    local_valid[..., None], rgba[ly0:ly1, lx0:lx1, :], canvas[y0:y1, x0:x1]
+                accum_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_weight[:, lx0:lx1, None]
+                accum_weight[y0:y1, x0:x1] += local_weight[:, lx0:lx1]
+                accum_alpha[y0:y1, x0:x1] = np.maximum(
+                    accum_alpha[y0:y1, x0:x1], local_valid[:, lx0:lx1] * 255.0
                 )
+
+    safe_weight = np.maximum(accum_weight, 1e-6)[..., None]
+    blended_rgb = np.clip(accum_rgb / safe_weight, 0, 255).astype(np.uint8)
+    canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    canvas[:, :, :3] = blended_rgb
+    canvas[:, :, 3] = accum_alpha.astype(np.uint8)
     return canvas
 
 
@@ -2129,15 +2161,23 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Blending seams & filling voids...", 52)
 
-    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF,
-    # with automatic flag fallback if graphcut/fine-mask hits degenerate image/mask geometry errors
+    # 9. Clean multi-band blending with enblend into RGBA TIFF, with automatic flag fallback if
+    # graphcut/fine-mask hits degenerate image/mask geometry errors.
+    #
+    # --levels=29 (and the retry's --levels=20) consistently triggered "input images too small for
+    # coarse mask" -> "switching to fine mask" -> "fine mask combined with graphcut incompatible
+    # with mask optimization" -> "defaulting to no optimization" -> eventual "degenerate image/mask
+    # geometry" once the accumulated blend region got complex enough (reproducibly around the 22nd
+    # image, across multiple different capture grids). Each per-frame remapped crop only covers a
+    # narrow HFOV slice of the full 4096px-wide canvas, far too small to support that many pyramid
+    # levels. Omitting --levels lets enblend pick a level count proportionate to actual image size.
     stitched_tif = job_dir / "stitched_enblend.tif"
     remapped_names = [p.name for p in remapped_tifs]
 
     wrap_flags = ["-w"] if is_full_360 else []
     enblend_attempts = [
-        [enblend, "--fine-mask", "--optimize", "--levels=29", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, "--primary-seam-generator=nft", "--levels=20", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        [enblend, "--fine-mask", "--optimize", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        [enblend, "--primary-seam-generator=nft", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
         [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
     ]
     last_enblend_err: Exception | None = None
