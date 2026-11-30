@@ -2,8 +2,8 @@ import type { SphereRow, SphereTarget } from '../types';
 
 export const CAMERA_HFOV_DEG = 50;
 export const CAMERA_VFOV_DEG = 66;
-export const TARGET_LOCK_THRESHOLD_DEG = 4.5;
-export const TARGET_ROLL_LOCK_THRESHOLD_DEG = 4.5;
+export const TARGET_LOCK_THRESHOLD_DEG = 6.0;
+export const TARGET_ROLL_LOCK_THRESHOLD_DEG = 6.0;
 export const TARGET_POLE_LOCK_THRESHOLD_DEG = 6.0;
 export const TARGET_APPROACH_THRESHOLD_DEG = 16;
 export const TARGET_DWELL_MS = 1100;
@@ -459,7 +459,7 @@ export function isFrameTooCloseToCaptured(
 
 /**
  * Evaluate strict 3D great-circle target alignment, roll leveling, and angular velocity stability.
- * Ring targets lock cleanly by true great-circle error (`<= 4.5°`), roll (`<= 4.5°`, attenuated above ±50° pitch),
+ * Ring targets lock cleanly by true great-circle error (`<= 6.0°`), roll (`<= 6.0°`, attenuated above ±50° pitch),
  * and speed (`<= 8.5°/s`); pole cap targets lock solely by 3D great-circle vector error (`<= 6.0°`) with zero
  * Euler yaw gimbal singularity.
  */

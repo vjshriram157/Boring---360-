@@ -814,11 +814,11 @@ function GuidedCaptureScreenInner({
             !isCapturingRef.current &&
             now >= cooldownUntilRef.current
           ) {
-            // Pause briefly on <250ms micro-drifts rather than resetting accumulated progress
+            // Pause briefly on <450ms micro-drifts rather than resetting accumulated progress
             holdLastTickMsRef.current = null;
             if (holdDriftStartMsRef.current === null) {
               holdDriftStartMsRef.current = now;
-            } else if (now - holdDriftStartMsRef.current >= 250) {
+            } else if (now - holdDriftStartMsRef.current >= 450) {
               holdTargetIdRef.current = null;
               holdAccumulatedMsRef.current = 0;
               holdDriftStartMsRef.current = null;

@@ -2013,7 +2013,12 @@ def stitch_with_hugin(
 
     pto_meta = parse_pto_panorama_line(pto_path)
     raw_hfov = float(pto_meta["hfov"] or 180.0)
-    is_full_360 = raw_hfov >= 325.0 or yaw_covered >= 285.0 or (pitch_span >= 40.0 and len(image_filenames) >= 10)
+    is_full_360 = (
+        raw_hfov >= 325.0
+        or yaw_covered >= 285.0
+        or (pitch_span >= 40.0 and len(image_filenames) >= 10)
+        or len(image_filenames) >= 36
+    )
 
     # 7. Lock equirectangular projection and keep the horizon straight before nona
     run_cli(
