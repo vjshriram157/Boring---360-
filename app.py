@@ -227,12 +227,12 @@ def _wrap_angle_deg(deg: float) -> float:
 def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | None:
     """
     Map Boring360 guided capture filenames (sphere_<targetId>.jpg) to Hugin priors (yaw, pitch, roll).
-    Matches the 40-frame column-first portrait-FOV 2+12+12+12+2 layout (capture order is a 12-column
+    Matches the 34-frame column-first portrait-FOV 2+10+10+10+2 layout (capture order is a 10-column
     vertical serpentine, but each target's own yaw/pitch is independent of capture order):
       - 2 zenith  (z-0..1)  at +72° pitch, 0°/180° yaw
-      - 12 upper  (u-0..11) at +35° pitch, 30° yaw steps (same columns as horizon)
-      - 12 horizon(h-0..11) at   0° pitch, 30° yaw steps
-      - 12 lower  (l-0..11) at -35° pitch, 30° yaw steps (same columns as horizon)
+      - 10 upper  (u-0..9)  at +35° pitch, 36° yaw steps (same columns as horizon)
+      - 10 horizon(h-0..9)  at   0° pitch, 36° yaw steps
+      - 10 lower  (l-0..9)  at -35° pitch, 36° yaw steps (same columns as horizon)
       - 2 nadir   (n-0..1)  at -72° pitch, 0°/180° yaw
     Verified Hugin sign: +pitch tilts up, -pitch tilts down.
     """
@@ -242,11 +242,11 @@ def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | Non
         return None
     row, idx = m.group(1), int(m.group(2))
     if row == "h":
-        return (_wrap_angle_deg(idx * 30.0), 0.0, 0.0)
+        return (_wrap_angle_deg(idx * 36.0), 0.0, 0.0)
     if row == "u":
-        return (_wrap_angle_deg(idx * 30.0), 35.0, 0.0)
+        return (_wrap_angle_deg(idx * 36.0), 35.0, 0.0)
     if row == "l":
-        return (_wrap_angle_deg(idx * 30.0), -35.0, 0.0)
+        return (_wrap_angle_deg(idx * 36.0), -35.0, 0.0)
     if row == "z":
         return (_wrap_angle_deg(idx * 180.0), 72.0, 0.0)
     if row == "n":
@@ -869,12 +869,13 @@ def _direct_alpha_composite_remapped_tiffs(
     """
     Last-resort compositing of `nona`-warped frames onto the equirectangular canvas, bypassing
     enblend's seam-finding entirely. Used only when every enblend flag combination hits
-    "degenerate image/mask geometry". Unlike a hard alpha paste, overlaps are blended with
-    `cv2.distanceTransform`-based feathering (each frame's confidence fades from 1.0 at its own
-    center to 0.0 at its valid-region edge, so the seam falls in the middle of the overlap and
-    fades out instead of a visible rectangular cut) plus a simple per-frame exposure/gain
-    compensation (scales each frame's RGB so its own mean luminance matches the panorama's median,
-    reducing visible brightness jumps between frames) before the weighted blend.
+    "degenerate image/mask geometry". Unlike a hard alpha paste, overlaps are blended with a
+    cubed, per-frame-normalized `cv2.distanceTransform` weight (each frame's confidence fades from
+    1.0 at its own center to 0.0 at its valid-region edge, and the cube sharpens the crossover to
+    sit near the overlap's midpoint rather than fading gradually across the whole overlap, which
+    is what showed as ghosting when two frames weren't pixel-perfectly aligned) plus a simple
+    per-frame exposure/gain compensation (scales each frame's RGB so its own mean luminance matches
+    the panorama's median, reducing visible brightness jumps between frames) before the blend.
     """
     accum_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
     accum_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
@@ -890,7 +891,12 @@ def _direct_alpha_composite_remapped_tiffs(
         rgb = rgba[:, :, :3].astype(np.float32)
         gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
         frame_means.append(float(gray[valid].mean()))
-        weight = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        dist = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        # Normalize to [0, 1] per frame, then cube: pushes the 50/50 crossover point tighter around
+        # the true overlap midpoint instead of a slow linear fade across the whole overlap zone,
+        # which is what produced visible ghosting when two frames aren't pixel-perfectly aligned.
+        dist_max = float(dist.max())
+        weight = (dist / dist_max) ** 3 if dist_max > 0 else dist
         frames.append((rgb, valid, weight, ox, oy))
 
     reference_mean = float(np.median(frame_means)) if frame_means else 128.0
@@ -2007,6 +2013,9 @@ def stitch_with_hugin(
         lock_lens_distortion=True,
     )
 
+    if callable(on_stage_update):
+        on_stage_update("Matching features across frames...", 28)
+
     # 2. Match control points on adjacent frames only (--multirow). --celeste (sky/cloud removal
     # for outdoor panoramas) is intentionally omitted: on indoor captures it misclassifies plain
     # painted ceilings as sky and discards them, starving cpfind of the control points needed to
@@ -2028,6 +2037,9 @@ def stitch_with_hugin(
 
     # 3. Prune outlier control points on close indoor walls right after cpfind
     run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
+
+    if callable(on_stage_update):
+        on_stage_update("Optimizing 360° sphere alignment...", 40)
 
     # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
     # without unconstrained lens shift optimization
@@ -2093,7 +2105,7 @@ def stitch_with_hugin(
         raw_hfov >= 325.0
         or yaw_covered >= 285.0
         or (pitch_span >= 40.0 and len(image_filenames) >= 10)
-        or len(image_filenames) >= 36
+        or len(image_filenames) >= 30
     )
 
     # 7. Lock equirectangular projection and keep the horizon straight before nona
@@ -2130,15 +2142,15 @@ def stitch_with_hugin(
         canvas_w = int(pto_meta["width"] or MAX_OUTPUT_CANVAS_WIDTH)
         canvas_h = int(pto_meta["height"] or scaled_h)
 
+    if callable(on_stage_update):
+        on_stage_update("Remapping spherical projections...", 52)
+
     # 8. Remap images to multi-layer TIFFs via Hugin nona
     run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
 
     remapped_tifs = sorted(Path(p) for p in glob.glob(str(job_dir / "remapped*.tif")))
     if not remapped_tifs:
         raise RuntimeError("nona produced no remapped TIFF files.")
-
-    if callable(on_stage_update):
-        on_stage_update("Isolating foreground objects & seams...", 46)
 
     eff_canvas_w = canvas_w if canvas_w > 0 else MAX_OUTPUT_CANVAS_WIDTH
     eff_canvas_h = canvas_h if canvas_h > 0 else max(64, eff_canvas_w // 2)
@@ -2159,7 +2171,7 @@ def stitch_with_hugin(
     logger.info("Optical-flow warping disabled — using rigid spherical geometry only.")
 
     if callable(on_stage_update):
-        on_stage_update("Blending seams & filling voids...", 52)
+        on_stage_update("Blending seams...", 65)
 
     # 9. Clean multi-band blending with enblend into RGBA TIFF, with automatic flag fallback if
     # graphcut/fine-mask hits degenerate image/mask geometry errors.
@@ -2172,7 +2184,24 @@ def stitch_with_hugin(
     # narrow HFOV slice of the full 4096px-wide canvas, far too small to support that many pyramid
     # levels. Omitting --levels lets enblend pick a level count proportionate to actual image size.
     stitched_tif = job_dir / "stitched_enblend.tif"
-    remapped_names = [p.name for p in remapped_tifs]
+
+    # An all-zero-alpha (or near-empty) remapped TIFF carries no real content and can make
+    # enblend's mask geometry degenerate; drop any such frames before blending (they contribute
+    # nothing lost, since they covered nothing).
+    enblend_tifs: list[Path] = []
+    for tif_path in remapped_tifs:
+        try:
+            rgba_chk, _, _, _ = _read_remapped_tiff_with_offset(tif_path)
+            if np.count_nonzero(rgba_chk[:, :, 3] > 0) >= 64:
+                enblend_tifs.append(tif_path)
+            else:
+                logger.warning("Dropping near-empty remapped TIFF %s before enblend.", tif_path.name)
+        except Exception as exc:
+            logger.warning("Could not inspect %s before enblend (%s); including it anyway.", tif_path.name, exc)
+            enblend_tifs.append(tif_path)
+    if len(enblend_tifs) < 2:
+        enblend_tifs = list(remapped_tifs)
+    remapped_names = [p.name for p in enblend_tifs]
 
     wrap_flags = ["-w"] if is_full_360 else []
     enblend_attempts = [
@@ -2389,8 +2418,8 @@ def _run_stitch_job(
         _update_stitch_job(
             job_id,
             status="stitching",
-            progress=15,
-            stage_label="Aligning floor & furniture edges...",
+            progress=18,
+            stage_label="Initializing 360° sphere...",
         )
 
         engine = "hugin"
@@ -2424,12 +2453,6 @@ def _run_stitch_job(
             )
             width, height, haov, vaov, is_full_360 = stitch_with_opencv(saved_paths, output_path)
 
-        _update_stitch_job(
-            job_id,
-            status="stitching",
-            progress=62,
-            stage_label="Aligning floor & furniture edges...",
-        )
         width, height, haov, vaov = pad_equirectangular_canvas(
             output_path,
             is_full_360=is_full_360,
@@ -2440,8 +2463,8 @@ def _run_stitch_job(
         _update_stitch_job(
             job_id,
             status="enhancing",
-            progress=72,
-            stage_label="Enhancing 4K clarity with AI..." if ai_quality != "2k" else "Enhancing 2K clarity with AI...",
+            progress=80,
+            stage_label="Enhancing 4K resolution..." if ai_quality != "2k" else "Enhancing 2K resolution...",
         )
         width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
             output_path,
@@ -2449,6 +2472,13 @@ def _run_stitch_job(
             width=width,
             height=height,
             ai_quality=ai_quality,
+        )
+
+        _update_stitch_job(
+            job_id,
+            status="enhancing",
+            progress=94,
+            stage_label="Finalizing 360° sphere...",
         )
         result_payload: dict[str, Any] = {
             "job_id": job_id,

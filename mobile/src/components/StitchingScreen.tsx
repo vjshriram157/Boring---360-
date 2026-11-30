@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -135,11 +135,43 @@ export function StitchingScreen({
 
   const stage = deriveConsumerStage(stitchProgress, frameCount, aiQuality);
   const isUploadedToCloud = stitchProgress.phase !== 'uploading';
+
+  // Smoothly eases the displayed percentage toward each new backend poll result instead of
+  // jumping between the sparse real milestones, and keeps trickling upward on a soft ceiling
+  // between polls so the bar never looks frozen while a slow pipeline step (e.g. feature
+  // matching, blending) is still running between updates.
+  const [displayedPct, setDisplayedPct] = useState(stage.pct);
+  const displayedPctRef = useRef(stage.pct);
+  const serverPctRef = useRef(stage.pct);
+  serverPctRef.current = stage.pct;
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const serverPct = serverPctRef.current;
+      const current = displayedPctRef.current;
+      const softCeiling = serverPct >= 100 ? 100 : Math.min(99, serverPct + 6);
+      let next = current;
+      if (current < serverPct) {
+        next = current + (serverPct - current) * 0.35;
+        if (serverPct - next < 0.3) next = serverPct;
+      } else if (current < softCeiling) {
+        next = current + 0.25;
+      }
+      next = Math.min(next, softCeiling);
+      if (Math.abs(next - current) > 0.01) {
+        displayedPctRef.current = next;
+        setDisplayedPct(next);
+      }
+    }, 250);
+    return () => clearInterval(interval);
+  }, []);
+
+  const roundedPct = Math.round(displayedPct);
   const ringSize = 184;
   const ringStroke = 5;
   const ringRadius = (ringSize - ringStroke * 2) / 2;
   const circumference = 2 * Math.PI * ringRadius;
-  const dashOffset = circumference * (1 - stage.pct / 100);
+  const dashOffset = circumference * (1 - displayedPct / 100);
 
   return (
     <View
@@ -219,11 +251,11 @@ export function StitchingScreen({
         {/* Smooth Yellow Progress Bar */}
         <View style={styles.progressWrap}>
           <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${stage.pct}%` }]} />
+            <View style={[styles.progressFill, { width: `${displayedPct}%` }]} />
           </View>
           <View style={styles.metaRow}>
             <Text style={styles.metaLabel}>{frameCount} sphere photos</Text>
-            <Text style={styles.metaPct}>{stage.pct}%</Text>
+            <Text style={styles.metaPct}>{roundedPct}%</Text>
           </View>
         </View>
 

@@ -1,22 +1,22 @@
 import type { SphereRow, SphereTarget } from '../types';
 
 /**
- * 40-target portrait-FOV spherical grid, defined column-first (12 vertical yaw columns, 30°
+ * 34-target portrait-FOV spherical grid, defined column-first (10 vertical yaw columns, 36°
  * apart, each holding Horizon/Upper/Lower), plus 4 polar cap targets:
- * - Horizon ring:  12 targets at   0° pitch (30° yaw steps)
- * - Upper ring:    12 targets at +35° pitch (same yaw steps as horizon)
- * - Lower ring:    12 targets at -35° pitch (same yaw steps as horizon)
+ * - Horizon ring:  10 targets at   0° pitch (36° yaw steps)
+ * - Upper ring:    10 targets at +35° pitch (same yaw steps as horizon)
+ * - Lower ring:    10 targets at -35° pitch (same yaw steps as horizon)
  * - Zenith cap (+Y): 2 targets at +72° pitch (0°, 180° yaw)
  * - Nadir cap (-Y):  2 targets at -72° pitch (0°, 180° yaw) — two opposing nadir shots instead
  *   of one avoids the single-nadir floor "pinwheel" swirl artifact.
  *
- * 30° (rather than 36°) column spacing keeps every seam in the sharp center of the lens instead
- * of the wide-angle edges.
+ * 10 columns (down from 12) cuts cpfind feature-matching time by roughly a third while keeping
+ * the same serpentine, single-spot-per-column capture ergonomics.
  *
  * `SPHERE_TARGETS` lists them in natural row-grouped order (for UI displays such as the frame
  * tray and coverage radar); `GUIDED_CAPTURE_SEQUENCE` below defines the actual capture order.
  */
-const COLUMN_COUNT = 12;
+const COLUMN_COUNT = 10;
 const COLUMN_YAW_STEP_DEG = 360 / COLUMN_COUNT;
 
 export const SPHERE_TARGETS: SphereTarget[] = (() => {
@@ -99,14 +99,13 @@ function findTarget(row: SphereRow, columnIndex: number): SphereTarget {
 }
 
 /**
- * Vertical column-by-column capture sequence: for each of the 12 yaw columns (visited in order),
+ * Vertical column-by-column capture sequence: for each of the 10 yaw columns (visited in order),
  * capture Horizon/Upper/Lower in one spot so the user tilts the phone up and down instead of
  * spinning their body around the room 3-5 separate times. Adjacent columns serpentine the
  * vertical order (even columns: Horizon -> Upper -> Lower; odd columns: Lower -> Horizon ->
- * Upper) so the trailing `PREV` ghost strip always has a horizon-ring (or upper-ring) frame to
- * overlap against when moving to the next column. Finishes with the 4 polar cap targets, ordered
- * as an edge-walk of the yaw x zenith/nadir grid (z-0 -> n-0 -> n-1 -> z-1) so no consecutive pair
- * is antipodal (opposite ends of the sphere).
+ * Upper) so consecutive targets are always ~35-36° apart. Finishes with the 4 polar cap targets,
+ * ordered as an edge-walk of the yaw x zenith/nadir grid (z-0 -> n-0 -> n-1 -> z-1) so no
+ * consecutive pair is antipodal (opposite ends of the sphere).
  */
 export const GUIDED_CAPTURE_SEQUENCE: SphereTarget[] = (() => {
   const ordered: SphereTarget[] = [];

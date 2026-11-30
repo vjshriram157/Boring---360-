@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Image,
   type LayoutChangeEvent,
   Modal,
   Pressable,
@@ -207,7 +206,6 @@ function GuidedCaptureScreenInner({
   const [shutterFlash, setShutterFlash] = useState(false);
   const [guideVisible, setGuideVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [ghostStripEnabled, setGhostStripEnabled] = useState(true);
   const [focusMode, setFocusMode] = useState<FocusMode>('off');
   const [cameraZoom, setCameraZoom] = useState(0);
   const [isHoldingStable, setIsHoldingStable] = useState(false);
@@ -1053,10 +1051,6 @@ function GuidedCaptureScreenInner({
   const clampedVisualRoll = isPolarTarget
     ? 0
     : safeFinite(Math.max(-45, Math.min(45, attenuatedVisualRoll)), 0);
-  const lastCapturedFrame = frames.length > 0 ? frames[frames.length - 1] : null;
-  const trailingSide: 'left' | 'right' =
-    guidanceDelta && guidanceDelta.yawDeltaDeg < -2 ? 'right' : 'left';
-
   return (
     <View style={styles.container} onLayout={handleLayout}>
       <CameraView
@@ -1069,42 +1063,6 @@ function GuidedCaptureScreenInner({
         animateShutter={false}
         onCameraReady={() => setCameraReady(true)}
       />
-
-      {/* Toggleable 12%-width Trailing Edge Ghost Strip from previous captured shot */}
-      {ghostStripEnabled &&
-      lastCapturedFrame &&
-      !isSphereComplete &&
-      viewport.width > 0 &&
-      viewport.height > 0 ? (
-        <View
-          style={[
-            styles.ghostStripContainer,
-            trailingSide === 'left' ? styles.ghostStripLeft : styles.ghostStripRight,
-          ]}
-          pointerEvents="none"
-        >
-          <Image
-            source={{ uri: lastCapturedFrame.uri }}
-            style={[
-              styles.ghostStripImage,
-              {
-                width: viewport.width,
-                height: viewport.height,
-                ...(trailingSide === 'left' ? { right: 0 } : { left: 0 }),
-              },
-            ]}
-            resizeMode="cover"
-          />
-          <View
-            style={[
-              styles.ghostStripLabelWrap,
-              trailingSide === 'left' ? { left: 6 } : { right: 6 },
-            ]}
-          >
-            <Text style={styles.ghostStripLabel}>PREV</Text>
-          </View>
-        </View>
-      ) : null}
 
       {/* Subtle Shutter Snap Frame */}
       {shutterFlash ? <View style={[StyleSheet.absoluteFill, styles.shutterFlash]} pointerEvents="none" /> : null}
@@ -1460,23 +1418,6 @@ function GuidedCaptureScreenInner({
           ) : null}
 
           <Pressable
-            onPress={() => setGhostStripEnabled((prev) => !prev)}
-            style={({ pressed }) => [
-              styles.helpBtn,
-              ghostStripEnabled && styles.helpBtnActive,
-              pressed && styles.pressed,
-            ]}
-            accessibilityLabel={ghostStripEnabled ? 'Hide overlap ghost strip' : 'Show overlap ghost strip'}
-            accessibilityState={{ selected: ghostStripEnabled }}
-          >
-            <Ionicons
-              name="layers-outline"
-              size={16}
-              color={ghostStripEnabled ? colors.accentInk : colors.textPrimary}
-            />
-          </Pressable>
-
-          <Pressable
             onPress={() => setGuideVisible(true)}
             style={({ pressed }) => [styles.helpBtn, pressed && styles.pressed]}
             accessibilityLabel="Open Pro Capture Tips"
@@ -1509,7 +1450,7 @@ function GuidedCaptureScreenInner({
         </View>
       ) : null}
 
-      {/* Clean Bottom 5-Row (2 - 12 - 12 - 12 - 2) Progress Matrix & Create CTA */}
+      {/* Clean Bottom 5-Row (2 - 10 - 10 - 10 - 2) Progress Matrix & Create CTA */}
       <View style={[styles.cleanBottomArea, { paddingBottom: Math.max(18, insets.bottom + 12) }]}>
         {motionSensorAvailable === false ? (
           <View style={styles.sensorWarnPill}>
@@ -2188,51 +2129,6 @@ const styles = StyleSheet.create({
     borderColor: colors.borderSubtle,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  helpBtnActive: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
-  },
-  ghostStripContainer: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: '12%',
-    overflow: 'hidden',
-    backgroundColor: 'rgba(9, 9, 11, 0.16)',
-  },
-  ghostStripLeft: {
-    left: 0,
-    borderRightWidth: 1.5,
-    borderRightColor: 'rgba(250, 204, 21, 0.58)',
-  },
-  ghostStripRight: {
-    right: 0,
-    borderLeftWidth: 1.5,
-    borderLeftColor: 'rgba(250, 204, 21, 0.58)',
-  },
-  ghostStripImage: {
-    position: 'absolute',
-    top: 0,
-    opacity: 0.34,
-  },
-  ghostStripLabelWrap: {
-    position: 'absolute',
-    top: '50%',
-    marginTop: -11,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-    borderRadius: 4,
-    backgroundColor: 'rgba(9, 9, 11, 0.72)',
-    borderWidth: 1,
-    borderColor: 'rgba(250, 204, 21, 0.45)',
-  },
-  ghostStripLabel: {
-    color: colors.accent,
-    fontFamily: monoFont,
-    fontSize: 8.5,
-    fontWeight: '800',
-    letterSpacing: 0.6,
   },
   plumbReferenceLayer: {
     position: 'absolute',
