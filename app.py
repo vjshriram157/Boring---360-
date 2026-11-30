@@ -226,45 +226,30 @@ def _wrap_angle_deg(deg: float) -> float:
 
 def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | None:
     """
-    Map Boring360 guided capture filenames to Hugin priors (yaw, pitch, roll).
-    Supports:
-      - `sphere_<row>-<idx>` and bare `<row>-<idx>` (`h-0..13`, `u-0..11`, `l-0..11`, `z-0..3`, `n-0..3`)
-      - `frame_000`..`frame_045` matching the 46-frame portrait-FOV 4+12+14+12+4 layout:
-        * 0..3:   4 zenith  (z-0..3)  at +74° pitch, 0°/90°/180°/270° yaw
-        * 4..15:  12 upper  (u-0..11) at +42° pitch, 30° yaw steps
-        * 16..29: 14 horizon(h-0..13) at   0° pitch, ~25.714° yaw steps
-        * 30..41: 12 lower  (l-0..11) at -42° pitch, 30° yaw steps
-        * 42..45: 4 nadir   (n-0..3)  at -74° pitch, 0°/90°/180°/270° yaw
+    Map Boring360 guided capture filenames (sphere_<targetId>.jpg) to Hugin priors (yaw, pitch, roll).
+    Matches the 46-frame portrait-FOV 4+12+14+12+4 layout:
+      - 4 zenith  (z-0..3)  at +74° pitch, 0°/90°/180°/270° yaw
+      - 12 upper  (u-0..11) at +42° pitch, 30° yaw steps
+      - 14 horizon(h-0..13) at   0° pitch, ~25.714° yaw steps
+      - 12 lower  (l-0..11) at -42° pitch, 30° yaw steps
+      - 4 nadir   (n-0..3)  at -74° pitch, 0°/90°/180°/270° yaw
     Verified Hugin sign: +pitch tilts up, -pitch tilts down.
     """
     stem = Path(filename).stem.lower()
-    m = re.search(r"(?:^|[_-])(h|u|l|z|n)-(\d+)(?:$|[_-])", stem)
-    if m:
-        row, idx = m.group(1), int(m.group(2))
-        if row == "h":
-            return (_wrap_angle_deg(idx * (360.0 / 14.0)), 0.0, 0.0)
-        if row == "u":
-            return (_wrap_angle_deg(idx * 30.0), 42.0, 0.0)
-        if row == "l":
-            return (_wrap_angle_deg(idx * 30.0), -42.0, 0.0)
-        if row == "z":
-            return (_wrap_angle_deg(idx * 90.0), 74.0, 0.0)
-        if row == "n":
-            return (_wrap_angle_deg(idx * 90.0), -74.0, 0.0)
-
-    fm = re.search(r"(?:^|[_-])frame_(\d+)$", stem)
-    if fm:
-        idx = int(fm.group(1))
-        if 0 <= idx < 4:
-            return (_wrap_angle_deg(idx * 90.0), 74.0, 0.0)
-        if 4 <= idx < 16:
-            return (_wrap_angle_deg((idx - 4) * 30.0), 42.0, 0.0)
-        if 16 <= idx < 30:
-            return (_wrap_angle_deg((idx - 16) * (360.0 / 14.0)), 0.0, 0.0)
-        if 30 <= idx < 42:
-            return (_wrap_angle_deg((idx - 30) * 30.0), -42.0, 0.0)
-        if 42 <= idx < 46:
-            return (_wrap_angle_deg((idx - 42) * 90.0), -74.0, 0.0)
+    m = re.search(r"sphere_(h|u|l|z|n)-(\d+)", stem)
+    if not m:
+        return None
+    row, idx = m.group(1), int(m.group(2))
+    if row == "h":
+        return (_wrap_angle_deg(idx * (360.0 / 14.0)), 0.0, 0.0)
+    if row == "u":
+        return (_wrap_angle_deg(idx * 30.0), 42.0, 0.0)
+    if row == "l":
+        return (_wrap_angle_deg(idx * 30.0), -42.0, 0.0)
+    if row == "z":
+        return (_wrap_angle_deg(idx * 90.0), 74.0, 0.0)
+    if row == "n":
+        return (_wrap_angle_deg(idx * 90.0), -74.0, 0.0)
     return None
 
 
@@ -584,30 +569,6 @@ def compute_preblend_unmapped_void_mask(
     unmapped_union_mask = ~union_alpha
     if not np.any(unmapped_union_mask):
         return None
-
-    # Restrict strictly to extreme polar caps only (ceiling y < 14% or floor y > 86%)
-    polar_band = np.zeros((canvas_h, canvas_w), dtype=bool)
-    top_y = int(canvas_h * 0.14)
-    bot_y = int(canvas_h * 0.86)
-    if top_y > 0:
-        polar_band[:top_y, :] = True
-    if bot_y < canvas_h:
-        polar_band[bot_y:, :] = True
-    unmapped_union_mask &= polar_band
-    if not np.any(unmapped_union_mask):
-        logger.info("No unmapped voids remain after polar-cap restriction; skipping pre-blend inpainting.")
-        return None
-
-    # Skip LaMa completely whenever the mask covers more than 1.5% of total image pixels
-    void_px = int(np.count_nonzero(unmapped_union_mask))
-    max_void_px = int(0.015 * canvas_w * canvas_h)
-    if void_px > max_void_px:
-        logger.warning(
-            "Pre-blend polar void mask too large (%d px > 1.5%% limit %d px); skipping LaMa inpainting.",
-            void_px, max_void_px,
-        )
-        return None
-
     dilated = _dilate_canvas_mask_wrapped(
         unmapped_union_mask,
         radius_px=max(1, dilate_px),
@@ -905,90 +866,6 @@ def _guard_pto_orientation_and_priors(
             [pano_modify_bin, "--rotate=0,0,180", "-o", pto_path.name, pto_path.name],
             cwd=cwd,
         )
-
-
-def _filter_distant_control_points(
-    pto_path: Path,
-    frame_priors: list[tuple[float, float, float] | None],
-    max_angular_dist_deg: float = 65.0,
-) -> int:
-    """
-    Remove control-point pairs whose sensor priors are more than ``max_angular_dist_deg``
-    apart in spherical angle.  This stops repetitive floor-tile medallions or indoor
-    wall patterns from matching distant/opposite frames that could flip poses.
-    Returns the number of control points removed.
-    """
-    lines = pto_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    out_lines: list[str] = []
-    removed = 0
-
-    for line in lines:
-        if line.startswith("c ") and " t0" in line:
-            m = re.search(r"\bn(\d+)\s+N(\d+)", line)
-            if m:
-                ni, nj = int(m.group(1)), int(m.group(2))
-                pi = frame_priors[ni] if ni < len(frame_priors) else None
-                pj = frame_priors[nj] if nj < len(frame_priors) else None
-                if pi is not None and pj is not None:
-                    dist = _frame_spherical_distance_deg(pi[0], pi[1], pj[0], pj[1])
-                    if dist > max_angular_dist_deg:
-                        removed += 1
-                        continue
-        out_lines.append(line)
-
-    if removed > 0:
-        pto_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
-        logger.info("Filtered %d distant control points (>%.0f° spherical separation).", removed, max_angular_dist_deg)
-    return removed
-
-
-def _hard_clamp_poses_to_priors(
-    pto_path: Path,
-    frame_priors: list[tuple[float, float, float] | None],
-    max_yaw_deg: float = 12.0,
-    max_pitch_deg: float = 8.0,
-    max_roll_deg: float = 5.0,
-) -> int:
-    """
-    After ``autooptimiser``, check each frame's optimized (y, p, r) against its sensor
-    prior.  If yaw error > ``max_yaw_deg``, pitch error > ``max_pitch_deg``, or roll
-    error > ``max_roll_deg``, hard-reset that frame back to its sensor prior (shifted by
-    the median global yaw offset).  Makes it mathematically impossible for a floor frame
-    to flip onto the ceiling.  Returns the number of frames clamped.
-    """
-    angles = _parse_pto_image_angles(pto_path)
-
-    # Compute median global yaw shift (Hugin may uniformly rotate the whole sphere)
-    yaw_diffs = [
-        _wrap_angle_deg(angles[i][0] - frame_priors[i][0])
-        for i in range(min(len(angles), len(frame_priors)))
-        if frame_priors[i] is not None
-    ]
-    global_yaw_shift = statistics.median(yaw_diffs) if yaw_diffs else 0.0
-
-    clamped_priors: list[tuple[float, float, float] | None] = [None] * len(angles)
-    clamped_count = 0
-
-    for idx, (oy, op, oroll) in enumerate(angles):
-        prior = frame_priors[idx] if idx < len(frame_priors) else None
-        if prior is None:
-            continue
-        py, pp, pr = prior
-        shifted_py = _wrap_angle_deg(py + global_yaw_shift)
-        yaw_err = abs(_wrap_angle_deg(oy - shifted_py))
-        pitch_err = abs(op - pp)
-        roll_err = abs(_wrap_angle_deg(oroll - pr))
-        if yaw_err > max_yaw_deg or pitch_err > max_pitch_deg or roll_err > max_roll_deg:
-            clamped_priors[idx] = (shifted_py, pp, pr)
-            clamped_count += 1
-
-    if clamped_count > 0:
-        logger.warning(
-            "Hard-clamped %d frame(s) back to sensor priors (yaw>%.0f° / pitch>%.0f° / roll>%.0f°).",
-            clamped_count, max_yaw_deg, max_pitch_deg, max_roll_deg,
-        )
-        _rewrite_pto_variables(pto_path, clamped_priors, [], lock_lens_distortion=False)
-    return clamped_count
 
 
 def _clamp_pto_roll_priors(
@@ -1947,27 +1824,7 @@ def heal_seams_with_lama(
     mask = seam_defect_mask
     if mask.shape[0] != h or mask.shape[1] != w:
         mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-
-    # Strictly restrict SimpleLaMa to extreme polar caps (y < 14% or y > 86%)
-    polar_mask = np.zeros((h, w), dtype=np.uint8)
-    top_y = int(h * 0.14)
-    bot_y = int(h * 0.86)
-    if top_y > 0:
-        polar_mask[:top_y, :] = 255
-    if bot_y < h:
-        polar_mask[bot_y:, :] = 255
-    mask = cv2.bitwise_and((mask > 127).astype(np.uint8) * 255, polar_mask)
-
-    nz = int(cv2.countNonZero(mask))
-    if nz < 12:
-        return bgr
-    max_lama_px = int(0.015 * h * w)
-    if nz > max_lama_px:
-        logger.warning(
-            "Skipping SimpleLaMa inpainting: polar mask %d px exceeds 1.5%% limit (%d px).",
-            nz,
-            max_lama_px,
-        )
+    if int(cv2.countNonZero(mask)) < 12:
         return bgr
 
     lama = _get_lama_model()
@@ -2149,19 +2006,7 @@ def inpaint_tiny_pinholes(
             combined_mask = cv2.bitwise_or(combined_mask, void_mask)
 
     if combined_mask is not None:
-        polar_mask = np.zeros((h, w), dtype=np.uint8)
-        top_y = int(h * 0.14)
-        bot_y = int(h * 0.86)
-        if top_y > 0:
-            polar_mask[:top_y, :] = 255
-        if bot_y < h:
-            polar_mask[bot_y:, :] = 255
-        combined_mask = cv2.bitwise_and((combined_mask > 127).astype(np.uint8) * 255, polar_mask)
-        nz = int(cv2.countNonZero(combined_mask))
-        if 12 <= nz <= int(0.015 * h * w):
-            bgr = heal_seams_with_lama(bgr, combined_mask, is_full_360=is_full_360)
-        elif nz > int(0.015 * h * w):
-            logger.warning("Skipping inpaint_tiny_pinholes LaMa pass (%d px > 1.5%% of %dx%d).", nz, w, h)
+        bgr = heal_seams_with_lama(bgr, combined_mask, is_full_360=is_full_360)
 
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     Image.fromarray(rgb).save(
@@ -2240,79 +2085,51 @@ def stitch_with_hugin(
     )
 
     # 2. Match control points on adjacent frames only (--multirow) while masking moving sky/fans (--celeste)
-    cp_ok = False
-    try:
-        run_cli(
-            [
-                cpfind,
-                "--multirow",
-                "--celeste",
-                "--ransaciter=2000",
-                "--ransacdist=35",
-                "--sieve1size=150",
-                "-o",
-                "project.pto",
-                "project.pto",
-            ],
-            cwd=job_dir,
-        )
-        cp_ok = True
-    except Exception as exc:
-        if not valid_priors:
-            raise
-        logger.warning("cpfind failed (%s); continuing with exact sensor priors.", exc)
+    run_cli(
+        [
+            cpfind,
+            "--multirow",
+            "--celeste",
+            "--ransaciter=2000",
+            "--ransacdist=35",
+            "--sieve1size=150",
+            "-o",
+            "project.pto",
+            "project.pto",
+        ],
+        cwd=job_dir,
+    )
 
-    if cp_ok:
-        # 3. Prune outlier control points on close indoor walls right after cpfind
-        try:
-            run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
-        except Exception as exc:
-            logger.warning("cpclean skipped (%s); keeping filtered control points.", exc)
+    # 3. Prune outlier control points on close indoor walls right after cpfind
+    run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
 
-        # 3b. Filter CPs between frames whose sensor priors are >65° apart (stops repetitive
-        # floor-tile medallions from matching distant/opposite frames that cause pose flips)
-        if valid_priors:
-            _filter_distant_control_points(pto_path, frame_priors, max_angular_dist_deg=65.0)
+    # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
+    # without unconstrained lens shift optimization
+    run_cli([autooptimiser, "-a", "-m", "-l", "-s", "-o", "project.pto", "project.pto"], cwd=job_dir)
+    if valid_priors:
+        _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
 
-        # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
-        # without unconstrained lens shift optimization
-        try:
-            run_cli([autooptimiser, "-a", "-m", "-l", "-s", "-o", "project.pto", "project.pto"], cwd=job_dir)
-        except Exception as exc:
-            if not valid_priors:
-                raise
-            logger.warning("autooptimiser failed (%s); restoring exact sensor priors.", exc)
-            _rewrite_pto_variables(pto_path, frame_priors, [], lock_lens_distortion=True)
-
-        if valid_priors:
-            _hard_clamp_poses_to_priors(pto_path, frame_priors, max_yaw_deg=12.0, max_pitch_deg=8.0, max_roll_deg=5.0)
-            _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
-
-        # 5. Detect straight vertical architectural lines (`t1`) and plumb the sphere cleanly
-        linefind_result = subprocess.run(
-            [linefind, "-o", "project.pto", "project.pto"],
-            cwd=str(job_dir),
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        if linefind_result.returncode == 0:
-            t1_count = _boost_vertical_line_cps(pto_path, repeat_factor=4)
-            if t1_count >= 2:
-                # Keep the horizon anchor frame's y, p, r strictly locked while vertical t1 lines plumb connected frames
-                plumb_vars = non_anchor_yp_vars if valid_priors else non_anchor_pos_vars
-                _rewrite_pto_variables(pto_path, None, plumb_vars, lock_lens_distortion=True)
-                try:
-                    plumb_cmd = [autooptimiser, "-n", "-l", "-o", "project.pto", "project.pto"]
-                    run_cli(plumb_cmd, cwd=job_dir)
-                except Exception as exc:
-                    logger.warning("linefind plumb autooptimiser skipped (%s).", exc)
-                if valid_priors:
-                    _hard_clamp_poses_to_priors(pto_path, frame_priors, max_yaw_deg=12.0, max_pitch_deg=8.0, max_roll_deg=5.0)
-                    _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
-        else:
-            logger.warning("linefind skipped: %s", (linefind_result.stderr or "").strip())
+    # 5. Detect straight vertical architectural lines (`t1`) and plumb the sphere cleanly
+    linefind_result = subprocess.run(
+        [linefind, "-o", "project.pto", "project.pto"],
+        cwd=str(job_dir),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if linefind_result.returncode == 0:
+        t1_count = _boost_vertical_line_cps(pto_path, repeat_factor=4)
+        if t1_count >= 2:
+            # Keep the horizon anchor frame's y, p, r strictly locked while vertical t1 lines plumb connected frames
+            plumb_vars = non_anchor_yp_vars if valid_priors else non_anchor_pos_vars
+            _rewrite_pto_variables(pto_path, None, plumb_vars, lock_lens_distortion=True)
+            plumb_cmd = [autooptimiser, "-n", "-l", "-o", "project.pto", "project.pto"]
+            run_cli(plumb_cmd, cwd=job_dir)
+            if valid_priors:
+                _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
+    else:
+        logger.warning("linefind skipped: %s", (linefind_result.stderr or "").strip())
 
     # 6. Ensure multi-row elevation didn't collapse and sphere isn't upside-down
     _guard_pto_orientation_and_priors(pto_path, frame_priors, pano_modify, job_dir)
@@ -2329,31 +2146,24 @@ def stitch_with_hugin(
         gaps.append((yaws_prior[0] + 360.0) - yaws_prior[-1])
         yaw_covered = 360.0 - max(gaps)
 
-    raw_hfov = 360.0 if len(image_filenames) >= 36 else 180.0
-    if len(image_filenames) < 36:
-        run_cli(
-            [
-                pano_modify,
-                "--projection=2",
-                "--center",
-                "--straighten",
-                "--fov=AUTO",
-                "--canvas=AUTO",
-                "--crop=AUTO",
-                "--output=project.pto",
-                "project.pto",
-            ],
-            cwd=job_dir,
-        )
-        pto_meta = parse_pto_panorama_line(pto_path)
-        raw_hfov = float(pto_meta["hfov"] or 180.0)
-
-    is_full_360 = (
-        raw_hfov >= 325.0
-        or yaw_covered >= 285.0
-        or (pitch_span >= 40.0 and len(image_filenames) >= 10)
-        or len(image_filenames) >= 36
+    run_cli(
+        [
+            pano_modify,
+            "--projection=2",
+            "--center",
+            "--straighten",
+            "--fov=AUTO",
+            "--canvas=AUTO",
+            "--crop=AUTO",
+            "--output=project.pto",
+            "project.pto",
+        ],
+        cwd=job_dir,
     )
+
+    pto_meta = parse_pto_panorama_line(pto_path)
+    raw_hfov = float(pto_meta["hfov"] or 180.0)
+    is_full_360 = raw_hfov >= 325.0 or yaw_covered >= 285.0 or (pitch_span >= 40.0 and len(image_filenames) >= 10)
 
     # 7. Lock equirectangular projection and keep the horizon straight before nona
     run_cli(
@@ -2373,30 +2183,13 @@ def stitch_with_hugin(
 
     canvas_w = int(pto_meta["width"] or 0)
     canvas_h = int(pto_meta["height"] or 0)
-    if is_full_360:
-        target_w = min(MAX_OUTPUT_CANVAS_WIDTH, canvas_w if canvas_w > 0 else MAX_OUTPUT_CANVAS_WIDTH)
-        target_w = target_w - (target_w % 2)
-        target_h = max(64, target_w // 2)
-        if canvas_w != target_w or canvas_h != target_h:
-            run_cli(
-                [
-                    pano_modify,
-                    f"--canvas={target_w}x{target_h}",
-                    "--output=project.pto",
-                    "project.pto",
-                ],
-                cwd=job_dir,
-            )
-            pto_meta = parse_pto_panorama_line(pto_path)
-            canvas_w = int(pto_meta["width"] or target_w)
-            canvas_h = int(pto_meta["height"] or target_h)
-    elif canvas_w > MAX_OUTPUT_CANVAS_WIDTH and canvas_h > 0:
+    if canvas_w > MAX_OUTPUT_CANVAS_WIDTH and canvas_h > 0:
         scaled_h = max(64, int(round(canvas_h * (MAX_OUTPUT_CANVAS_WIDTH / canvas_w))))
         run_cli(
             [
                 pano_modify,
                 f"--canvas={MAX_OUTPUT_CANVAS_WIDTH}x{scaled_h}",
-                "--crop=AUTO",
+                *([] if is_full_360 else ["--crop=AUTO"]),
                 "--output=project.pto",
                 "project.pto",
             ],
@@ -2445,38 +2238,14 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Blending seams & filling voids...", 52)
 
-    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF,
-    # with automatic flag fallback if graphcut/fine-mask hits Vigra BasicImage precondition errors
+    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then void-only LaMa repair
     stitched_tif = job_dir / "stitched_enblend.tif"
-    non_empty_tifs: list[str] = []
-    for tif_p in remapped_tifs:
-        try:
-            rgba_chk, _, _, _ = _read_remapped_tiff_with_offset(tif_p)
-            if rgba_chk.shape[0] > 0 and rgba_chk.shape[1] > 0 and np.any(rgba_chk[:, :, 3] > 0):
-                non_empty_tifs.append(tif_p.name)
-        except Exception:
-            non_empty_tifs.append(tif_p.name)
-    remapped_names = non_empty_tifs or [p.name for p in remapped_tifs]
-
-    wrap_flags = ["-w"] if is_full_360 else []
-    enblend_attempts = [
-        [enblend, "--fine-mask", "--optimize", "--levels=29", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, "--primary-seam-generator=nft", "--levels=20", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-    ]
-    last_enblend_err: Exception | None = None
-    for attempt_idx, enblend_cmd in enumerate(enblend_attempts):
-        try:
-            stitched_tif.unlink(missing_ok=True)
-            run_cli(enblend_cmd, cwd=job_dir)
-            if stitched_tif.is_file() and stitched_tif.stat().st_size > 0:
-                last_enblend_err = None
-                break
-        except Exception as exc:
-            last_enblend_err = exc
-            logger.warning("enblend attempt %d/%d failed (%s); retrying with safer seam flags.", attempt_idx + 1, len(enblend_attempts), exc)
-    if last_enblend_err is not None:
-        raise last_enblend_err
+    remapped_names = [p.name for p in remapped_tifs]
+    enblend_cmd = [enblend, "--fine-mask", "--optimize", "--levels=29"]
+    if is_full_360:
+        enblend_cmd.append("-w")
+    enblend_cmd.extend(["-o", str(stitched_tif), *remapped_names])
+    run_cli(enblend_cmd, cwd=job_dir)
 
     for tif_file in remapped_tifs:
         tif_file.unlink(missing_ok=True)
@@ -2516,13 +2285,6 @@ def stitch_with_hugin(
         haov=est_haov,
         vaov=est_vaov,
     )
-    if is_full_360:
-        final_w, final_h, final_haov, final_vaov = pad_equirectangular_canvas(
-            output_path,
-            is_full_360=True,
-            haov=360.0,
-            vaov=180.0,
-        )
     return final_w, final_h, final_haov, final_vaov, is_full_360
 
 
@@ -2574,13 +2336,6 @@ def stitch_with_opencv(
         haov=est_haov,
         vaov=est_vaov,
     )
-    if is_full_360:
-        final_w, final_h, final_haov, final_vaov = pad_equirectangular_canvas(
-            output_path,
-            is_full_360=True,
-            haov=360.0,
-            vaov=180.0,
-        )
     return final_w, final_h, final_haov, final_vaov, is_full_360
 
 
