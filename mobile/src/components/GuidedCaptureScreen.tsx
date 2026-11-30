@@ -250,6 +250,7 @@ function GuidedCaptureScreenInner({
   const holdAccumulatedMsRef = useRef<number>(0);
   const holdLastTickMsRef = useRef<number | null>(null);
   const holdDriftStartMsRef = useRef<number | null>(null);
+  const stillSinceMsRef = useRef<number | null>(null);
   const cooldownUntilRef = useRef<number>(0);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -767,9 +768,24 @@ function GuidedCaptureScreenInner({
             }
           }
 
+          // Require true gyroscope stillness (not just angular alignment) sustained for 350ms
+          // before the dwell countdown can start or continue, so sweeping through a target's
+          // acceptance cone mid-pan never accumulates hold progress or triggers a blurry capture.
+          const isCurrentlyStill = !hasMotionSpike;
+          if (isCurrentlyStill) {
+            if (stillSinceMsRef.current === null) {
+              stillSinceMsRef.current = now;
+            }
+          } else {
+            stillSinceMsRef.current = null;
+          }
+          const isSteadyLongEnough =
+            stillSinceMsRef.current !== null && now - stillSinceMsRef.current >= 350;
+
           const canAdvanceDwell =
             Boolean(closest) &&
             isInsideBoxNow &&
+            isSteadyLongEnough &&
             !guideVisibleRef.current &&
             cameraReadyRef.current &&
             !stitchActiveRef.current &&

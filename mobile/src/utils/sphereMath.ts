@@ -278,8 +278,40 @@ export function computeTargetVectorMetrics(
   const zCam = dot(targetVec, basis.forward);
 
   const angularErrorDeg = Math.acos(clamp(zCam, -1, 1)) * RAD_TO_DEG;
-  const horizontalErrorDeg = Math.atan2(xCam, zCam) * RAD_TO_DEG;
-  const verticalErrorDeg = Math.atan2(yCam, Math.hypot(xCam, Math.max(0, zCam))) * RAD_TO_DEG;
+
+  // The "turn left/right" and "tilt up/down" readouts are deliberately NOT derived from
+  // atan2(xCam, zCam)/atan2(yCam, hypot(...)): those camera-local azimuth formulas degenerate
+  // (swing wildly between near +/-90 deg on pure sensor noise) whenever the target sits near the
+  // top/bottom of the current view, i.e. zCam ~= 0 - which happens routinely while tilting
+  // pitch toward an upper/lower/pole target, producing exactly the "TURN RIGHT 85 -> TURN LEFT
+  // 17" gimbal-flip jumps. Instead, compare the target and camera-forward bearings projected onto
+  // the fixed WORLD-horizontal plane (world +Y up), which stays well-conditioned up to +/-80 deg
+  // pitch (only degenerating when the camera itself points almost exactly straight up/down, a much
+  // narrower and genuinely ambiguous case), and take pitch error directly from each side's own
+  // world pitch (both already computed via the gimbal-safe asin(forward.y)/sin(pitch)).
+  const camForwardHoriz = { x: basis.forward.x, z: basis.forward.z };
+  const camHorizLen = Math.hypot(camForwardHoriz.x, camForwardHoriz.z);
+  const targetHoriz = { x: targetVec.x, z: targetVec.z };
+  const targetHorizLen = Math.hypot(targetHoriz.x, targetHoriz.z);
+
+  let horizontalErrorDeg: number;
+  if (camHorizLen > 1e-4 && targetHorizLen > 1e-4) {
+    const cx = camForwardHoriz.x / camHorizLen;
+    const cz = camForwardHoriz.z / camHorizLen;
+    const tx = targetHoriz.x / targetHorizLen;
+    const tz = targetHoriz.z / targetHorizLen;
+    const crossY = cz * tx - cx * tz;
+    const dotHoriz = cx * tx + cz * tz;
+    horizontalErrorDeg = Math.atan2(crossY, dotHoriz) * RAD_TO_DEG;
+  } else {
+    // Camera (or target) is pointing almost exactly straight up/down: horizontal bearing is
+    // genuinely undefined there, so fall back to the camera-local formula rather than divide
+    // by a near-zero length.
+    horizontalErrorDeg = Math.atan2(xCam, zCam) * RAD_TO_DEG;
+  }
+
+  const targetPitchDeg = safeFinite(Math.asin(clamp(targetVec.y, -1, 1)) * RAD_TO_DEG, 0);
+  const verticalErrorDeg = targetPitchDeg - basis.pitchDeg;
 
   return {
     targetVec,
