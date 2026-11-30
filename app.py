@@ -2085,14 +2085,35 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Blending seams & filling voids...", 52)
 
-    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF, then void-only LaMa repair
+    # 9. Clean multi-band blending with enblend (--fine-mask --optimize --levels=29) into RGBA TIFF,
+    # with automatic flag fallback if graphcut/fine-mask hits degenerate image/mask geometry errors
     stitched_tif = job_dir / "stitched_enblend.tif"
     remapped_names = [p.name for p in remapped_tifs]
-    enblend_cmd = [enblend, "--fine-mask", "--optimize", "--levels=29"]
-    if is_full_360:
-        enblend_cmd.append("-w")
-    enblend_cmd.extend(["-o", str(stitched_tif), *remapped_names])
-    run_cli(enblend_cmd, cwd=job_dir)
+
+    wrap_flags = ["-w"] if is_full_360 else []
+    enblend_attempts = [
+        [enblend, "--fine-mask", "--optimize", "--levels=29", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        [enblend, "--primary-seam-generator=nft", "--levels=20", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+    ]
+    last_enblend_err: Exception | None = None
+    for attempt_idx, enblend_cmd in enumerate(enblend_attempts):
+        try:
+            stitched_tif.unlink(missing_ok=True)
+            run_cli(enblend_cmd, cwd=job_dir)
+            if stitched_tif.is_file() and stitched_tif.stat().st_size > 0:
+                last_enblend_err = None
+                break
+        except Exception as exc:
+            last_enblend_err = exc
+            logger.warning(
+                "enblend attempt %d/%d failed (%s); retrying with safer seam flags.",
+                attempt_idx + 1,
+                len(enblend_attempts),
+                exc,
+            )
+    if last_enblend_err is not None:
+        raise last_enblend_err
 
     for tif_file in remapped_tifs:
         tif_file.unlink(missing_ok=True)
