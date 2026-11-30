@@ -1905,35 +1905,121 @@ def heal_seams_with_lama(
     return result_bgr
 
 
-def _detect_unmapped_black_void_mask(
+def detect_stitch_artifacts(
     bgr: np.ndarray,
     alpha: np.ndarray,
     is_full_360: bool,
-) -> np.ndarray | None:
+    max_area_fraction: float = 0.08,
+) -> tuple[np.ndarray | None, dict[str, Any]]:
     """
-    Detect remaining unmapped voids after `enblend`/compositing: genuine `alpha == 0` (or
-    near-zero) gaps only. Earlier versions also flagged "pure-black" pixel blobs touching an
-    image edge/polar band/narrow-vertical-gap heuristic, capped at up to 12% of the canvas - that
-    heuristic was misfiring on seam-adjacent dark pixels (including the premultiplied-alpha edge
-    fringe `_direct_alpha_composite_remapped_tiffs` can produce) and routing them to LaMa, which
-    then smeared nearby wall texture/color across what wasn't actually a void. Restricting to real
-    alpha gaps avoids that false-positive inpainting entirely.
+    Automatically detect post-stitch artifacts to drive AI self-healing, combining three signals:
+      (a) genuine void/uncovered pixels (`alpha < 16`), including the extreme top/bottom 4% polar
+          cap rows where a frame simply never reached;
+      (b) seam-tear/ghosting discontinuities: thin, elongated ridges where local Sobel gradient
+          magnitude spikes far above its own smoothed neighborhood average. A real architectural
+          edge (door frame, furniture) is locally consistent with the gradient around it; a
+          stitching seam or misaligned-frame ghost stands out sharply against its surroundings.
+          Requiring high elongation (not blob-shaped) keeps real object silhouettes out of the mask.
+      (c) smudge/blur patches: localized drops in Laplacian-energy sharpness that sit inside an
+          otherwise well-textured neighborhood (so naturally smooth ceiling/wall gradients, which
+          are low-texture everywhere, are excluded - only a *contrast* between a blurry patch and
+          its sharper surroundings counts).
+    The combined mask is dilated for feathered healing and capped at `max_area_fraction` of the
+    canvas (keeping the largest regions first) so healthy room structure is never overwritten.
+    Returns `(mask, stats)`; `mask` is `None` when nothing is detected, and `stats` is always a
+    dict describing what was found (zero-valued when nothing was).
     """
     h, w = bgr.shape[:2]
-    alpha_void = alpha < 16
+    total_px = h * w
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
-    if int(np.count_nonzero(alpha_void)) == 0:
-        return None
+    # (a) void pixels, including the extreme polar cap rows
+    void_mask = alpha < 16
+    polar_rows = max(1, int(0.04 * h))
+    void_mask[:polar_rows, :] |= alpha[:polar_rows, :] < 16
+    void_mask[h - polar_rows :, :] |= alpha[h - polar_rows :, :] < 16
 
-    # Dilate void mask by 8px so LaMa blends seamlessly into surrounding ceiling/wall texture
-    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
-    u8 = alpha_void.astype(np.uint8) * 255
+    # (b) seam-tear ridges: gradient magnitude spiking against its own smoothed neighborhood
+    sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    sobel_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(sobel_x, sobel_y)
+    local_avg_grad = cv2.GaussianBlur(grad_mag, (0, 0), sigmaX=21)
+    seam_ridge = grad_mag > (local_avg_grad * 2.4 + 18.0)
+    seam_u8 = cv2.morphologyEx(
+        seam_ridge.astype(np.uint8) * 255,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2)),
+    )
+    seam_mask = np.zeros((h, w), dtype=bool)
+    num_seam_lbl, seam_lbls, seam_stats, _ = cv2.connectedComponentsWithStats(seam_u8, connectivity=8)
+    for lbl in range(1, num_seam_lbl):
+        area = int(seam_stats[lbl, cv2.CC_STAT_AREA])
+        if area < 40:
+            continue
+        bw_ = int(seam_stats[lbl, cv2.CC_STAT_WIDTH])
+        bh_ = int(seam_stats[lbl, cv2.CC_STAT_HEIGHT])
+        elongation = max(bw_, bh_) / max(1, min(bw_, bh_))
+        if elongation >= 3.0:
+            seam_mask |= seam_lbls == lbl
+
+    # (c) smudge/blur patches: low local sharpness inside an otherwise textured neighborhood
+    lap = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
+    local_energy = cv2.GaussianBlur(lap * lap, (0, 0), sigmaX=9)
+    neighborhood_energy = cv2.GaussianBlur(local_energy, (0, 0), sigmaX=45)
+    textured_neighborhood = neighborhood_energy > 60.0
+    smudge_mask = textured_neighborhood & (local_energy < neighborhood_energy * 0.12)
+
+    combined = void_mask | seam_mask | smudge_mask
+    void_px = int(np.count_nonzero(void_mask))
+    seam_px = int(np.count_nonzero(seam_mask))
+    smudge_px = int(np.count_nonzero(smudge_mask))
+
+    if not np.any(combined):
+        return None, {
+            "regions_healed": 0,
+            "repaired_area_pct": 0.0,
+            "void_px": void_px,
+            "seam_px": seam_px,
+            "smudge_px": smudge_px,
+        }
+
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    u8 = combined.astype(np.uint8) * 255
     if is_full_360 and w > 16:
-        padded = np.concatenate([u8[:, -8:], u8, u8[:, :8]], axis=1)
-        dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, 8:-8]
+        pad = 9
+        padded = np.concatenate([u8[:, -pad:], u8, u8[:, :pad]], axis=1)
+        dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, pad:-pad]
     else:
         dilated = cv2.dilate(u8, dilate_k, iterations=1)
-    return dilated
+
+    max_area_px = int(max_area_fraction * total_px)
+    num_lbl, lbls, stats_cc, _ = cv2.connectedComponentsWithStats(dilated, connectivity=8)
+    if int(np.count_nonzero(dilated)) > max_area_px:
+        order = sorted(range(1, num_lbl), key=lambda lbl: stats_cc[lbl, cv2.CC_STAT_AREA], reverse=True)
+        capped = np.zeros((h, w), dtype=bool)
+        running = 0
+        kept_regions = 0
+        for lbl in order:
+            area = int(stats_cc[lbl, cv2.CC_STAT_AREA])
+            if running + area > max_area_px:
+                continue
+            capped |= lbls == lbl
+            running += area
+            kept_regions += 1
+        dilated = capped.astype(np.uint8) * 255
+        regions_healed = kept_regions
+    else:
+        regions_healed = max(0, num_lbl - 1)
+
+    repaired_px = int(np.count_nonzero(dilated))
+    stats = {
+        "regions_healed": regions_healed,
+        "repaired_area_pct": round(100.0 * repaired_px / max(1, total_px), 3),
+        "void_px": void_px,
+        "seam_px": seam_px,
+        "smudge_px": smudge_px,
+    }
+    return dilated, stats
 
 
 def inpaint_tiny_pinholes(
@@ -1941,11 +2027,12 @@ def inpaint_tiny_pinholes(
     output_jpg_path: Path,
     seam_defect_mask: np.ndarray | None = None,
     is_full_360: bool = False,
-) -> tuple[int, int]:
+) -> tuple[int, int, dict[str, Any]]:
     """
-    Convert enblend's RGBA TIFF to 4:4:4 JPEG, detect any unmapped alpha-zero / pure-black
-    boundary or polar voids (dilated by 8px), and combine with `seam_defect_mask` for
-    targeted LaMa inpainting so every gap and seam defect fills cleanly.
+    Convert enblend's RGBA TIFF to 4:4:4 JPEG, automatically detect post-stitch artifacts
+    (`detect_stitch_artifacts`: voids, seam tears, smudges) and combine with any explicit
+    `seam_defect_mask` for targeted LaMa inpainting so every gap and defect fills cleanly.
+    Returns `(width, height, ai_healing_stats)`.
     """
     with Image.open(stitched_tif_path) as pil_img:
         rgba = np.array(pil_img.convert("RGBA"), dtype=np.uint8)
@@ -1954,7 +2041,7 @@ def inpaint_tiny_pinholes(
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha = rgba[:, :, 3]
 
-    void_mask = _detect_unmapped_black_void_mask(bgr, alpha, is_full_360=is_full_360)
+    artifact_mask, ai_healing_stats = detect_stitch_artifacts(bgr, alpha, is_full_360=is_full_360)
 
     combined_mask: np.ndarray | None = None
     if seam_defect_mask is not None:
@@ -1962,11 +2049,11 @@ def inpaint_tiny_pinholes(
         if sm.shape[0] != h or sm.shape[1] != w:
             sm = cv2.resize(sm, (w, h), interpolation=cv2.INTER_NEAREST)
         combined_mask = (sm > 127).astype(np.uint8) * 255
-    if void_mask is not None:
+    if artifact_mask is not None:
         if combined_mask is None:
-            combined_mask = void_mask
+            combined_mask = artifact_mask
         else:
-            combined_mask = cv2.bitwise_or(combined_mask, void_mask)
+            combined_mask = cv2.bitwise_or(combined_mask, artifact_mask)
 
     if combined_mask is not None:
         bgr = heal_seams_with_lama(bgr, combined_mask, is_full_360=is_full_360)
@@ -1979,7 +2066,7 @@ def inpaint_tiny_pinholes(
         subsampling=0,
         optimize=True,
     )
-    return w, h
+    return w, h, ai_healing_stats
 
 
 def stitch_with_hugin(
@@ -1989,7 +2076,7 @@ def stitch_with_hugin(
     job_dir: Path,
     output_path: Path,
     on_stage_update: Any = None,
-) -> tuple[int, int, float, float, bool]:
+) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
     (a=b=c=0), linefind vertical leveling, two-pass cpclean, and full 360x180 coverage when multi-row.
@@ -2280,10 +2367,12 @@ def stitch_with_hugin(
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
         raise RuntimeError("enblend did not produce a valid stitched TIFF.")
 
-    # Pass seam_defect_mask=None so LaMa inpaints ONLY true alpha-zero unmapped void pixels
-    # (ceiling polar gaps, genuine unmapped regions), not broad seam bands across walls/ceilings
-    # which would cause blurry smooth patches on textured indoor surfaces.
-    inpaint_tiny_pinholes(
+    if callable(on_stage_update):
+        on_stage_update("AI scanning & repairing seam distortions...", 72)
+
+    # Pass seam_defect_mask=None so LaMa inpaints the artifact mask detect_stitch_artifacts found
+    # (voids, seam tears, smudges) without an additional hand-picked seam band.
+    _, _, ai_healing_stats = inpaint_tiny_pinholes(
         stitched_tif,
         output_path,
         seam_defect_mask=None,
@@ -2313,13 +2402,13 @@ def stitch_with_hugin(
         haov=est_haov,
         vaov=est_vaov,
     )
-    return final_w, final_h, final_haov, final_vaov, is_full_360
+    return final_w, final_h, final_haov, final_vaov, is_full_360, ai_healing_stats
 
 
 def stitch_with_opencv(
     image_paths: list[Path],
     output_path: Path,
-) -> tuple[int, int, float, float, bool]:
+) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """Fallback stitching using OpenCV Stitcher_PANORAMA with horizontal wave correction."""
     images = []
     for img_path in image_paths:
@@ -2364,7 +2453,14 @@ def stitch_with_opencv(
         haov=est_haov,
         vaov=est_vaov,
     )
-    return final_w, final_h, final_haov, final_vaov, is_full_360
+    ai_healing_stats = {
+        "regions_healed": 0,
+        "repaired_area_pct": 0.0,
+        "void_px": 0,
+        "seam_px": 0,
+        "smudge_px": 0,
+    }
+    return final_w, final_h, final_haov, final_vaov, is_full_360, ai_healing_stats
 
 
 @app.route("/", methods=["GET"])
@@ -2460,7 +2556,7 @@ def _run_stitch_job(
         hugin_error = None
 
         try:
-            width, height, haov, vaov, is_full_360 = stitch_with_hugin(
+            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
                 saved_names,
                 estimated_hfovs,
                 frame_priors,
@@ -2485,7 +2581,7 @@ def _run_stitch_job(
                 progress=45,
                 stage_label="Aligning floor & furniture edges...",
             )
-            width, height, haov, vaov, is_full_360 = stitch_with_opencv(saved_paths, output_path)
+            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(saved_paths, output_path)
 
         width, height, haov, vaov = pad_equirectangular_canvas(
             output_path,
@@ -2514,6 +2610,18 @@ def _run_stitch_job(
             progress=94,
             stage_label="Finalizing 360° sphere...",
         )
+
+        healing_models: list[str] = []
+        if ai_healing_stats.get("regions_healed", 0) > 0:
+            healing_models.append("LaMa")
+        if ai_enhanced:
+            healing_models.append("RealESRGAN")
+        ai_healing_summary = {
+            "regions_healed": ai_healing_stats.get("regions_healed", 0),
+            "repaired_area_pct": ai_healing_stats.get("repaired_area_pct", 0.0),
+            "models": healing_models,
+        }
+
         result_payload: dict[str, Any] = {
             "job_id": job_id,
             "engine": engine,
@@ -2527,6 +2635,7 @@ def _run_stitch_job(
             "ai_enhanced": ai_enhanced,
             "ai_model": AI_MODEL_NAME,
             "ai_quality": ai_quality,
+            "ai_healing": ai_healing_summary,
             **ai_meta,
         }
         if hugin_error:
