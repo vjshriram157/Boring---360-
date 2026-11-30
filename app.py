@@ -859,6 +859,46 @@ def _read_remapped_tiff_with_offset(tif_path: Path) -> tuple[np.ndarray, int, in
     return rgba, ox, oy, preserved_tags
 
 
+def _direct_alpha_composite_remapped_tiffs(
+    remapped_tifs: list[Path],
+    canvas_w: int,
+    canvas_h: int,
+    is_full_360: bool,
+) -> np.ndarray:
+    """
+    Last-resort direct RGBA compositing of `nona`-warped frames onto the equirectangular canvas,
+    bypassing enblend's seam-finding entirely. Used only when every enblend flag combination hits
+    "degenerate image/mask geometry" (too-sparse overlap between frames). Later frames (by capture
+    order) overwrite earlier ones wherever their own alpha is valid, leaving a hard cut at overlaps
+    instead of a blended seam, but preserving the full 360x180 sphere geometry Hugin already solved
+    instead of discarding it for the OpenCV planar fallback.
+    """
+    canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    for tif_path in remapped_tifs:
+        rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
+        h, w = rgba.shape[:2]
+        valid = rgba[:, :, 3] > 0
+        y0 = max(0, oy)
+        y1 = min(canvas_h, oy + h)
+        if y1 <= y0:
+            continue
+        ly0, ly1 = y0 - oy, y1 - oy
+        if is_full_360:
+            xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
+            local_valid = valid[ly0:ly1, :]
+            canvas[y0:y1, xs] = np.where(local_valid[..., None], rgba[ly0:ly1, :, :], canvas[y0:y1, xs])
+        else:
+            x0 = max(0, ox)
+            x1 = min(canvas_w, ox + w)
+            if x1 > x0:
+                lx0, lx1 = x0 - ox, x1 - ox
+                local_valid = valid[ly0:ly1, lx0:lx1]
+                canvas[y0:y1, x0:x1] = np.where(
+                    local_valid[..., None], rgba[ly0:ly1, lx0:lx1, :], canvas[y0:y1, x0:x1]
+                )
+    return canvas
+
+
 def _write_remapped_tiff_preserving_tags(
     tif_path: Path,
     rgba: np.ndarray,
@@ -2113,7 +2153,19 @@ def stitch_with_hugin(
                 exc,
             )
     if last_enblend_err is not None:
-        raise last_enblend_err
+        logger.warning(
+            "All %d enblend attempts failed (%s); falling back to direct alpha compositing "
+            "(hard seams, but keeps full sphere geometry).",
+            len(enblend_attempts),
+            last_enblend_err,
+        )
+        composited = _direct_alpha_composite_remapped_tiffs(
+            remapped_tifs,
+            canvas_w=eff_canvas_w,
+            canvas_h=eff_canvas_h,
+            is_full_360=is_full_360,
+        )
+        Image.fromarray(composited, mode="RGBA").save(str(stitched_tif), format="TIFF")
 
     for tif_file in remapped_tifs:
         tif_file.unlink(missing_ok=True)
