@@ -900,96 +900,91 @@ def _direct_alpha_composite_remapped_tiffs(
     `cv2.distanceTransform` weight (each frame's confidence fades from 1.0 at its own center to
     0.0 at its valid-region edge, and the cube sharpens the crossover to sit near the overlap's
     midpoint rather than fading gradually across the whole overlap, which is what showed as
-    ghosting when two frames weren't pixel-perfectly aligned) plus a simple per-frame
-    exposure/gain compensation (scales each frame's RGB so its own mean luminance matches the
-    panorama's median, reducing visible brightness jumps between frames).
+    ghosting when two frames weren't pixel-perfectly aligned).
 
     `nona` writes premultiplied-alpha TIFFs: RGB is darkened proportionally to alpha across a
-    3-4px Lanczos anti-aliased edge fringe (true_rgb = stored_rgb * alpha/255). Two steps undo
-    this: (1) RGB is un-premultiplied (divided back out by its own alpha) before use, so the
-    *color* at a partially-transparent edge pixel is restored to what it should actually be rather
-    than staying darkened; (2) the blend weight is computed on the near-fully-opaque core
-    (`alpha >= 250`) eroded by a further 4px, not just `alpha > 0`, since even un-premultiplied
-    color right at the fringe can be noisy (dividing by a small alpha amplifies any quantization
-    error). A second, un-eroded (but still un-premultiplied) pass fills any canvas pixel the
-    erosion left with zero weight everywhere, so real coverage is never lost, just deprioritized.
+    3-4px Lanczos anti-aliased edge fringe (true_rgb = stored_rgb * alpha/255). RGB is
+    un-premultiplied (divided back out by its own alpha) before use, but that edge fringe
+    (`alpha < 240`) is still never rendered at all - only the `alpha >= 240` core, eroded a
+    further 4px, ever contributes a pixel. There is no second "render the fringe anyway" pass:
+    any hairline gap this leaves is true alpha-zero void, which `inpaint_tiny_pinholes`/LaMa then
+    heals cleanly, instead of baking in a dark, noisy edge color.
+
+    Frames are blended in order, each gain-matched per R/G/B channel (clamped to [0.78, 1.28])
+    against whatever is already on the canvas in its overlap region, so a ceiling shot's cool
+    white balance, a wall shot's green cast, and a doorway shot's warm/magenta cast converge on a
+    single consistent color instead of showing a visible step at the seam.
     """
     accum_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
     accum_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
-    fallback_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
-    fallback_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
     accum_alpha = np.zeros((canvas_h, canvas_w), dtype=np.float32)
 
     erosion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))  # ~4px radius
-    frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]] = []
-    frame_means: list[float] = []
+
     for tif_path in remapped_tifs:
         rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
         alpha = rgba[:, :, 3].astype(np.float32)
-        valid = alpha > 0
-        if not np.any(valid):
+        core_mask = alpha >= 240
+        if not np.any(core_mask):
             continue
+        core_valid_full = cv2.erode(core_mask.astype(np.uint8), erosion_kernel, iterations=1) > 0
+        if not np.any(core_valid_full):
+            continue
+
         # Un-premultiply: stored RGB was darkened by alpha/255, so divide it back out.
-        rgb = np.clip(rgba[:, :, :3].astype(np.float32) * (255.0 / np.maximum(alpha, 1.0))[..., None], 0, 255)
-        gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
-        frame_means.append(float(gray[valid].mean()))
+        rgb_full = np.clip(
+            rgba[:, :, :3].astype(np.float32) * (255.0 / np.maximum(alpha, 1.0))[..., None], 0, 255
+        )
 
-        core_mask = alpha >= 250
-        core_valid = cv2.erode(core_mask.astype(np.uint8), erosion_kernel, iterations=1) > 0
-        core_dist = cv2.distanceTransform(core_valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
-        core_dist_max = float(core_dist.max())
-        core_weight = (core_dist / core_dist_max) ** 3 if core_dist_max > 0 else core_dist
-
-        raw_dist = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
-        raw_dist_max = float(raw_dist.max())
-        raw_weight = (raw_dist / raw_dist_max) ** 3 if raw_dist_max > 0 else raw_dist
-
-        frames.append((rgb, valid, core_weight, raw_weight, ox, oy))
-
-    reference_mean = float(np.median(frame_means)) if frame_means else 128.0
-
-    for (rgb, valid, core_weight, raw_weight, ox, oy), frame_mean in zip(frames, frame_means):
-        gain = reference_mean / max(1.0, frame_mean)
-        gain = float(np.clip(gain, 0.7, 1.4))
-        rgb = np.clip(rgb * gain, 0, 255)
-        h, w = valid.shape[:2]
+        h, w = core_valid_full.shape[:2]
         y0 = max(0, oy)
         y1 = min(canvas_h, oy + h)
         if y1 <= y0:
             continue
         ly0, ly1 = y0 - oy, y1 - oy
-        local_rgb = rgb[ly0:ly1, :]
-        local_core_weight = core_weight[ly0:ly1, :]
-        local_raw_weight = raw_weight[ly0:ly1, :]
-        local_valid = valid[ly0:ly1, :].astype(np.float32)
+
         if is_full_360:
-            xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
-            accum_rgb[y0:y1, xs] += local_rgb * local_core_weight[..., None]
-            accum_weight[y0:y1, xs] += local_core_weight
-            fallback_rgb[y0:y1, xs] += local_rgb * local_raw_weight[..., None]
-            fallback_weight[y0:y1, xs] += local_raw_weight
-            accum_alpha[y0:y1, xs] = np.maximum(accum_alpha[y0:y1, xs], local_valid * 255.0)
+            col_index = (np.arange(w, dtype=np.int64) + ox) % canvas_w
+            local_core_valid = core_valid_full[ly0:ly1, :]
+            local_rgb = rgb_full[ly0:ly1, :]
         else:
             x0 = max(0, ox)
             x1 = min(canvas_w, ox + w)
-            if x1 > x0:
-                lx0, lx1 = x0 - ox, x1 - ox
-                accum_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_core_weight[:, lx0:lx1, None]
-                accum_weight[y0:y1, x0:x1] += local_core_weight[:, lx0:lx1]
-                fallback_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_raw_weight[:, lx0:lx1, None]
-                fallback_weight[y0:y1, x0:x1] += local_raw_weight[:, lx0:lx1]
-                accum_alpha[y0:y1, x0:x1] = np.maximum(
-                    accum_alpha[y0:y1, x0:x1], local_valid[:, lx0:lx1] * 255.0
-                )
+            if x1 <= x0:
+                continue
+            lx0, lx1 = x0 - ox, x1 - ox
+            col_index = slice(x0, x1)
+            local_core_valid = core_valid_full[ly0:ly1, lx0:lx1]
+            local_rgb = rgb_full[ly0:ly1, lx0:lx1]
 
-    # Prefer the eroded-mask blend; only fall back to the un-eroded one for canvas pixels that
-    # the erosion left with no contributing weight at all (covered solely by some frame's rim).
-    use_fallback = (accum_weight <= 1e-6) & (fallback_weight > 1e-6)
-    final_rgb_sum = np.where(use_fallback[..., None], fallback_rgb, accum_rgb)
-    final_weight = np.where(use_fallback, fallback_weight, accum_weight)
+        if not np.any(local_core_valid):
+            continue
 
-    safe_weight = np.maximum(final_weight, 1e-6)[..., None]
-    blended_rgb = np.clip(final_rgb_sum / safe_weight, 0, 255).astype(np.uint8)
+        # Per-channel gain match against whatever is already blended in the overlap region.
+        existing_weight = accum_weight[y0:y1, col_index]
+        existing_rgb = accum_rgb[y0:y1, col_index]
+        overlap = local_core_valid & (existing_weight > 1e-3)
+        overlap_px = int(np.count_nonzero(overlap))
+        if overlap_px >= 200:
+            existing_overlap_rgb = existing_rgb[overlap] / existing_weight[overlap, None]
+            new_overlap_rgb = local_rgb[overlap]
+            existing_mean = existing_overlap_rgb.mean(axis=0)
+            new_mean = np.maximum(new_overlap_rgb.mean(axis=0), 1.0)
+            gain = np.clip(existing_mean / new_mean, 0.78, 1.28)
+            local_rgb = np.clip(local_rgb * gain[None, None, :], 0, 255)
+
+        dist = cv2.distanceTransform(local_core_valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        dist_max = float(dist.max())
+        weight = (dist / dist_max) ** 3 if dist_max > 0 else dist
+
+        accum_rgb[y0:y1, col_index] += local_rgb * weight[..., None]
+        accum_weight[y0:y1, col_index] += weight
+        accum_alpha[y0:y1, col_index] = np.maximum(
+            accum_alpha[y0:y1, col_index], local_core_valid.astype(np.float32) * 255.0
+        )
+
+    safe_weight = np.maximum(accum_weight, 1e-6)[..., None]
+    blended_rgb = np.clip(accum_rgb / safe_weight, 0, 255).astype(np.uint8)
     canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
     canvas[:, :, :3] = blended_rgb
     canvas[:, :, 3] = accum_alpha.astype(np.uint8)
@@ -1909,25 +1904,25 @@ def detect_stitch_artifacts(
     bgr: np.ndarray,
     alpha: np.ndarray,
     is_full_360: bool,
-    max_area_fraction: float = 0.08,
+    max_area_fraction: float = 0.025,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """
-    Automatically detect post-stitch artifacts to drive AI self-healing, combining three signals:
-      (a) genuine void/uncovered pixels (`alpha < 16`), including the extreme top/bottom 4% polar
+    Automatically detect post-stitch artifacts to drive AI self-healing, restricted to two signals
+    LaMa can heal cleanly without smearing wall/door texture it has no business touching:
+      (a) genuine void/uncovered pixels (`alpha < 16`), including the extreme top/bottom 3% polar
           cap rows where a frame simply never reached;
-      (b) seam-tear/ghosting discontinuities: thin, elongated ridges where local Sobel gradient
-          magnitude spikes far above its own smoothed neighborhood average. A real architectural
-          edge (door frame, furniture) is locally consistent with the gradient around it; a
-          stitching seam or misaligned-frame ghost stands out sharply against its surroundings.
-          Requiring high elongation (not blob-shaped) keeps real object silhouettes out of the mask.
-      (c) smudge/blur patches: localized drops in Laplacian-energy sharpness that sit inside an
-          otherwise well-textured neighborhood (so naturally smooth ceiling/wall gradients, which
-          are low-texture everywhere, are excluded - only a *contrast* between a blurry patch and
-          its sharper surroundings counts).
-    The combined mask is dilated for feathered healing and capped at `max_area_fraction` of the
-    canvas (keeping the largest regions first) so healthy room structure is never overwritten.
-    Returns `(mask, stats)`; `mask` is `None` when nothing is detected, and `stats` is always a
-    dict describing what was found (zero-valued when nothing was).
+      (b) seam-tear/ghosting discontinuities: thin (<= 6px across), elongated ridges where local
+          Sobel gradient magnitude spikes far above its own smoothed neighborhood average. A real
+          architectural edge (door frame, furniture) is locally consistent with the gradient
+          around it and/or too thick to pass the 6px cap; a hairline stitching seam or
+          misaligned-frame ghost is both sharply discontinuous AND thin.
+    A broader "smudge/blur patch" signal was tried and dropped: comparing local sharpness to its
+    neighborhood flagged legitimately low-detail wall/doorway regions too, and LaMa then smeared
+    green wall texture over them. Only true voids and hairline seams are healed now.
+    The combined mask gets a small 3px dilation for feathered healing and is capped at
+    `max_area_fraction` of the canvas (keeping the largest regions first) so healthy room
+    structure is never overwritten. Returns `(mask, stats)`; `mask` is `None` when nothing is
+    detected, and `stats` is always a dict describing what was found (zero-valued when nothing was).
     """
     h, w = bgr.shape[:2]
     total_px = h * w
@@ -1935,7 +1930,7 @@ def detect_stitch_artifacts(
 
     # (a) void pixels, including the extreme polar cap rows
     void_mask = alpha < 16
-    polar_rows = max(1, int(0.04 * h))
+    polar_rows = max(1, int(0.03 * h))
     void_mask[:polar_rows, :] |= alpha[:polar_rows, :] < 16
     void_mask[h - polar_rows :, :] |= alpha[h - polar_rows :, :] < 16
 
@@ -1959,20 +1954,13 @@ def detect_stitch_artifacts(
         bw_ = int(seam_stats[lbl, cv2.CC_STAT_WIDTH])
         bh_ = int(seam_stats[lbl, cv2.CC_STAT_HEIGHT])
         elongation = max(bw_, bh_) / max(1, min(bw_, bh_))
-        if elongation >= 3.0:
+        is_hairline_thin = min(bw_, bh_) <= 6
+        if elongation >= 3.0 and is_hairline_thin:
             seam_mask |= seam_lbls == lbl
 
-    # (c) smudge/blur patches: low local sharpness inside an otherwise textured neighborhood
-    lap = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
-    local_energy = cv2.GaussianBlur(lap * lap, (0, 0), sigmaX=9)
-    neighborhood_energy = cv2.GaussianBlur(local_energy, (0, 0), sigmaX=45)
-    textured_neighborhood = neighborhood_energy > 60.0
-    smudge_mask = textured_neighborhood & (local_energy < neighborhood_energy * 0.12)
-
-    combined = void_mask | seam_mask | smudge_mask
+    combined = void_mask | seam_mask
     void_px = int(np.count_nonzero(void_mask))
     seam_px = int(np.count_nonzero(seam_mask))
-    smudge_px = int(np.count_nonzero(smudge_mask))
 
     if not np.any(combined):
         return None, {
@@ -1980,13 +1968,13 @@ def detect_stitch_artifacts(
             "repaired_area_pct": 0.0,
             "void_px": void_px,
             "seam_px": seam_px,
-            "smudge_px": smudge_px,
+            "smudge_px": 0,
         }
 
-    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # ~3px radius
     u8 = combined.astype(np.uint8) * 255
     if is_full_360 and w > 16:
-        pad = 9
+        pad = 5
         padded = np.concatenate([u8[:, -pad:], u8, u8[:, :pad]], axis=1)
         dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, pad:-pad]
     else:
@@ -2017,7 +2005,7 @@ def detect_stitch_artifacts(
         "repaired_area_pct": round(100.0 * repaired_px / max(1, total_px), 3),
         "void_px": void_px,
         "seam_px": seam_px,
-        "smudge_px": smudge_px,
+        "smudge_px": 0,
     }
     return dilated, stats
 
