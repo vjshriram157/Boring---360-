@@ -569,6 +569,25 @@ def compute_preblend_unmapped_void_mask(
     unmapped_union_mask = ~union_alpha
     if not np.any(unmapped_union_mask):
         return None
+
+    # Reject if total void area >= 5% of canvas (would blur large wall regions)
+    void_fraction = float(np.count_nonzero(unmapped_union_mask)) / float(canvas_w * canvas_h)
+    if void_fraction >= 0.05:
+        logger.warning(
+            "Pre-blend void mask too large (%.1f%% of canvas >= 5%%); skipping LaMa inpainting to avoid wall blur.",
+            void_fraction * 100.0,
+        )
+        return None
+
+    # Restrict to polar caps only (ceiling y < 22% or floor y > 78%)
+    polar_band = np.zeros((canvas_h, canvas_w), dtype=bool)
+    polar_band[: int(canvas_h * 0.22), :] = True
+    polar_band[int(canvas_h * 0.78) :, :] = True
+    unmapped_union_mask &= polar_band
+    if not np.any(unmapped_union_mask):
+        logger.info("No unmapped voids remain after polar-cap restriction; skipping pre-blend inpainting.")
+        return None
+
     dilated = _dilate_canvas_mask_wrapped(
         unmapped_union_mask,
         radius_px=max(1, dilate_px),
@@ -866,6 +885,90 @@ def _guard_pto_orientation_and_priors(
             [pano_modify_bin, "--rotate=0,0,180", "-o", pto_path.name, pto_path.name],
             cwd=cwd,
         )
+
+
+def _filter_distant_control_points(
+    pto_path: Path,
+    frame_priors: list[tuple[float, float, float] | None],
+    max_angular_dist_deg: float = 55.0,
+) -> int:
+    """
+    Remove control-point pairs whose sensor priors are more than ``max_angular_dist_deg``
+    apart in spherical angle.  This stops repetitive floor-tile medallions or indoor
+    wall patterns from matching distant/opposite frames that could flip poses.
+    Returns the number of control points removed.
+    """
+    lines = pto_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out_lines: list[str] = []
+    removed = 0
+
+    for line in lines:
+        if line.startswith("c ") and " t0" in line:
+            m = re.search(r"\bn(\d+)\s+N(\d+)", line)
+            if m:
+                ni, nj = int(m.group(1)), int(m.group(2))
+                pi = frame_priors[ni] if ni < len(frame_priors) else None
+                pj = frame_priors[nj] if nj < len(frame_priors) else None
+                if pi is not None and pj is not None:
+                    dist = _frame_spherical_distance_deg(pi[0], pi[1], pj[0], pj[1])
+                    if dist > max_angular_dist_deg:
+                        removed += 1
+                        continue
+        out_lines.append(line)
+
+    if removed > 0:
+        pto_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        logger.info("Filtered %d distant control points (>%.0f° spherical separation).", removed, max_angular_dist_deg)
+    return removed
+
+
+def _hard_clamp_poses_to_priors(
+    pto_path: Path,
+    frame_priors: list[tuple[float, float, float] | None],
+    max_yaw_deg: float = 14.0,
+    max_pitch_deg: float = 10.0,
+    max_roll_deg: float = 10.0,
+) -> int:
+    """
+    After ``autooptimiser``, check each frame's optimized (y, p, r) against its sensor
+    prior.  If yaw error > ``max_yaw_deg``, pitch error > ``max_pitch_deg``, or roll
+    error > ``max_roll_deg``, hard-reset that frame back to its sensor prior (shifted by
+    the median global yaw offset).  Makes it mathematically impossible for a floor frame
+    to flip onto the ceiling.  Returns the number of frames clamped.
+    """
+    angles = _parse_pto_image_angles(pto_path)
+
+    # Compute median global yaw shift (Hugin may uniformly rotate the whole sphere)
+    yaw_diffs = [
+        _wrap_angle_deg(angles[i][0] - frame_priors[i][0])
+        for i in range(min(len(angles), len(frame_priors)))
+        if frame_priors[i] is not None
+    ]
+    global_yaw_shift = statistics.median(yaw_diffs) if yaw_diffs else 0.0
+
+    clamped_priors: list[tuple[float, float, float] | None] = [None] * len(angles)
+    clamped_count = 0
+
+    for idx, (oy, op, oroll) in enumerate(angles):
+        prior = frame_priors[idx] if idx < len(frame_priors) else None
+        if prior is None:
+            continue
+        py, pp, pr = prior
+        shifted_py = _wrap_angle_deg(py + global_yaw_shift)
+        yaw_err = abs(_wrap_angle_deg(oy - shifted_py))
+        pitch_err = abs(op - pp)
+        roll_err = abs(_wrap_angle_deg(oroll - pr))
+        if yaw_err > max_yaw_deg or pitch_err > max_pitch_deg or roll_err > max_roll_deg:
+            clamped_priors[idx] = (shifted_py, pp, pr)
+            clamped_count += 1
+
+    if clamped_count > 0:
+        logger.warning(
+            "Hard-clamped %d frame(s) back to sensor priors (yaw>%.0f° / pitch>%.0f° / roll>%.0f°).",
+            clamped_count, max_yaw_deg, max_pitch_deg, max_roll_deg,
+        )
+        _rewrite_pto_variables(pto_path, clamped_priors, [], lock_lens_distortion=False)
+    return clamped_count
 
 
 def _clamp_pto_roll_priors(
@@ -2103,10 +2206,16 @@ def stitch_with_hugin(
     # 3. Prune outlier control points on close indoor walls right after cpfind
     run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
 
+    # 3b. Filter CPs between frames whose sensor priors are >55° apart (stops repetitive
+    # floor-tile medallions from matching distant/opposite frames that cause pose flips)
+    if valid_priors:
+        _filter_distant_control_points(pto_path, frame_priors, max_angular_dist_deg=55.0)
+
     # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
     # without unconstrained lens shift optimization
     run_cli([autooptimiser, "-a", "-m", "-l", "-s", "-o", "project.pto", "project.pto"], cwd=job_dir)
     if valid_priors:
+        _hard_clamp_poses_to_priors(pto_path, frame_priors, max_yaw_deg=14.0, max_pitch_deg=10.0, max_roll_deg=10.0)
         _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
 
     # 5. Detect straight vertical architectural lines (`t1`) and plumb the sphere cleanly
@@ -2127,6 +2236,7 @@ def stitch_with_hugin(
             plumb_cmd = [autooptimiser, "-n", "-l", "-o", "project.pto", "project.pto"]
             run_cli(plumb_cmd, cwd=job_dir)
             if valid_priors:
+                _hard_clamp_poses_to_priors(pto_path, frame_priors, max_yaw_deg=14.0, max_pitch_deg=10.0, max_roll_deg=10.0)
                 _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
     else:
         logger.warning("linefind skipped: %s", (linefind_result.stderr or "").strip())
