@@ -652,6 +652,21 @@ def _parse_pto_image_angles(pto_path: Path) -> list[tuple[float, float, float]]:
     return angles
 
 
+def _count_pto_control_point_links(pto_path: Path, num_images: int) -> list[int]:
+    """Count control-point (`t0`) links touching each image index in the `.pto`."""
+    counts = [0] * num_images
+    for line in pto_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("c ") and " t0" in line:
+            m = re.search(r"\bn(\d+)\s+N(\d+)", line)
+            if m:
+                ni, nj = int(m.group(1)), int(m.group(2))
+                if 0 <= ni < num_images:
+                    counts[ni] += 1
+                if 0 <= nj < num_images:
+                    counts[nj] += 1
+    return counts
+
+
 def _guard_pto_orientation_and_priors(
     pto_path: Path,
     priors: list[tuple[float, float, float] | None],
@@ -660,10 +675,17 @@ def _guard_pto_orientation_and_priors(
 ) -> None:
     """
     Prevent runaway outlier jumps from collapsing elevation rings or flipping the sphere upside down.
+
+    Frames with at least one `cpfind` control-point link to another frame have a real visual
+    constraint behind their Hugin-optimized pose, so routine 4-8 deg indoor magnetometer/gyro
+    drift between that pose and the raw sensor prior is expected and kept (only a wild >35 deg
+    flip resets them). A frame with zero control-point links has nothing anchoring it but the raw
+    prior itself, so it keeps the tighter original guard.
     """
     angles = _parse_pto_image_angles(pto_path)
     bad_indices: set[int] = set()
     restore_priors: list[tuple[float, float, float] | None] = [None] * len(angles)
+    link_counts = _count_pto_control_point_links(pto_path, len(angles))
 
     # Account for uniform global yaw shift across all frames before checking per-frame outlier jumps
     yaw_diffs = [
@@ -678,11 +700,15 @@ def _guard_pto_orientation_and_priors(
         if prior is None:
             continue
         py, pp, pr = prior
-        if (
-            abs(_wrap_angle_deg(oy - py - global_yaw_shift)) > 30.0
-            or abs(op - pp) > 28.0
-            or abs(_wrap_angle_deg(oroll - pr)) > 28.0
-        ):
+        yaw_err = abs(_wrap_angle_deg(oy - py - global_yaw_shift))
+        pitch_err = abs(op - pp)
+        roll_err = abs(_wrap_angle_deg(oroll - pr))
+        is_linked = idx < len(link_counts) and link_counts[idx] > 0
+        if is_linked:
+            diverged = yaw_err > 35.0 or pitch_err > 35.0 or roll_err > 35.0
+        else:
+            diverged = yaw_err > 30.0 or pitch_err > 28.0 or roll_err > 28.0
+        if diverged:
             bad_indices.add(idx)
             restore_priors[idx] = (_wrap_angle_deg(py + global_yaw_shift), pp, pr)
 
@@ -869,19 +895,30 @@ def _direct_alpha_composite_remapped_tiffs(
     """
     Last-resort compositing of `nona`-warped frames onto the equirectangular canvas, bypassing
     enblend's seam-finding entirely. Used only when every enblend flag combination hits
-    "degenerate image/mask geometry". Unlike a hard alpha paste, overlaps are blended with a
-    cubed, per-frame-normalized `cv2.distanceTransform` weight (each frame's confidence fades from
-    1.0 at its own center to 0.0 at its valid-region edge, and the cube sharpens the crossover to
-    sit near the overlap's midpoint rather than fading gradually across the whole overlap, which
-    is what showed as ghosting when two frames weren't pixel-perfectly aligned) plus a simple
-    per-frame exposure/gain compensation (scales each frame's RGB so its own mean luminance matches
-    the panorama's median, reducing visible brightness jumps between frames) before the blend.
+    "degenerate image/mask geometry". Overlaps are blended with a cubed, per-frame-normalized
+    `cv2.distanceTransform` weight (each frame's confidence fades from 1.0 at its own center to
+    0.0 at its valid-region edge, and the cube sharpens the crossover to sit near the overlap's
+    midpoint rather than fading gradually across the whole overlap, which is what showed as
+    ghosting when two frames weren't pixel-perfectly aligned) plus a simple per-frame
+    exposure/gain compensation (scales each frame's RGB so its own mean luminance matches the
+    panorama's median, reducing visible brightness jumps between frames).
+
+    The weight is computed on each frame's valid-alpha mask *eroded by 2px* rather than the raw
+    mask: `nona`'s anti-aliased edge pixels carry premultiplied-alpha RGB (color darkened toward
+    black as alpha ramps to 0), and even a small blend weight there tints the result toward black,
+    tracing a thin dark border around each frame's (often trapezoidal) remapped shape. Eroding
+    excludes that ambiguous rim from contributing color entirely. A second, un-eroded pass fills
+    any canvas pixel the erosion left with zero weight everywhere (i.e. only ever covered by some
+    frame's excluded rim) so real coverage is never lost, just deprioritized.
     """
     accum_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
     accum_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    fallback_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    fallback_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
     accum_alpha = np.zeros((canvas_h, canvas_w), dtype=np.float32)
 
-    frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = []
+    erosion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # ~2px radius
+    frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]] = []
     frame_means: list[float] = []
     for tif_path in remapped_tifs:
         rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
@@ -891,17 +928,21 @@ def _direct_alpha_composite_remapped_tiffs(
         rgb = rgba[:, :, :3].astype(np.float32)
         gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
         frame_means.append(float(gray[valid].mean()))
-        dist = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
-        # Normalize to [0, 1] per frame, then cube: pushes the 50/50 crossover point tighter around
-        # the true overlap midpoint instead of a slow linear fade across the whole overlap zone,
-        # which is what produced visible ghosting when two frames aren't pixel-perfectly aligned.
-        dist_max = float(dist.max())
-        weight = (dist / dist_max) ** 3 if dist_max > 0 else dist
-        frames.append((rgb, valid, weight, ox, oy))
+
+        core_valid = cv2.erode(valid.astype(np.uint8), erosion_kernel, iterations=1) > 0
+        core_dist = cv2.distanceTransform(core_valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        core_dist_max = float(core_dist.max())
+        core_weight = (core_dist / core_dist_max) ** 3 if core_dist_max > 0 else core_dist
+
+        raw_dist = cv2.distanceTransform(valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+        raw_dist_max = float(raw_dist.max())
+        raw_weight = (raw_dist / raw_dist_max) ** 3 if raw_dist_max > 0 else raw_dist
+
+        frames.append((rgb, valid, core_weight, raw_weight, ox, oy))
 
     reference_mean = float(np.median(frame_means)) if frame_means else 128.0
 
-    for (rgb, valid, weight, ox, oy), frame_mean in zip(frames, frame_means):
+    for (rgb, valid, core_weight, raw_weight, ox, oy), frame_mean in zip(frames, frame_means):
         gain = reference_mean / max(1.0, frame_mean)
         gain = float(np.clip(gain, 0.7, 1.4))
         rgb = np.clip(rgb * gain, 0, 255)
@@ -912,26 +953,37 @@ def _direct_alpha_composite_remapped_tiffs(
             continue
         ly0, ly1 = y0 - oy, y1 - oy
         local_rgb = rgb[ly0:ly1, :]
-        local_weight = weight[ly0:ly1, :]
+        local_core_weight = core_weight[ly0:ly1, :]
+        local_raw_weight = raw_weight[ly0:ly1, :]
         local_valid = valid[ly0:ly1, :].astype(np.float32)
         if is_full_360:
             xs = (np.arange(w, dtype=np.int64) + ox) % canvas_w
-            accum_rgb[y0:y1, xs] += local_rgb * local_weight[..., None]
-            accum_weight[y0:y1, xs] += local_weight
+            accum_rgb[y0:y1, xs] += local_rgb * local_core_weight[..., None]
+            accum_weight[y0:y1, xs] += local_core_weight
+            fallback_rgb[y0:y1, xs] += local_rgb * local_raw_weight[..., None]
+            fallback_weight[y0:y1, xs] += local_raw_weight
             accum_alpha[y0:y1, xs] = np.maximum(accum_alpha[y0:y1, xs], local_valid * 255.0)
         else:
             x0 = max(0, ox)
             x1 = min(canvas_w, ox + w)
             if x1 > x0:
                 lx0, lx1 = x0 - ox, x1 - ox
-                accum_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_weight[:, lx0:lx1, None]
-                accum_weight[y0:y1, x0:x1] += local_weight[:, lx0:lx1]
+                accum_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_core_weight[:, lx0:lx1, None]
+                accum_weight[y0:y1, x0:x1] += local_core_weight[:, lx0:lx1]
+                fallback_rgb[y0:y1, x0:x1] += local_rgb[:, lx0:lx1] * local_raw_weight[:, lx0:lx1, None]
+                fallback_weight[y0:y1, x0:x1] += local_raw_weight[:, lx0:lx1]
                 accum_alpha[y0:y1, x0:x1] = np.maximum(
                     accum_alpha[y0:y1, x0:x1], local_valid[:, lx0:lx1] * 255.0
                 )
 
-    safe_weight = np.maximum(accum_weight, 1e-6)[..., None]
-    blended_rgb = np.clip(accum_rgb / safe_weight, 0, 255).astype(np.uint8)
+    # Prefer the eroded-mask blend; only fall back to the un-eroded one for canvas pixels that
+    # the erosion left with no contributing weight at all (covered solely by some frame's rim).
+    use_fallback = (accum_weight <= 1e-6) & (fallback_weight > 1e-6)
+    final_rgb_sum = np.where(use_fallback[..., None], fallback_rgb, accum_rgb)
+    final_weight = np.where(use_fallback, fallback_weight, accum_weight)
+
+    safe_weight = np.maximum(final_weight, 1e-6)[..., None]
+    blended_rgb = np.clip(final_rgb_sum / safe_weight, 0, 255).astype(np.uint8)
     canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
     canvas[:, :, :3] = blended_rgb
     canvas[:, :, 3] = accum_alpha.astype(np.uint8)
@@ -1853,47 +1905,23 @@ def _detect_unmapped_black_void_mask(
     is_full_360: bool,
 ) -> np.ndarray | None:
     """
-    Detect remaining unmapped voids after `enblend` (`alpha == 0` or pure-black boundary/polar
-    crescent gaps such as zenith/nadir voids or narrow vertical frame gaps) and dilate by 8px.
+    Detect remaining unmapped voids after `enblend`/compositing: genuine `alpha == 0` (or
+    near-zero) gaps only. Earlier versions also flagged "pure-black" pixel blobs touching an
+    image edge/polar band/narrow-vertical-gap heuristic, capped at up to 12% of the canvas - that
+    heuristic was misfiring on seam-adjacent dark pixels (including the premultiplied-alpha edge
+    fringe `_direct_alpha_composite_remapped_tiffs` can produce) and routing them to LaMa, which
+    then smeared nearby wall texture/color across what wasn't actually a void. Restricting to real
+    alpha gaps avoids that false-positive inpainting entirely.
     """
     h, w = bgr.shape[:2]
-    alpha_void = alpha < 128
+    alpha_void = alpha < 16
 
-    # Pure digital black pixels (RGB <= 3) in polar caps or touching alpha voids
-    pure_black = (bgr[:, :, 0] <= 3) & (bgr[:, :, 1] <= 3) & (bgr[:, :, 2] <= 3)
-    void_candidates = alpha_void.copy()
-
-    if np.any(pure_black):
-        polar_band = np.zeros((h, w), dtype=bool)
-        polar_h = max(16, int(0.14 * h))
-        polar_band[:polar_h, :] = True
-        polar_band[h - polar_h :, :] = True
-
-        num_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(pure_black.astype(np.uint8), connectivity=8)
-        for lbl in range(1, num_lbl):
-            area = int(stats[lbl, cv2.CC_STAT_AREA])
-            if area < 16:
-                continue
-            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
-            by = int(stats[lbl, cv2.CC_STAT_TOP])
-            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            comp = lbls == lbl
-            touches_edge = (by == 0) or ((by + bh) >= h) or (not is_full_360 and (bx == 0 or (bx + bw) >= w))
-            in_polar = bool(np.any(comp & polar_band))
-            touches_alpha = bool(np.any(comp & cv2.dilate(alpha_void.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0))
-            is_narrow_vertical_gap = bw <= max(24, int(0.03 * w)) and bh >= max(32, int(0.08 * h))
-            if touches_edge or in_polar or touches_alpha or is_narrow_vertical_gap:
-                # Cap single void component to <= 12% of canvas to avoid touching genuine dark rooms
-                if area <= int(0.12 * w * h):
-                    void_candidates |= comp
-
-    if int(np.count_nonzero(void_candidates)) == 0:
+    if int(np.count_nonzero(alpha_void)) == 0:
         return None
 
     # Dilate void mask by 8px so LaMa blends seamlessly into surrounding ceiling/wall texture
     dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
-    u8 = void_candidates.astype(np.uint8) * 255
+    u8 = alpha_void.astype(np.uint8) * 255
     if is_full_360 and w > 16:
         padded = np.concatenate([u8[:, -8:], u8, u8[:, :8]], axis=1)
         dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, 8:-8]
