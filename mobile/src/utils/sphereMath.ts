@@ -1,4 +1,12 @@
-import type { SphereRow, SphereTarget } from '../types';
+import type { SphereTarget } from '../types';
+import {
+  SPHERE_TARGETS,
+  SPHERE_ROW_GROUPS,
+  HORIZON_TARGET_IDS,
+  GUIDED_CAPTURE_SEQUENCE,
+} from '../constants/sphereTargets';
+
+export { SPHERE_TARGETS, SPHERE_ROW_GROUPS, HORIZON_TARGET_IDS, GUIDED_CAPTURE_SEQUENCE };
 
 export const CAMERA_HFOV_DEG = 50;
 export const CAMERA_VFOV_DEG = 66;
@@ -65,100 +73,6 @@ export interface GuidanceDelta {
   pitchDeltaDeg: number;
   text: string;
 }
-
-/**
- * Dense 46-target portrait-FOV spherical grid (~45%–50% overlap at 50° HFOV, 4+12+14+12+4):
- * - Zenith cap (+Y): 4 targets at +74° pitch (0°, 90°, 180°, 270° yaw) — full overlap closure
- * - Upper ring:     12 targets at +42° pitch (30° yaw steps) — closes +38°→+74° gap
- * - Horizon ring:   14 targets at  0° pitch (~25.71° yaw steps)
- * - Lower ring:     12 targets at -42° pitch (30° yaw steps) — closes -38°→-74° gap
- * - Nadir cap (-Y):  4 targets at -74° pitch (0°, 90°, 180°, 270° yaw) — full overlap closure
- */
-export const SPHERE_TARGETS: SphereTarget[] = (() => {
-  const targets: SphereTarget[] = [];
-  let index = 0;
-
-  for (let i = 0; i < 4; i++) {
-    targets.push({
-      id: `z-${i}`,
-      label: `Z0${i + 1}`,
-      row: 'zenith',
-      yawDeg: i * 90,
-      pitchDeg: 74,
-      index: index++,
-    });
-  }
-
-  for (let i = 0; i < 12; i++) {
-    targets.push({
-      id: `u-${i}`,
-      label: `U${String(i + 1).padStart(2, '0')}`,
-      row: 'upper',
-      yawDeg: i * 30,
-      pitchDeg: 42,
-      index: index++,
-    });
-  }
-
-  for (let i = 0; i < 14; i++) {
-    targets.push({
-      id: `h-${i}`,
-      label: `H${String(i + 1).padStart(2, '0')}`,
-      row: 'horizon',
-      yawDeg: (i * 360) / 14,
-      pitchDeg: 0,
-      index: index++,
-    });
-  }
-
-  for (let i = 0; i < 12; i++) {
-    targets.push({
-      id: `l-${i}`,
-      label: `L${String(i + 1).padStart(2, '0')}`,
-      row: 'lower',
-      yawDeg: i * 30,
-      pitchDeg: -42,
-      index: index++,
-    });
-  }
-
-  for (let i = 0; i < 4; i++) {
-    targets.push({
-      id: `n-${i}`,
-      label: `N0${i + 1}`,
-      row: 'nadir',
-      yawDeg: i * 90,
-      pitchDeg: -74,
-      index: index++,
-    });
-  }
-
-  return targets;
-})();
-
-export const SPHERE_ROW_GROUPS: Array<{ row: SphereRow; targets: SphereTarget[] }> = (
-  ['zenith', 'upper', 'horizon', 'lower', 'nadir'] as SphereRow[]
-).map((row) => ({
-  row,
-  targets: SPHERE_TARGETS.filter((t) => t.row === row),
-}));
-
-export const HORIZON_TARGET_IDS = SPHERE_TARGETS.filter((t) => t.row === 'horizon').map((t) => t.id);
-
-/**
- * Deterministic room-first capture sequence: Horizon (`h-0..h-13`), Upper (`u-0..u-11`),
- * Zenith (`z-0..z-3`), Lower (`l-0..l-11`), and Nadir (`n-0..n-3`).
- */
-export const GUIDED_CAPTURE_SEQUENCE: SphereTarget[] = (() => {
-  const rowOrder: SphereRow[] = ['horizon', 'upper', 'zenith', 'lower', 'nadir'];
-  const ordered: SphereTarget[] = [];
-  for (const row of rowOrder) {
-    for (const target of SPHERE_TARGETS) {
-      if (target.row === row) ordered.push(target);
-    }
-  }
-  return ordered;
-})();
 
 /** Return immediate left/right neighbor target IDs within the same horizontal ring (if any). */
 export function getAdjacentRowTargets(target: SphereTarget): { leftId: string | null; rightId: string | null } {

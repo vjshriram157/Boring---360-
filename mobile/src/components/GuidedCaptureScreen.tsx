@@ -1500,7 +1500,7 @@ function GuidedCaptureScreenInner({
         </View>
       ) : null}
 
-      {/* Clean Bottom 5-Row (3 - 12 - 14 - 12 - 3) Progress Matrix & Create CTA */}
+      {/* Clean Bottom 5-Row (2 - 14 - 14 - 14 - 2) Progress Matrix & Create CTA */}
       <View style={[styles.cleanBottomArea, { paddingBottom: Math.max(18, insets.bottom + 12) }]}>
         {motionSensorAvailable === false ? (
           <View style={styles.sensorWarnPill}>
