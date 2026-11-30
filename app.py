@@ -1833,6 +1833,8 @@ def heal_seams_with_lama(
     result_bgr = work_bgr.copy()
     healed_regions = 0
 
+    large_region_px = int(0.12 * h * w)
+
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area < 12:
@@ -1841,6 +1843,16 @@ def heal_seams_with_lama(
         by = int(stats[lbl, cv2.CC_STAT_TOP])
         bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+
+        if area > large_region_px:
+            # A single region this large (e.g. a genuine uncaptured void, never capped away by
+            # detect_stitch_artifacts) isn't a good fit for LaMa's small-crop approach; classical
+            # Telea inpainting handles a big gap more robustly and still guarantees it's healed
+            # rather than left black.
+            region_mask = (labels == lbl).astype(np.uint8) * 255
+            result_bgr = cv2.inpaint(result_bgr, region_mask, 5, cv2.INPAINT_TELEA)
+            healed_regions += 1
+            continue
 
         pad = 72
         x0 = max(0, bx - pad)
@@ -1900,39 +1912,91 @@ def heal_seams_with_lama(
     return result_bgr
 
 
+def _dilate_mask_wrap_aware(mask_bool: np.ndarray, kernel: np.ndarray, is_full_360: bool, pad: int) -> np.ndarray:
+    """Dilate a boolean mask to a `uint8` 0/255 image, wrapping horizontally when full-360."""
+    u8 = mask_bool.astype(np.uint8) * 255
+    w = mask_bool.shape[1]
+    if is_full_360 and w > pad * 2:
+        padded = np.concatenate([u8[:, -pad:], u8, u8[:, :pad]], axis=1)
+        return cv2.dilate(padded, kernel, iterations=1)[:, pad:-pad]
+    return cv2.dilate(u8, kernel, iterations=1)
+
+
+def _cap_mask_by_largest_regions(mask_u8: np.ndarray, max_area_px: int) -> tuple[np.ndarray, int]:
+    """Keep only the largest connected components of `mask_u8` up to `max_area_px` total."""
+    h, w = mask_u8.shape[:2]
+    num_lbl, lbls, stats_cc, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
+    if int(np.count_nonzero(mask_u8)) <= max_area_px:
+        return mask_u8, max(0, num_lbl - 1)
+    order = sorted(range(1, num_lbl), key=lambda lbl: stats_cc[lbl, cv2.CC_STAT_AREA], reverse=True)
+    capped = np.zeros((h, w), dtype=bool)
+    running = 0
+    kept_regions = 0
+    for lbl in order:
+        area = int(stats_cc[lbl, cv2.CC_STAT_AREA])
+        if running + area > max_area_px:
+            continue
+        capped |= lbls == lbl
+        running += area
+        kept_regions += 1
+    return capped.astype(np.uint8) * 255, kept_regions
+
+
 def detect_stitch_artifacts(
     bgr: np.ndarray,
     alpha: np.ndarray,
     is_full_360: bool,
-    max_area_fraction: float = 0.025,
+    max_seam_area_fraction: float = 0.025,
+    max_void_area_fraction: float = 0.12,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """
-    Automatically detect post-stitch artifacts to drive AI self-healing, restricted to two signals
-    LaMa can heal cleanly without smearing wall/door texture it has no business touching:
+    Automatically detect post-stitch artifacts to drive AI self-healing, treating two signals
+    independently so a strict cap on one can never silently drop the other:
       (a) genuine void/uncovered pixels (`alpha < 16`), including the extreme top/bottom 3% polar
-          cap rows where a frame simply never reached;
+          cap rows where a frame simply never reached. ALWAYS included 100% (dilated 4px for a
+          clean blend into the surrounding pixels) - these are real holes, not a judgment call, so
+          they are never capped away the way a heuristic detection is. Any single void region
+          still over `max_void_area_fraction` (12%) of the canvas on its own is flagged in
+          `stats["void_overflow_px"]` so `heal_seams_with_lama` can route that one region through
+          classical `cv2.inpaint` (Telea) instead of LaMa, whose small-crop approach isn't well
+          suited to a very large single gap - it is never dropped or skipped either way.
       (b) seam-tear/ghosting discontinuities: thin (<= 6px across), elongated ridges where local
           Sobel gradient magnitude spikes far above its own smoothed neighborhood average. A real
           architectural edge (door frame, furniture) is locally consistent with the gradient
           around it and/or too thick to pass the 6px cap; a hairline stitching seam or
-          misaligned-frame ghost is both sharply discontinuous AND thin.
+          misaligned-frame ghost is both sharply discontinuous AND thin. This heuristic signal
+          keeps its strict `max_seam_area_fraction` (2.5%) cap (largest regions first) so healthy
+          building/wall structure is never smeared - but the cap only ever drops seam detections,
+          never void pixels.
     A broader "smudge/blur patch" signal was tried and dropped: comparing local sharpness to its
     neighborhood flagged legitimately low-detail wall/doorway regions too, and LaMa then smeared
-    green wall texture over them. Only true voids and hairline seams are healed now.
-    The combined mask gets a small 3px dilation for feathered healing and is capped at
-    `max_area_fraction` of the canvas (keeping the largest regions first) so healthy room
-    structure is never overwritten. Returns `(mask, stats)`; `mask` is `None` when nothing is
-    detected, and `stats` is always a dict describing what was found (zero-valued when nothing was).
+    green wall texture over them.
+    Returns `(mask, stats)`; `mask` is `None` when nothing is detected, and `stats` is always a
+    dict describing what was found (zero-valued when nothing was).
     """
     h, w = bgr.shape[:2]
     total_px = h * w
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
-    # (a) void pixels, including the extreme polar cap rows
+    # (a) void pixels, including the extreme polar cap rows - always healed in full, never capped
     void_mask = alpha < 16
     polar_rows = max(1, int(0.03 * h))
     void_mask[:polar_rows, :] |= alpha[:polar_rows, :] < 16
     void_mask[h - polar_rows :, :] |= alpha[h - polar_rows :, :] < 16
+    void_px = int(np.count_nonzero(void_mask))
+
+    void_dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))  # ~4px radius
+    void_final_u8 = (
+        _dilate_mask_wrap_aware(void_mask, void_dilate_k, is_full_360, pad=4) if void_px > 0 else np.zeros((h, w), dtype=np.uint8)
+    )
+    max_void_area_px = int(max_void_area_fraction * total_px)
+    num_void_lbl, void_lbls, void_stats_cc, _ = cv2.connectedComponentsWithStats(void_final_u8, connectivity=8)
+    void_overflow_px = 0
+    for lbl in range(1, num_void_lbl):
+        area = int(void_stats_cc[lbl, cv2.CC_STAT_AREA])
+        if area > max_void_area_px:
+            void_overflow_px += area
+    void_regions = max(0, num_void_lbl - 1)
 
     # (b) seam-tear ridges: gradient magnitude spiking against its own smoothed neighborhood
     sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
@@ -1957,57 +2021,36 @@ def detect_stitch_artifacts(
         is_hairline_thin = min(bw_, bh_) <= 6
         if elongation >= 3.0 and is_hairline_thin:
             seam_mask |= seam_lbls == lbl
-
-    combined = void_mask | seam_mask
-    void_px = int(np.count_nonzero(void_mask))
     seam_px = int(np.count_nonzero(seam_mask))
 
-    if not np.any(combined):
+    seam_dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # ~3px radius
+    seam_dilated = (
+        _dilate_mask_wrap_aware(seam_mask, seam_dilate_k, is_full_360, pad=5) if seam_px > 0 else np.zeros((h, w), dtype=np.uint8)
+    )
+    max_seam_area_px = int(max_seam_area_fraction * total_px)
+    seam_final_u8, seam_regions = _cap_mask_by_largest_regions(seam_dilated, max_seam_area_px)
+
+    combined_u8 = cv2.bitwise_or(void_final_u8, seam_final_u8)
+    if int(np.count_nonzero(combined_u8)) == 0:
         return None, {
             "regions_healed": 0,
             "repaired_area_pct": 0.0,
             "void_px": void_px,
             "seam_px": seam_px,
             "smudge_px": 0,
+            "void_overflow_px": void_overflow_px,
         }
 
-    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # ~3px radius
-    u8 = combined.astype(np.uint8) * 255
-    if is_full_360 and w > 16:
-        pad = 5
-        padded = np.concatenate([u8[:, -pad:], u8, u8[:, :pad]], axis=1)
-        dilated = cv2.dilate(padded, dilate_k, iterations=1)[:, pad:-pad]
-    else:
-        dilated = cv2.dilate(u8, dilate_k, iterations=1)
-
-    max_area_px = int(max_area_fraction * total_px)
-    num_lbl, lbls, stats_cc, _ = cv2.connectedComponentsWithStats(dilated, connectivity=8)
-    if int(np.count_nonzero(dilated)) > max_area_px:
-        order = sorted(range(1, num_lbl), key=lambda lbl: stats_cc[lbl, cv2.CC_STAT_AREA], reverse=True)
-        capped = np.zeros((h, w), dtype=bool)
-        running = 0
-        kept_regions = 0
-        for lbl in order:
-            area = int(stats_cc[lbl, cv2.CC_STAT_AREA])
-            if running + area > max_area_px:
-                continue
-            capped |= lbls == lbl
-            running += area
-            kept_regions += 1
-        dilated = capped.astype(np.uint8) * 255
-        regions_healed = kept_regions
-    else:
-        regions_healed = max(0, num_lbl - 1)
-
-    repaired_px = int(np.count_nonzero(dilated))
+    repaired_px = int(np.count_nonzero(combined_u8))
     stats = {
-        "regions_healed": regions_healed,
+        "regions_healed": void_regions + seam_regions,
         "repaired_area_pct": round(100.0 * repaired_px / max(1, total_px), 3),
         "void_px": void_px,
         "seam_px": seam_px,
         "smudge_px": 0,
+        "void_overflow_px": void_overflow_px,
     }
-    return dilated, stats
+    return combined_u8, stats
 
 
 def inpaint_tiny_pinholes(
