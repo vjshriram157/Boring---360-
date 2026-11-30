@@ -1391,6 +1391,15 @@ function GuidedCaptureScreenInner({
           </View>
         ) : null}
 
+        {/* Polar Capture Guidance: overhead/floor shots need a different stance than ring shots */}
+        {isPolarTarget && !isSphereComplete ? (
+          <View style={styles.polarTipWrap} pointerEvents="none">
+            <View style={styles.polarTipPill}>
+              <Text style={styles.polarTipText}>Extend arm & step back slightly from center</Text>
+            </View>
+          </View>
+        ) : null}
+
         {/* Live Yaw / Pitch Delta Guidance Pill */}
         {guidanceDelta && !isSphereComplete ? (
           <View style={styles.guidanceWrap}>
@@ -1500,7 +1509,7 @@ function GuidedCaptureScreenInner({
         </View>
       ) : null}
 
-      {/* Clean Bottom 5-Row (2 - 14 - 14 - 14 - 2) Progress Matrix & Create CTA */}
+      {/* Clean Bottom 5-Row (2 - 12 - 12 - 12 - 2) Progress Matrix & Create CTA */}
       <View style={[styles.cleanBottomArea, { paddingBottom: Math.max(18, insets.bottom + 12) }]}>
         {motionSensorAvailable === false ? (
           <View style={styles.sensorWarnPill}>
@@ -1835,6 +1844,30 @@ const styles = StyleSheet.create({
   reticleCenterPipLocked: {
     backgroundColor: colors.ok,
     transform: [{ scale: 1.35 }],
+  },
+  polarTipWrap: {
+    position: 'absolute',
+    top: '50%',
+    left: 16,
+    right: 16,
+    marginTop: -180,
+    alignItems: 'center',
+  },
+  polarTipPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.hudGlassStrong,
+    borderWidth: 1,
+    borderColor: colors.accentBorder,
+  },
+  polarTipText: {
+    color: colors.textSecondary,
+    fontFamily: monoFont,
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.2,
+    textAlign: 'center',
   },
   guidanceWrap: {
     position: 'absolute',

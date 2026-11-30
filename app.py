@@ -227,12 +227,12 @@ def _wrap_angle_deg(deg: float) -> float:
 def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | None:
     """
     Map Boring360 guided capture filenames (sphere_<targetId>.jpg) to Hugin priors (yaw, pitch, roll).
-    Matches the 46-frame column-first portrait-FOV 2+14+14+14+2 layout (capture order is a 14-column
+    Matches the 40-frame column-first portrait-FOV 2+12+12+12+2 layout (capture order is a 12-column
     vertical serpentine, but each target's own yaw/pitch is independent of capture order):
       - 2 zenith  (z-0..1)  at +72° pitch, 0°/180° yaw
-      - 14 upper  (u-0..13) at +35° pitch, ~25.714° yaw steps (same columns as horizon)
-      - 14 horizon(h-0..13) at   0° pitch, ~25.714° yaw steps
-      - 14 lower  (l-0..13) at -35° pitch, ~25.714° yaw steps (same columns as horizon)
+      - 12 upper  (u-0..11) at +35° pitch, 30° yaw steps (same columns as horizon)
+      - 12 horizon(h-0..11) at   0° pitch, 30° yaw steps
+      - 12 lower  (l-0..11) at -35° pitch, 30° yaw steps (same columns as horizon)
       - 2 nadir   (n-0..1)  at -72° pitch, 0°/180° yaw
     Verified Hugin sign: +pitch tilts up, -pitch tilts down.
     """
@@ -242,11 +242,11 @@ def parse_sphere_target_prior(filename: str) -> tuple[float, float, float] | Non
         return None
     row, idx = m.group(1), int(m.group(2))
     if row == "h":
-        return (_wrap_angle_deg(idx * (360.0 / 14.0)), 0.0, 0.0)
+        return (_wrap_angle_deg(idx * 30.0), 0.0, 0.0)
     if row == "u":
-        return (_wrap_angle_deg(idx * (360.0 / 14.0)), 35.0, 0.0)
+        return (_wrap_angle_deg(idx * 30.0), 35.0, 0.0)
     if row == "l":
-        return (_wrap_angle_deg(idx * (360.0 / 14.0)), -35.0, 0.0)
+        return (_wrap_angle_deg(idx * 30.0), -35.0, 0.0)
     if row == "z":
         return (_wrap_angle_deg(idx * 180.0), 72.0, 0.0)
     if row == "n":
