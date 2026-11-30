@@ -676,11 +676,12 @@ def _guard_pto_orientation_and_priors(
     """
     Prevent runaway outlier jumps from collapsing elevation rings or flipping the sphere upside down.
 
-    Frames with at least one `cpfind` control-point link to another frame have a real visual
-    constraint behind their Hugin-optimized pose, so routine 4-8 deg indoor magnetometer/gyro
-    drift between that pose and the raw sensor prior is expected and kept (only a wild >35 deg
-    flip resets them). A frame with zero control-point links has nothing anchoring it but the raw
-    prior itself, so it keeps the tighter original guard.
+    A frame needs at least 6 `cpfind` control-point links before its Hugin-optimized pose is
+    trusted over the raw sensor prior: with only 1-2 links (easy to get from false matches on
+    repetitive surfaces like wardrobe panel lines), a single bad match pair can twist a frame
+    15-25 deg away from its true orientation with nothing to outvote it. A well-linked frame can
+    still drift up to 14 deg from its prior (typical indoor magnetometer/gyro drift) before it's
+    considered diverged; anything under 6 links, or over 14 deg even with more links, snaps back.
     """
     angles = _parse_pto_image_angles(pto_path)
     bad_indices: set[int] = set()
@@ -703,11 +704,11 @@ def _guard_pto_orientation_and_priors(
         yaw_err = abs(_wrap_angle_deg(oy - py - global_yaw_shift))
         pitch_err = abs(op - pp)
         roll_err = abs(_wrap_angle_deg(oroll - pr))
-        is_linked = idx < len(link_counts) and link_counts[idx] > 0
-        if is_linked:
-            diverged = yaw_err > 35.0 or pitch_err > 35.0 or roll_err > 35.0
+        is_well_linked = idx < len(link_counts) and link_counts[idx] >= 6
+        if is_well_linked:
+            diverged = yaw_err > 14.0 or pitch_err > 14.0 or roll_err > 14.0
         else:
-            diverged = yaw_err > 30.0 or pitch_err > 28.0 or roll_err > 28.0
+            diverged = True
         if diverged:
             bad_indices.add(idx)
             restore_priors[idx] = (_wrap_angle_deg(py + global_yaw_shift), pp, pr)
@@ -903,13 +904,15 @@ def _direct_alpha_composite_remapped_tiffs(
     exposure/gain compensation (scales each frame's RGB so its own mean luminance matches the
     panorama's median, reducing visible brightness jumps between frames).
 
-    The weight is computed on each frame's valid-alpha mask *eroded by 2px* rather than the raw
-    mask: `nona`'s anti-aliased edge pixels carry premultiplied-alpha RGB (color darkened toward
-    black as alpha ramps to 0), and even a small blend weight there tints the result toward black,
-    tracing a thin dark border around each frame's (often trapezoidal) remapped shape. Eroding
-    excludes that ambiguous rim from contributing color entirely. A second, un-eroded pass fills
-    any canvas pixel the erosion left with zero weight everywhere (i.e. only ever covered by some
-    frame's excluded rim) so real coverage is never lost, just deprioritized.
+    `nona` writes premultiplied-alpha TIFFs: RGB is darkened proportionally to alpha across a
+    3-4px Lanczos anti-aliased edge fringe (true_rgb = stored_rgb * alpha/255). Two steps undo
+    this: (1) RGB is un-premultiplied (divided back out by its own alpha) before use, so the
+    *color* at a partially-transparent edge pixel is restored to what it should actually be rather
+    than staying darkened; (2) the blend weight is computed on the near-fully-opaque core
+    (`alpha >= 250`) eroded by a further 4px, not just `alpha > 0`, since even un-premultiplied
+    color right at the fringe can be noisy (dividing by a small alpha amplifies any quantization
+    error). A second, un-eroded (but still un-premultiplied) pass fills any canvas pixel the
+    erosion left with zero weight everywhere, so real coverage is never lost, just deprioritized.
     """
     accum_rgb = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
     accum_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
@@ -917,19 +920,22 @@ def _direct_alpha_composite_remapped_tiffs(
     fallback_weight = np.zeros((canvas_h, canvas_w), dtype=np.float32)
     accum_alpha = np.zeros((canvas_h, canvas_w), dtype=np.float32)
 
-    erosion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # ~2px radius
+    erosion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))  # ~4px radius
     frames: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]] = []
     frame_means: list[float] = []
     for tif_path in remapped_tifs:
         rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
-        valid = rgba[:, :, 3] > 0
+        alpha = rgba[:, :, 3].astype(np.float32)
+        valid = alpha > 0
         if not np.any(valid):
             continue
-        rgb = rgba[:, :, :3].astype(np.float32)
+        # Un-premultiply: stored RGB was darkened by alpha/255, so divide it back out.
+        rgb = np.clip(rgba[:, :, :3].astype(np.float32) * (255.0 / np.maximum(alpha, 1.0))[..., None], 0, 255)
         gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
         frame_means.append(float(gray[valid].mean()))
 
-        core_valid = cv2.erode(valid.astype(np.uint8), erosion_kernel, iterations=1) > 0
+        core_mask = alpha >= 250
+        core_valid = cv2.erode(core_mask.astype(np.uint8), erosion_kernel, iterations=1) > 0
         core_dist = cv2.distanceTransform(core_valid.astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
         core_dist_max = float(core_dist.max())
         core_weight = (core_dist / core_dist_max) ** 3 if core_dist_max > 0 else core_dist
