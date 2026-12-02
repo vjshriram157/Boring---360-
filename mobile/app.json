@@ -88,6 +88,12 @@
           "defaultChannel": "boring360-stitch"
         }
       ]
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "eecc9b50-054c-42e5-82a7-a16fdd7209f1"
+      }
+    },
+    "owner": "vjshriram157"
   }
 }
