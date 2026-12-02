@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, AppState, StyleSheet, View } from 'react-native';
+import { Alert, AppState, BackHandler, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GoogleSignin } from '@react-native-google-signin/google-signin';
 import * as ImagePicker from 'expo-image-picker';
@@ -10,6 +10,7 @@ import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AccountModal } from './src/components/AccountModal';
 import { AuthScreen } from './src/components/AuthScreen';
+import { GalleryScreen } from './src/components/GalleryScreen';
 import { GuidedCaptureScreen } from './src/components/GuidedCaptureScreen';
 import { HomeScreen } from './src/components/HomeScreen';
 import { PanoramaViewerModal } from './src/components/PanoramaViewerModal';
@@ -46,8 +47,9 @@ import {
   updateActiveStitchJob,
 } from './src/services/backgroundStitchService';
 import {
-  deleteSavedPanorama,
-  loadSavedPanoramas,
+  deleteFromGallery,
+  loadGallery,
+  savePanoramaToGallery,
   savedItemToViewerItem,
 } from './src/services/collectionStorage';
 import { colors } from './src/theme';
@@ -113,7 +115,7 @@ function StudioRoot() {
   const [user, setUser] = useState<AppUserSession | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
 
-  const [activeScreen, setActiveScreen] = useState<'home' | 'camera'>('home');
+  const [activeScreen, setActiveScreen] = useState<'home' | 'camera' | 'gallery'>('home');
   const [postureModalMode, setPostureModalMode] = useState<'enter-camera' | 'tips' | null>(null);
   const [aiQuality, setAiQuality] = useState<AiQualityPreset>('2k');
   const [serverUrl, setServerUrl] = useState<string>(DEFAULT_SERVER_URL);
@@ -133,10 +135,19 @@ function StudioRoot() {
   const isBackgroundedStitchRef = useRef(false);
   isBackgroundedStitchRef.current = isBackgroundedStitch;
 
-  // Load saved 360° collection persisted on-device via explicit "Save to Gallery"
+  // One auto-submit per capture session. Lives here (not in GuidedCaptureScreen) because that
+  // screen unmounts while Processing is shown; only Reset / a new session / completion clear it.
+  const autoSubmittedRef = useRef(false);
+  const [autoSubmitted, setAutoSubmitted] = useState(false);
+  const resetAutoSubmit = useCallback(() => {
+    autoSubmittedRef.current = false;
+    setAutoSubmitted(false);
+  }, []);
+
+  // Load the in-app gallery (every finished stitch), pruning entries whose files are gone
   useEffect(() => {
     let active = true;
-    loadSavedPanoramas()
+    loadGallery()
       .then((items) => {
         if (active) setSavedPanoramas(items);
       })
@@ -254,7 +265,8 @@ function StudioRoot() {
   const handleResetCapture = useCallback(() => {
     setFrames([]);
     setStitchError(null);
-  }, []);
+    resetAutoSubmit();
+  }, [resetAutoSubmit]);
 
   const openCompletedStitch = useCallback(
     async (
@@ -279,8 +291,29 @@ function StudioRoot() {
         frameCount,
         elapsed
       );
+
+      // The capture session is finished: clear it and put the Gallery underneath the viewer, so
+      // Android Back / the viewer's back arrow land in the Gallery - never Capture or Processing.
+      setFrames([]);
+      autoSubmittedRef.current = false;
+      setAutoSubmitted(false);
+      setActiveScreen('gallery');
       setActivePanorama(historyItem);
       setViewerVisible(true);
+
+      // Auto-save every finished stitch to the in-app gallery (JPEG bytes kept intact).
+      savePanoramaToGallery(historyItem)
+        .then((saved) => {
+          setSavedPanoramas((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
+        })
+        .catch((err) => {
+          Alert.alert(
+            'Not Saved to Gallery',
+            `The panorama opened, but couldn't be saved on this device: ${
+              err instanceof Error ? err.message : 'unknown error'
+            }`
+          );
+        });
     },
     []
   );
@@ -643,8 +676,42 @@ function StudioRoot() {
     if (stitchProgress) return;
     setStitchError(null);
     setFrames([]);
+    resetAutoSubmit();
     setPostureModalMode('enter-camera');
-  }, [stitchProgress]);
+  }, [resetAutoSubmit, stitchProgress]);
+
+  const handleAutoSubmit = useCallback(() => {
+    if (autoSubmittedRef.current) return; // at most once per capture session
+    autoSubmittedRef.current = true;
+    setAutoSubmitted(true);
+    void runStitchForFrames(frames);
+  }, [frames, runStitchForFrames]);
+
+  const handleDeleteFromGallery = useCallback((id: string) => {
+    void deleteFromGallery(id).then(setSavedPanoramas);
+    setActivePanorama((current) => {
+      if (current && current.job_id === id) {
+        setViewerVisible(false);
+        return null;
+      }
+      return current;
+    });
+  }, []);
+
+  // Android hardware Back: Gallery -> Home, Capture -> Home (Processing stays put; the viewer
+  // modal handles its own Back via onRequestClose and reveals the Gallery underneath).
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (viewerVisible) return false;
+      if (stitchProgress && !isBackgroundedStitch) return true;
+      if (activeScreen === 'gallery' || activeScreen === 'camera') {
+        setActiveScreen('home');
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [activeScreen, isBackgroundedStitch, stitchProgress, viewerVisible]);
 
   const handleDismissPostureModal = useCallback(() => {
     const mode = postureModalMode;
@@ -687,9 +754,23 @@ function StudioRoot() {
                 onResetCapture={handleResetCapture}
                 onOpenServerSettings={() => setServerModalOpen(true)}
                 onStitch={() => void runStitchForFrames(frames)}
+                autoSubmitted={autoSubmitted}
+                onAutoSubmit={handleAutoSubmit}
                 onCancelStitch={handleCancelStitch}
                 onDismissError={() => setStitchError(null)}
                 onExit={handleExitCamera}
+              />
+            ) : activeScreen === 'gallery' ? (
+              <GalleryScreen
+                items={savedPanoramas}
+                captureDisabled={Boolean(stitchProgress)}
+                onBack={() => setActiveScreen('home')}
+                onOpen={(saved) => {
+                  setActivePanorama(savedItemToViewerItem(saved));
+                  setViewerVisible(true);
+                }}
+                onDelete={handleDeleteFromGallery}
+                onStartCapture={handleStartGuidedCapture}
               />
             ) : (
               <HomeScreen
@@ -712,9 +793,7 @@ function StudioRoot() {
                   setActivePanorama(savedItemToViewerItem(saved));
                   setViewerVisible(true);
                 }}
-                onDeleteSavedPanorama={(id) => {
-                  void deleteSavedPanorama(id).then(setSavedPanoramas);
-                }}
+                onOpenGallery={() => setActiveScreen('gallery')}
               />
             )}
 
@@ -741,19 +820,14 @@ function StudioRoot() {
             <PanoramaViewerModal
               visible={viewerVisible}
               item={activePanorama}
-              isSavedToCollection={
+              galleryEntry={
                 activePanorama
-                  ? savedPanoramas.some(
+                  ? savedPanoramas.find(
                       (saved) => saved.jobId === activePanorama.job_id || saved.id === activePanorama.job_id
-                    )
-                  : false
+                    ) ?? null
+                  : null
               }
-              onSavedToCollection={(savedEntry) => {
-                setSavedPanoramas((prev) => [
-                  savedEntry,
-                  ...prev.filter((entry) => entry.id !== savedEntry.id && entry.jobId !== savedEntry.jobId),
-                ]);
-              }}
+              onDelete={handleDeleteFromGallery}
               onClose={() => setViewerVisible(false)}
             />
           </>

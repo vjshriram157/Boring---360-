@@ -72,6 +72,13 @@ interface GuidedCaptureScreenProps {
   onResetCapture: () => void;
   onOpenServerSettings: () => void;
   onStitch: () => void;
+  /**
+   * Whether this capture session has already auto-submitted. Owned by App so it survives this
+   * screen unmounting while the Processing screen is shown (a local ref reset on remount and
+   * re-fired the stitch after every "Cancel Processing").
+   */
+  autoSubmitted: boolean;
+  onAutoSubmit: () => void;
   onCancelStitch: () => void;
   onDismissError: () => void;
   onExit: () => void;
@@ -192,6 +199,8 @@ function GuidedCaptureScreenInner({
   onResetCapture,
   onOpenServerSettings,
   onStitch,
+  autoSubmitted,
+  onAutoSubmit,
   onCancelStitch,
   onDismissError,
   onExit,
@@ -233,7 +242,6 @@ function GuidedCaptureScreenInner({
   const linearShakeRef = useRef<number>(0);
   const activeTargetIndexRef = useRef<number>(0);
   const consecutiveBlurRetriesRef = useRef<Record<string, number>>({});
-  const autoStitchTriggeredRef = useRef<boolean>(false);
   const prewarmedEntryRef = useRef<boolean>(false);
   const prewarmedHalfwayRef = useRef<boolean>(false);
   const steadyWarningUntilRef = useRef<number>(0);
@@ -288,22 +296,21 @@ function GuidedCaptureScreenInner({
     }
   }, [capturedTargetIds.size, isActive]);
 
+  // Auto-submit at most once per capture session (flag lives in App; only Reset / a new
+  // session clears it). After "Cancel Processing" the manual Create button is used instead.
   useEffect(() => {
-    if (capturedTargetIds.size < SPHERE_TARGETS.length) {
-      autoStitchTriggeredRef.current = false;
-    } else if (
-      isActive &&
-      stitchProgress === null &&
-      !stitchError &&
-      !autoStitchTriggeredRef.current
+    if (
+      capturedTargetIds.size < SPHERE_TARGETS.length ||
+      autoSubmitted ||
+      !isActive ||
+      stitchProgress !== null ||
+      stitchError
     ) {
-      autoStitchTriggeredRef.current = true;
-      const t = setTimeout(() => {
-        onStitch();
-      }, 220);
-      return () => clearTimeout(t);
+      return;
     }
-  }, [capturedTargetIds.size, isActive, onStitch, stitchError, stitchProgress]);
+    const t = setTimeout(onAutoSubmit, 220);
+    return () => clearTimeout(t);
+  }, [autoSubmitted, capturedTargetIds.size, isActive, onAutoSubmit, stitchError, stitchProgress]);
 
   useEffect(() => {
     viewportRef.current = viewport;
@@ -891,7 +898,6 @@ function GuidedCaptureScreenInner({
     cooldownUntilRef.current = 0;
     activeTargetIndexRef.current = 0;
     consecutiveBlurRetriesRef.current = {};
-    autoStitchTriggeredRef.current = false;
     prewarmedHalfwayRef.current = false;
     steadyWarningUntilRef.current = 0;
     refocusBannerUntilRef.current = 0;

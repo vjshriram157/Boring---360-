@@ -71,7 +71,14 @@ export interface SavedPanoramaItem {
   id: string;
   jobId: string;
   title: string;
-  localUri: string;
+  /** On-device JPEG (`documentDirectory/panoramas/<job_id>.jpg`, GPano XMP intact). */
+  fileUri: string;
+  /** Small 2:1 preview JPEG for gallery grids (falls back to `fileUri`). */
+  thumbnailUri: string;
+  /** Derived from the actual pixel width: `2K` / `2.5K` / `4K`. */
+  qualityLabel: string;
+  /** True for wide (non-360°) panoramas. */
+  isPartial: boolean;
   createdAt: number;
   frameCount: number;
   isEnhanced: boolean;

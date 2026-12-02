@@ -12,18 +12,18 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
-import { Asset, requestPermissionsAsync } from 'expo-media-library';
-import * as Sharing from 'expo-sharing';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
-import { savePanoramaToCollection } from '../services/collectionStorage';
+import { qualityLabelForWidth } from '../services/collectionStorage';
+import { confirmDeletePanorama, saveToPhoneGallery, sharePanorama } from '../services/galleryActions';
 import { colors, monoFont, radii } from '../theme';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
 
 interface PanoramaViewerModalProps {
   visible: boolean;
   item: PanoramaHistoryItem | null;
-  isSavedToCollection?: boolean;
-  onSavedToCollection?: (saved: SavedPanoramaItem) => void;
+  /** The in-app gallery entry for this panorama (on-device JPEG), once saved. */
+  galleryEntry?: SavedPanoramaItem | null;
+  onDelete?: (id: string) => void;
   onClose: () => void;
 }
 
@@ -554,8 +554,8 @@ function buildViewerHtml(
 export function PanoramaViewerModal({
   visible,
   item,
-  isSavedToCollection = false,
-  onSavedToCollection,
+  galleryEntry = null,
+  onDelete,
   onClose,
 }: PanoramaViewerModalProps) {
   const insets = useSafeAreaInsets();
@@ -570,9 +570,7 @@ export function PanoramaViewerModal({
   const [gyroActive, setGyroActive] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [tinyPlanetMode, setTinyPlanetMode] = useState(false);
-  const [savingToGallery, setSavingToGallery] = useState(false);
-  const [savedSuccess, setSavedSuccess] = useState(false);
-  const [sharingFile, setSharingFile] = useState(false);
+  const [busyAction, setBusyAction] = useState<'save' | 'share' | null>(null);
 
   const stopNativeGyro = useCallback(() => {
     if (nativeGyroSubRef.current) {
@@ -628,7 +626,7 @@ export function PanoramaViewerModal({
       setGyroActive(false);
       setAutoRotate(false);
       setTinyPlanetMode(false);
-      setSavedSuccess(false);
+      setBusyAction(null);
       setResolvedImageUrl(null);
       return;
     }
@@ -637,8 +635,7 @@ export function PanoramaViewerModal({
     setGyroActive(false);
     setAutoRotate(false);
     setTinyPlanetMode(false);
-    setSavedSuccess(Boolean(isSavedToCollection));
-  }, [visible, item?.job_id, isSavedToCollection, stopNativeGyro]);
+  }, [visible, item?.job_id, stopNativeGyro]);
 
   useEffect(() => {
     let active = true;
@@ -767,64 +764,37 @@ export function PanoramaViewerModal({
     return downloaded.uri;
   };
 
-  const isSaved = savedSuccess || Boolean(isSavedToCollection);
+  // Prefer the gallery's on-device copy; fall back to downloading the remote result.
+  const localFileUri = async (): Promise<string> => galleryEntry?.fileUri ?? (await ensureLocalJpeg());
 
-  const handleSaveToGallery = async () => {
-    if (!item || savingToGallery || isSaved) return;
-    setSavingToGallery(true);
+  const handleSaveToPhone = async () => {
+    if (!item || busyAction) return;
+    setBusyAction('save');
     try {
-      const permission = await requestPermissionsAsync(true, ['photo']);
-      if (!permission.granted) {
-        Alert.alert(
-          'Permission Required',
-          'Grant photo library permission to save the stitched 360° JPEG to your device.'
-        );
-        return;
-      }
-
-      const localUri = await ensureLocalJpeg();
-      await Asset.create(localUri);
-      const savedEntry = await savePanoramaToCollection(item, localUri);
-      setSavedSuccess(true);
-      onSavedToCollection?.(savedEntry);
-      Alert.alert(
-        'Saved to Gallery',
-        `${item.filename} has been saved to your Photos and added to your Boring360 Collection.`
-      );
+      await saveToPhoneGallery(await localFileUri());
     } catch (err) {
-      Alert.alert(
-        'Save Failed',
-        err instanceof Error ? err.message : 'Unable to save panorama to gallery.'
-      );
+      Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to save the panorama.');
     } finally {
-      setSavingToGallery(false);
+      setBusyAction(null);
     }
   };
 
   const handleShare = async () => {
-    if (!item || sharingFile) return;
-    setSharingFile(true);
+    if (!item || busyAction) return;
+    setBusyAction('share');
     try {
-      const isAvailable = await Sharing.isAvailableAsync();
-      if (!isAvailable) {
-        Alert.alert('Sharing Unavailable', 'Native file sharing is not supported on this device.');
-        return;
-      }
-
-      const localUri = await ensureLocalJpeg();
-      await Sharing.shareAsync(localUri, {
-        mimeType: 'image/jpeg',
-        dialogTitle: `Share ${item.filename}`,
-        UTI: 'public.jpeg',
-      });
+      await sharePanorama(await localFileUri(), galleryEntry?.title ?? '360° panorama');
     } catch (err) {
-      Alert.alert(
-        'Share Failed',
-        err instanceof Error ? err.message : 'Unable to share 360° panorama.'
-      );
+      Alert.alert('Share Failed', err instanceof Error ? err.message : 'Unable to share the panorama.');
     } finally {
-      setSharingFile(false);
+      setBusyAction(null);
     }
+  };
+
+  const handleDelete = () => {
+    if (!galleryEntry || !onDelete) return;
+    const id = galleryEntry.id;
+    confirmDeletePanorama(() => onDelete(id));
   };
 
   if (!item) return null;
@@ -898,11 +868,7 @@ export function PanoramaViewerModal({
             <View style={styles.badge}>
               <View style={[styles.badgeDot, { backgroundColor: isHugin ? colors.ok : colors.warn }]} />
               <Text style={styles.badgeText}>
-                {item.ai_quality !== '2k'
-                  ? '4K 360°'
-                  : item.width && item.width < 2560
-                    ? '2K 360°'
-                    : '2.5K 360°'}
+                {qualityLabelForWidth(item.width)} {item.is_full_360 === false ? 'Wide' : '360°'}
               </Text>
             </View>
 
@@ -955,6 +921,42 @@ export function PanoramaViewerModal({
           </View>
         </View>
 
+        {/* Header actions: save to phone gallery, share, delete from in-app gallery */}
+        <View
+          style={[styles.actionHud, { top: Math.max(insets.top, 12) + 56 }]}
+          pointerEvents="box-none"
+        >
+          <Pressable
+            onPress={handleSaveToPhone}
+            disabled={busyAction !== null}
+            style={styles.hudIconBtn}
+            accessibilityLabel="Save to phone gallery"
+          >
+            {busyAction === 'save' ? (
+              <ActivityIndicator size="small" color={colors.textPrimary} />
+            ) : (
+              <Ionicons name="download-outline" size={18} color={colors.textPrimary} />
+            )}
+          </Pressable>
+          <Pressable
+            onPress={handleShare}
+            disabled={busyAction !== null}
+            style={styles.hudIconBtn}
+            accessibilityLabel="Share panorama"
+          >
+            {busyAction === 'share' ? (
+              <ActivityIndicator size="small" color={colors.textPrimary} />
+            ) : (
+              <Ionicons name="share-outline" size={18} color={colors.textPrimary} />
+            )}
+          </Pressable>
+          {galleryEntry && onDelete ? (
+            <Pressable onPress={handleDelete} style={styles.hudIconBtn} accessibilityLabel="Delete panorama">
+              <Ionicons name="trash-outline" size={18} color={colors.danger} />
+            </Pressable>
+          ) : null}
+        </View>
+
         {/* Floating Bottom Projection Mode & Export Bar */}
         <View
           style={[styles.bottomHud, { paddingBottom: Math.max(insets.bottom, 14) + 6 }]}
@@ -985,39 +987,6 @@ export function PanoramaViewerModal({
             </Pressable>
           </View>
 
-          <View style={styles.exportRow}>
-            <Pressable
-              onPress={handleSaveToGallery}
-              disabled={savingToGallery || isSaved}
-              style={[styles.saveBtn, isSaved && styles.saveBtnDone]}
-            >
-              {savingToGallery ? (
-                <ActivityIndicator size="small" color={colors.accentInk} />
-              ) : (
-                <Ionicons
-                  name={isSaved ? 'checkmark-circle' : 'download-outline'}
-                  size={18}
-                  color={colors.accentInk}
-                />
-              )}
-              <Text style={styles.saveBtnText}>
-                {savingToGallery ? 'Saving…' : isSaved ? 'Saved to Collection ✓' : 'Save to Gallery'}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={handleShare}
-              disabled={sharingFile}
-              style={styles.shareBtn}
-            >
-              {sharingFile ? (
-                <ActivityIndicator size="small" color={colors.textPrimary} />
-              ) : (
-                <Ionicons name="share-outline" size={18} color={colors.textPrimary} />
-              )}
-              <Text style={styles.shareBtnText}>{sharingFile ? 'Preparing…' : 'Share'}</Text>
-            </Pressable>
-          </View>
         </View>
       </View>
     </Modal>
@@ -1078,6 +1047,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  actionHud: {
+    position: 'absolute',
+    right: 14,
+    flexDirection: 'row',
     gap: 8,
   },
   hudIconBtn: {
