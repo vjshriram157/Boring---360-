@@ -2080,6 +2080,34 @@ def detect_stitch_artifacts(
     return combined_u8, stats
 
 
+def _isolate_partial_panorama(rgba: np.ndarray) -> np.ndarray:
+    """
+    A partial (non-360) capture still sits on Hugin's full 360x180 canvas, mostly empty. Treating
+    that empty space as "voids" made LaMa/Telea smear the few covered frames across the whole
+    sphere. Instead: crop to the covered bounding box, and mark every uncovered region connected
+    to that box's border as exterior (alpha 255, pure black) so it is never inpainted and
+    `trim_black_borders` can cut the remaining black wedges. Only holes fully enclosed by real
+    coverage stay as voids (alpha 0) for healing.
+    """
+    covered = rgba[:, :, 3] >= 16
+    if not covered.any():
+        return rgba
+    rows = np.where(covered.any(axis=1))[0]
+    cols = np.where(covered.any(axis=0))[0]
+    out = rgba[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1].copy()
+
+    void = (out[:, :, 3] < 16).astype(np.uint8)
+    n_lbl, labels = cv2.connectedComponents(void, connectivity=8)
+    if n_lbl > 1:
+        border = np.unique(
+            np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+        )
+        exterior = np.isin(labels, border[border > 0])
+        out[exterior, :3] = 0
+        out[exterior, 3] = 255
+    return out
+
+
 def inpaint_tiny_pinholes(
     stitched_tif_path: Path,
     output_jpg_path: Path,
@@ -2095,6 +2123,9 @@ def inpaint_tiny_pinholes(
     """
     with Image.open(stitched_tif_path) as pil_img:
         rgba = np.array(pil_img.convert("RGBA"), dtype=np.uint8)
+
+    if not is_full_360:
+        rgba = _isolate_partial_panorama(rgba)
 
     h, w = rgba.shape[:2]
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
@@ -2150,7 +2181,8 @@ MODAL_GPU_USD_PER_SEC = {
 }
 USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
 HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
-GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "15"))
+GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "2"))
+STITCH_SCALEDOWN_SEC = float(os.environ.get("BORING360_STITCH_SCALEDOWN_SEC", "0"))
 COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
 WEB_CPU_CORES = float(os.environ.get("BORING360_WEB_CPU_CORES", "8"))
 WEB_MEM_GIB = float(os.environ.get("BORING360_WEB_MEM_GIB", "8"))
@@ -2246,6 +2278,10 @@ def estimate_job_cost(timer: StageTimer) -> dict[str, Any]:
     gpu_usd = timer.gpu_seconds * gpu_rate_total
     idle_s = GPU_SCALEDOWN_SEC * timer.gpu_calls if _GPU_WORKER is not None else 0.0
     idle_usd = idle_s * gpu_rate_total
+    # The stitch container's own keep-alive tail after the job finishes
+    idle_usd += STITCH_SCALEDOWN_SEC * (
+        WEB_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + WEB_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
+    )
     total_usd = cpu_usd + gpu_usd
     total_inr = total_usd * USD_TO_INR
     worst_inr = (total_usd + idle_usd) * USD_TO_INR

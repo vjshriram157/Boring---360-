@@ -34,7 +34,10 @@ STITCH_CPU_CORES = 4.0
 STITCH_MEMORY_MB = 8192
 GPU_CPU_CORES = 2.0
 GPU_MEMORY_MB = 8192
-GPU_SCALEDOWN_SEC = 15
+# Snapshot restores make cold starts a few seconds, so idle keep-alive costs more than it saves
+# at sparse traffic: release containers almost immediately (2s is Modal's minimum).
+GPU_SCALEDOWN_SEC = 2
+STITCH_SCALEDOWN_SEC = 2
 
 app = modal.App(APP_NAME)
 
@@ -87,6 +90,7 @@ image = (
             "BORING360_LAZY_AI": "1",
             "BORING360_GPU_KIND": GPU_KIND,
             "BORING360_GPU_SCALEDOWN_SEC": str(GPU_SCALEDOWN_SEC),
+            "BORING360_STITCH_SCALEDOWN_SEC": str(STITCH_SCALEDOWN_SEC),
             # Cost telemetry describes the container that runs the stitch (StitchWorker)
             "BORING360_WEB_CPU_CORES": str(STITCH_CPU_CORES),
             "BORING360_WEB_MEM_GIB": str(STITCH_MEMORY_MB / 1024),
@@ -177,7 +181,7 @@ class GpuWorker:
     cpu=STITCH_CPU_CORES,
     memory=STITCH_MEMORY_MB,
     timeout=900,
-    scaledown_window=30,
+    scaledown_window=STITCH_SCALEDOWN_SEC,
     retries=modal.Retries(max_retries=1, initial_delay=2.0),
     volumes={MODAL_STORAGE_ROOT: outputs_volume},
     enable_memory_snapshot=True,
