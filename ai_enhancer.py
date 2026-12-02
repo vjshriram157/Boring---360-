@@ -306,6 +306,7 @@ class RealESRGANEnhancer:
         tile_pad: int = DEFAULT_TILE_PAD,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         ai_quality: str = "4k",
+        target_width: int | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """
         Enhance a BGR panorama with tiled RealESRGAN_x2plus inference followed by a
@@ -320,7 +321,9 @@ class RealESRGANEnhancer:
 
         # In 4K mode, target 4096x2048 final width (so 2048x1024 input upscales 2x cleanly without downscaling).
         # In 2K mode, target 2048x1024 final width (1024x512 input -> 2048x1024).
-        if quality_mode == "2k":
+        if target_width:
+            target_final_w = int(target_width)
+        elif quality_mode == "2k":
             target_final_w = 2048
         else:
             target_final_w = min(MAX_FINAL_OUTPUT_WIDTH, max(2048, AI_TARGET_OUTPUT_WIDTH))
@@ -412,5 +415,6 @@ class RealESRGANEnhancer:
             "ai_model": AI_MODEL_NAME,
             "ai_backend": self._backend,
             "ai_quality": quality_mode,
+            "ai_precision": "fp16" if self._pt_half else "fp32",
             "ai_duration_ms": elapsed_ms,
         }

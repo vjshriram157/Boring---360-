@@ -57,7 +57,9 @@ CORS(app)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # 512 MB max upload
 
 ENHANCER = RealESRGANEnhancer(BASE_DIR)
-ENHANCER.initialize()
+if os.environ.get("BORING360_LAZY_AI") != "1":
+    # Skipped on the v2 Modal web container, where RealESRGAN runs on the GPU worker instead.
+    ENHANCER.initialize()
 
 STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
@@ -549,30 +551,47 @@ def apply_post_stitch_enhancement(
     width: int,
     height: int,
     ai_quality: str = "4k",
+    resolution: str | None = None,
+    timer: "StageTimer | None" = None,
 ) -> tuple[int, int, bool, dict[str, object]]:
     """
-    Run RealESRGAN_x2plus enhancement (4K 4096x2048 or 2K 2048x1024) on the stitched
-    panorama and save as 4:4:4 chroma JPEG (quality=95, subsampling=0).
+    Run FP16 RealESRGAN_x2plus enhancement on the stitched panorama and save as 4:4:4 chroma JPEG
+    (quality=95, subsampling=0). Full-360 output is exactly 2560x1280 by default, or 4096x2048
+    with resolution="4k". Uses the Modal GPU worker when configured, else in-process inference.
     Falls back cleanly to the stitched output if AI inference raises or times out.
     """
     bgr = cv2.imread(str(output_path))
     if bgr is None:
         return width, height, False, {"ai_fallback_reason": "Unable to decode stitched panorama."}
 
-    quality_mode = "2k" if str(ai_quality).strip().lower() == "2k" else "4k"
-    target_cap_w = 2048 if quality_mode == "2k" else MAX_FINAL_OUTPUT_WIDTH
+    res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
+    target_w, target_h = OUTPUT_RESOLUTION_PRESETS[res_key]
+    quality_mode = "4k" if res_key == "4k" else "2k"
     ai_enhanced = False
     ai_meta: dict[str, object] = {}
 
     try:
-        enhanced_bgr, ai_meta = ENHANCER.enhance_bgr(
-            bgr,
-            is_full_360=is_full_360,
-            outscale=2,
-            tile_size=256,
-            tile_pad=16,
-            ai_quality=quality_mode,
-        )
+        if _GPU_WORKER is not None:
+            ok, buf = cv2.imencode(".png", bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            if not ok:
+                raise RuntimeError("Could not encode panorama for GPU worker.")
+            t0 = time.perf_counter()
+            png_bytes, ai_meta = _GPU_WORKER.enhance.remote(buf.tobytes(), is_full_360, target_w, quality_mode)
+            if timer is not None:
+                timer.add_gpu_seconds(time.perf_counter() - t0)
+            enhanced_bgr = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if enhanced_bgr is None:
+                raise RuntimeError("GPU worker returned an undecodable image.")
+        else:
+            enhanced_bgr, ai_meta = ENHANCER.enhance_bgr(
+                bgr,
+                is_full_360=is_full_360,
+                outscale=2,
+                tile_size=256,
+                tile_pad=16,
+                ai_quality=quality_mode,
+                target_width=target_w,
+            )
         result_bgr = enhanced_bgr
         ai_enhanced = True
     except Exception as exc:
@@ -581,14 +600,17 @@ def apply_post_stitch_enhancement(
         ai_meta = {"ai_quality": quality_mode, "ai_fallback_reason": str(exc)}
 
     out_h, out_w = result_bgr.shape[:2]
-    if out_w > target_cap_w:
-        ratio = target_cap_w / float(out_w)
-        out_w = target_cap_w
-        out_h = max(2, target_cap_w // 2) if is_full_360 else max(32, int(round(out_h * ratio)))
+    if is_full_360:
+        if (out_w, out_h) != (target_w, target_h):
+            interp = cv2.INTER_AREA if out_w > target_w else cv2.INTER_CUBIC
+            result_bgr = cv2.resize(result_bgr, (target_w, target_h), interpolation=interp)
+            out_w, out_h = target_w, target_h
+    elif out_w > target_w:
+        ratio = target_w / float(out_w)
+        out_w = target_w
+        out_h = max(32, int(round(out_h * ratio)))
         result_bgr = cv2.resize(result_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
-    elif is_full_360 and out_h != out_w // 2:
-        out_h = max(2, out_w // 2)
-        result_bgr = cv2.resize(result_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    ai_meta["output_resolution"] = res_key
 
     rgb = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
     Image.fromarray(rgb).save(
@@ -1948,6 +1970,7 @@ def detect_stitch_artifacts(
     is_full_360: bool,
     max_seam_area_fraction: float = 0.025,
     max_void_area_fraction: float = 0.12,
+    include_seam_ridges: bool = True,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """
     Automatically detect post-stitch artifacts to drive AI self-healing, treating two signals
@@ -2011,6 +2034,9 @@ def detect_stitch_artifacts(
     )
     seam_mask = np.zeros((h, w), dtype=bool)
     num_seam_lbl, seam_lbls, seam_stats, _ = cv2.connectedComponentsWithStats(seam_u8, connectivity=8)
+    if not include_seam_ridges:
+        # v2 pipeline: graph-cut seams + multi-band blending already handle seams; heal voids only.
+        num_seam_lbl = 0
     for lbl in range(1, num_seam_lbl):
         area = int(seam_stats[lbl, cv2.CC_STAT_AREA])
         if area < 40:
@@ -2058,6 +2084,7 @@ def inpaint_tiny_pinholes(
     output_jpg_path: Path,
     seam_defect_mask: np.ndarray | None = None,
     is_full_360: bool = False,
+    voids_only: bool = False,
 ) -> tuple[int, int, dict[str, Any]]:
     """
     Convert enblend's RGBA TIFF to 4:4:4 JPEG, automatically detect post-stitch artifacts
@@ -2072,7 +2099,9 @@ def inpaint_tiny_pinholes(
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha = rgba[:, :, 3]
 
-    artifact_mask, ai_healing_stats = detect_stitch_artifacts(bgr, alpha, is_full_360=is_full_360)
+    artifact_mask, ai_healing_stats = detect_stitch_artifacts(
+        bgr, alpha, is_full_360=is_full_360, include_seam_ridges=not voids_only
+    )
 
     combined_mask: np.ndarray | None = None
     if seam_defect_mask is not None:
@@ -2100,6 +2129,779 @@ def inpaint_tiny_pinholes(
     return w, h, ai_healing_stats
 
 
+# ---------------------------------------------------------------------------------------------
+# v2 deterministic 2K pipeline: pre-filter -> LightGlue CPs -> graph-cut seams + multi-band
+# blending -> void-only healing -> FP16 RealESRGAN -> GPano XMP, with per-stage cost telemetry.
+# ---------------------------------------------------------------------------------------------
+
+OUTPUT_RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
+    "2.5k": (2560, 1280),
+    "4k": (4096, 2048),
+}
+DEFAULT_OUTPUT_RESOLUTION = "2.5k"
+
+# Modal list prices (USD per second). Override via env when Modal pricing changes.
+MODAL_CPU_CORE_USD_PER_SEC = float(os.environ.get("MODAL_CPU_CORE_USD_PER_SEC", "0.0000131"))
+MODAL_MEM_GIB_USD_PER_SEC = float(os.environ.get("MODAL_MEM_GIB_USD_PER_SEC", "0.00000222"))
+MODAL_GPU_USD_PER_SEC = {
+    "T4": float(os.environ.get("MODAL_T4_USD_PER_SEC", "0.000164")),
+    "L4": float(os.environ.get("MODAL_L4_USD_PER_SEC", "0.000222")),
+}
+USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
+COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
+WEB_CPU_CORES = float(os.environ.get("BORING360_WEB_CPU_CORES", "8"))
+WEB_MEM_GIB = float(os.environ.get("BORING360_WEB_MEM_GIB", "8"))
+GPU_KIND = os.environ.get("BORING360_GPU_KIND", "T4")
+GPU_WORKER_CPU_CORES = float(os.environ.get("BORING360_GPU_CPU_CORES", "2"))
+GPU_WORKER_MEM_GIB = float(os.environ.get("BORING360_GPU_MEM_GIB", "8"))
+
+# Optional Modal GPU worker (set by modal_app_staging.configure). When unset, everything runs
+# in-process (local dev / CPU-only deployments) with identical outputs.
+_GPU_WORKER: Any = None
+
+
+def configure_gpu_worker(worker: Any) -> None:
+    global _GPU_WORKER
+    _GPU_WORKER = worker
+
+
+def normalize_output_resolution(raw: Any) -> str:
+    value = str(raw or "").strip().lower().replace("×", "x")
+    if value in {"4k", "4096", "4096x2048", "uhd"}:
+        return "4k"
+    return DEFAULT_OUTPUT_RESOLUTION
+
+
+class StageTimer:
+    """Wall-clock timing per pipeline stage (ms), plus GPU seconds consumed by remote calls."""
+
+    def __init__(self) -> None:
+        self.start = time.perf_counter()
+        self.stages_ms: dict[str, int] = {}
+        self.gpu_seconds = 0.0
+
+    def stage(self, name: str) -> "_StageCtx":
+        return _StageCtx(self, name)
+
+    def add_gpu_seconds(self, seconds: float) -> None:
+        self.gpu_seconds += max(0.0, float(seconds))
+
+    def total_ms(self) -> int:
+        return int(round((time.perf_counter() - self.start) * 1000))
+
+
+class _StageCtx:
+    def __init__(self, timer: StageTimer, name: str) -> None:
+        self.timer = timer
+        self.name = name
+        self.t0 = 0.0
+
+    def __enter__(self) -> "_StageCtx":
+        self.t0 = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        ms = int(round((time.perf_counter() - self.t0) * 1000))
+        self.timer.stages_ms[self.name] = self.timer.stages_ms.get(self.name, 0) + ms
+
+
+def estimate_job_cost(timer: StageTimer) -> dict[str, Any]:
+    """
+    Estimate per-sphere Modal spend: the CPU web container is billed for the whole job wall time,
+    the GPU worker for the seconds its remote calls took (round-trip, including any cold start).
+    Idle keep-warm time between jobs is not attributed to a single sphere.
+    """
+    wall_s = timer.total_ms() / 1000.0
+    cpu_usd = wall_s * (WEB_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + WEB_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC)
+    gpu_rate = MODAL_GPU_USD_PER_SEC.get(GPU_KIND.upper(), MODAL_GPU_USD_PER_SEC["T4"])
+    gpu_usd = timer.gpu_seconds * (
+        gpu_rate + GPU_WORKER_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + GPU_WORKER_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
+    )
+    total_usd = cpu_usd + gpu_usd
+    total_inr = total_usd * USD_TO_INR
+    return {
+        "wall_seconds": round(wall_s, 2),
+        "gpu_seconds": round(timer.gpu_seconds, 2),
+        "gpu_kind": GPU_KIND if _GPU_WORKER is not None else "none (in-process)",
+        "cpu_usd": round(cpu_usd, 5),
+        "gpu_usd": round(gpu_usd, 5),
+        "total_usd": round(total_usd, 5),
+        "total_inr": round(total_inr, 3),
+        "budget_inr": COST_BUDGET_INR,
+        "within_budget": total_inr <= COST_BUDGET_INR,
+        "usd_to_inr": USD_TO_INR,
+    }
+
+
+def _load_gray_small(path: Path, max_edge: int = 512) -> np.ndarray | None:
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    scale = max_edge / float(max(h, w))
+    if scale < 1.0:
+        img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    return img
+
+
+def _global_ssim(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean SSIM of two equally-sized grayscale images (Gaussian-window, Wang et al. constants)."""
+    a_f = a.astype(np.float64)
+    b_f = b.astype(np.float64)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mu_a = cv2.GaussianBlur(a_f, (11, 11), 1.5)
+    mu_b = cv2.GaussianBlur(b_f, (11, 11), 1.5)
+    var_a = cv2.GaussianBlur(a_f * a_f, (11, 11), 1.5) - mu_a * mu_a
+    var_b = cv2.GaussianBlur(b_f * b_f, (11, 11), 1.5) - mu_b * mu_b
+    cov = cv2.GaussianBlur(a_f * b_f, (11, 11), 1.5) - mu_a * mu_b
+    ssim_map = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a**2 + mu_b**2 + c1) * (var_a + var_b + c2))
+    return float(ssim_map.mean())
+
+
+def _orb_overlap_fraction(gray_a: np.ndarray, gray_b: np.ndarray, orb: Any) -> float | None:
+    """Fraction of frame B covered by frame A under an ORB+MAGSAC homography (None if unreliable)."""
+    kp_a, des_a = orb.detectAndCompute(gray_a, None)
+    kp_b, des_b = orb.detectAndCompute(gray_b, None)
+    if des_a is None or des_b is None or len(kp_a) < 20 or len(kp_b) < 20:
+        return None
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(des_a, des_b)
+    if len(matches) < 20:
+        return None
+    src = np.float32([kp_a[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
+    dst = np.float32([kp_b[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
+    H, inliers = cv2.findHomography(src, dst, cv2.USAC_MAGSAC, 4.0)
+    if H is None or inliers is None or int(inliers.sum()) < 15 or inliers.mean() < 0.35:
+        return None
+    ha, wa = gray_a.shape[:2]
+    hb, wb = gray_b.shape[:2]
+    corners_a = np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]]).reshape(-1, 1, 2)
+    warped = cv2.perspectiveTransform(corners_a, H).reshape(-1, 2).astype(np.float32)
+    if not cv2.isContourConvex(warped.reshape(-1, 1, 2)):
+        return None
+    rect_b = np.float32([[0, 0], [wb, 0], [wb, hb], [0, hb]])
+    inter_area, _ = cv2.intersectConvexConvex(warped, rect_b)
+    return float(max(0.0, min(1.0, inter_area / float(wb * hb))))
+
+
+def prefilter_frames(
+    image_paths: list[Path],
+    hfovs: list[float],
+    priors: list[tuple[float, float, float] | None],
+    redundancy_threshold: float = 0.88,
+) -> tuple[list[int], dict[str, Any]]:
+    """
+    Drop motion-blurred and near-duplicate frames before stitching while preserving coverage.
+
+    * Sharpness = variance of the Laplacian on a 512px grayscale copy. A frame is "blurry" when it
+      falls below max(12, 35% of the capture's median sharpness). It is only dropped if another
+      kept frame centred within half an HFOV of it covers the same view (gyro priors), so a blurry
+      but unique view is never lost.
+    * Redundancy = fraction of one frame covered by its neighbour under an ORB + USAC_MAGSAC
+      homography (falls back to global SSIM only when gyro priors confirm the two frames point the
+      same way). Above `redundancy_threshold` (88%) the less sharp frame of the pair is dropped.
+    * At most 40% of frames are ever pruned, and at least 2 are always kept.
+    Returns (kept_indices, report).
+    """
+    n = len(image_paths)
+    report: dict[str, Any] = {"input_frames": n, "pruned": [], "kept_frames": n}
+    if n <= 3:
+        return list(range(n)), report
+
+    grays = [_load_gray_small(p) for p in image_paths]
+    sharpness = [
+        float(cv2.Laplacian(g, cv2.CV_64F).var()) if g is not None else 0.0 for g in grays
+    ]
+    # Fine/coarse detail ratio: blur removes fine detail relative to coarse detail, whereas a
+    # sharp plain wall is low at every scale. Separates "blurry" from merely "low texture".
+    detail_ratio = [
+        (s / max(1e-3, float(cv2.Laplacian(cv2.pyrDown(g), cv2.CV_64F).var()))) if g is not None else 0.0
+        for s, g in zip(sharpness, grays)
+    ]
+    median_sharp = statistics.median(sharpness) if sharpness else 0.0
+    median_ratio = statistics.median(detail_ratio) if detail_ratio else 0.0
+    blur_threshold = max(12.0, 0.35 * median_sharp)
+    ratio_threshold = 0.6 * median_ratio
+
+    def is_blurry(k: int) -> bool:
+        return sharpness[k] < blur_threshold and detail_ratio[k] < ratio_threshold
+    has_priors = sum(1 for p in priors if p is not None) >= max(2, int(0.7 * n))
+    median_hfov = statistics.median(hfovs) if hfovs else 65.0
+
+    def prior_dist(i: int, j: int) -> float | None:
+        if priors[i] is None or priors[j] is None:
+            return None
+        return _frame_spherical_distance_deg(priors[i][0], priors[i][1], priors[j][0], priors[j][1])
+
+    max_drops = int(0.4 * n)
+    dropped: dict[int, str] = {}
+
+    def can_drop() -> bool:
+        return len(dropped) < max_drops and (n - len(dropped)) > 2
+
+    # 1. Near-duplicates
+    orb = cv2.ORB_create(nfeatures=600)
+    candidate_pairs: list[tuple[int, int]] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = prior_dist(i, j)
+            if has_priors:
+                if d is not None and d <= 0.35 * median_hfov:
+                    candidate_pairs.append((i, j))
+            elif j == i + 1:
+                candidate_pairs.append((i, j))
+    for i, j in candidate_pairs:
+        if i in dropped or j in dropped or not can_drop():
+            continue
+        gi, gj = grays[i], grays[j]
+        if gi is None or gj is None:
+            continue
+        overlap = _orb_overlap_fraction(gi, gj, orb)
+        overlap_rev = _orb_overlap_fraction(gj, gi, orb) if overlap is not None else None
+        redundancy: float | None = None
+        method = "orb_homography"
+        if overlap is not None and overlap_rev is not None:
+            redundancy = min(overlap, overlap_rev)
+        else:
+            d = prior_dist(i, j)
+            if d is not None and d <= 0.2 * median_hfov and gi.shape == gj.shape:
+                redundancy = _global_ssim(gi, gj)
+                method = "ssim"
+        if redundancy is not None and redundancy > redundancy_threshold:
+            loser = i if sharpness[i] < sharpness[j] else j
+            keeper = j if loser == i else i
+            dropped[loser] = f"near-duplicate of frame {keeper} ({method} {redundancy:.2f})"
+
+    # 2. Motion blur (coverage-preserving)
+    for idx in sorted(range(n), key=lambda k: sharpness[k]):
+        if idx in dropped or not is_blurry(idx) or not can_drop():
+            continue
+        covered_by: int | None = None
+        if has_priors:
+            for other in range(n):
+                if other == idx or other in dropped:
+                    continue
+                d = prior_dist(idx, other)
+                if d is not None and d <= 0.5 * median_hfov and not is_blurry(other):
+                    covered_by = other
+                    break
+        elif sharpness[idx] < 0.15 * median_sharp and n >= 8:
+            prev_ok = idx - 1 >= 0 and (idx - 1) not in dropped
+            next_ok = idx + 1 < n and (idx + 1) not in dropped
+            if prev_ok and next_ok:
+                covered_by = idx + 1
+        if covered_by is not None:
+            dropped[idx] = (
+                f"motion blur (laplacian var {sharpness[idx]:.1f} < {blur_threshold:.1f}, "
+                f"detail ratio {detail_ratio[idx]:.2f} < {ratio_threshold:.2f}); "
+                f"coverage kept by frame {covered_by}"
+            )
+
+    kept = [i for i in range(n) if i not in dropped]
+    pruned = [
+        {
+            "index": i,
+            "file": image_paths[i].name,
+            "sharpness": round(sharpness[i], 1),
+            "detail_ratio": round(detail_ratio[i], 2),
+            "reason": dropped[i],
+        }
+        for i in sorted(dropped)
+    ]
+    for entry in pruned:
+        logger.info("Pre-filter pruned frame %d (%s): %s", entry["index"], entry["file"], entry["reason"])
+    report.update(
+        {
+            "pruned": pruned,
+            "kept_frames": len(kept),
+            "median_sharpness": round(median_sharp, 1),
+            "blur_threshold": round(blur_threshold, 1),
+        }
+    )
+    return kept, report
+
+
+def _select_match_pairs(
+    priors: list[tuple[float, float, float] | None],
+    hfovs: list[float],
+    max_neighbors: int = 6,
+) -> list[tuple[int, int]]:
+    """
+    Choose frame pairs worth matching. With gyro priors: each frame's nearest neighbours on the
+    sphere within ~1.2 HFOV (covers the +/-36 deg pitch rings and the 0/360 deg yaw wrap, since
+    distance is great-circle). Without priors: sequential i->i+1, i->i+2 plus the loop closure.
+    """
+    n = len(priors)
+    pairs: set[tuple[int, int]] = set()
+    has_priors = sum(1 for p in priors if p is not None) >= max(2, int(0.7 * n))
+    median_hfov = statistics.median(hfovs) if hfovs else 65.0
+    if has_priors:
+        max_dist = min(85.0, max(50.0, 1.2 * median_hfov))
+        for i in range(n):
+            if priors[i] is None:
+                continue
+            dists = []
+            for j in range(n):
+                if j == i or priors[j] is None:
+                    continue
+                d = _frame_spherical_distance_deg(priors[i][0], priors[i][1], priors[j][0], priors[j][1])
+                if d <= max_dist:
+                    dists.append((d, j))
+            for _, j in sorted(dists)[:max_neighbors]:
+                pairs.add((min(i, j), max(i, j)))
+        # Frames without priors still get sequential neighbours
+        for i in range(n):
+            if priors[i] is None:
+                for j in (i - 1, i + 1):
+                    if 0 <= j < n:
+                        pairs.add((min(i, j), max(i, j)))
+    else:
+        for i in range(n):
+            for step in (1, 2):
+                j = i + step
+                if j < n:
+                    pairs.add((i, j))
+        if n >= 4:
+            pairs.add((0, n - 1))
+    return sorted(pairs)
+
+
+def _run_deep_matching(
+    image_paths: list[Path],
+    pairs: list[tuple[int, int]],
+    timer: StageTimer | None,
+) -> tuple[list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]], list[float], str]:
+    """Run SuperPoint+LightGlue (remote GPU worker when configured), returning full-res coords."""
+    import deep_matcher
+
+    encoded: list[bytes] = []
+    scales: list[float] = []
+    for path in image_paths:
+        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Unreadable frame {path.name}")
+        h, w = img.shape[:2]
+        scale = min(1.0, deep_matcher.MATCH_WORK_EDGE_PX / float(max(h, w)))
+        if scale < 1.0:
+            img = cv2.resize(img, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            raise RuntimeError(f"Could not encode frame {path.name}")
+        encoded.append(buf.tobytes())
+        scales.append(scale)
+
+    t0 = time.perf_counter()
+    if _GPU_WORKER is not None:
+        result = _GPU_WORKER.match_frames.remote(encoded, pairs)
+        if timer is not None:
+            timer.add_gpu_seconds(time.perf_counter() - t0)
+    else:
+        if not deep_matcher.is_available():
+            raise RuntimeError("lightglue is not installed")
+        result = deep_matcher.match_frames(encoded, pairs)
+
+    rescaled = []
+    for i, j, p0, p1, scores in result["pairs"]:
+        rescaled.append((i, j, p0 / scales[i], p1 / scales[j], scores))
+    return rescaled, scales, str(result.get("device", "?"))
+
+
+def inject_lightglue_control_points(
+    pto_path: Path,
+    image_paths: list[Path],
+    priors: list[tuple[float, float, float] | None],
+    hfovs: list[float],
+    timer: StageTimer | None = None,
+    max_cps_per_pair: int = 40,
+    min_inliers: int = 12,
+) -> dict[str, Any]:
+    """
+    Match neighbouring frames with SuperPoint+LightGlue, reject outliers with a USAC_MAGSAC
+    homography (valid for a rotating camera), and append the verified inliers to the `.pto` as
+    `c` control-point lines (spatially thinned to `max_cps_per_pair` per pair).
+    """
+    pairs = _select_match_pairs(priors, hfovs)
+    raw_pairs, _, device = _run_deep_matching(image_paths, pairs, timer)
+
+    c_lines: list[str] = []
+    linked_pairs = 0
+    links_per_image = [0] * len(image_paths)
+    for i, j, pts_i, pts_j, scores in raw_pairs:
+        if len(pts_i) < min_inliers:
+            continue
+        H, inlier_mask = cv2.findHomography(
+            pts_i.reshape(-1, 1, 2), pts_j.reshape(-1, 1, 2), cv2.USAC_MAGSAC, 3.0, confidence=0.999, maxIters=5000
+        )
+        if H is None or inlier_mask is None:
+            continue
+        inl = inlier_mask.ravel().astype(bool)
+        if int(inl.sum()) < min_inliers:
+            continue
+        in_i, in_j, in_s = pts_i[inl], pts_j[inl], scores[inl]
+
+        # Spatially thin: keep the best-scoring match per 8x8 grid cell over frame i, then top-N
+        h_i = max(1.0, float(in_i[:, 1].max()) + 1.0)
+        w_i = max(1.0, float(in_i[:, 0].max()) + 1.0)
+        cell_best: dict[tuple[int, int], int] = {}
+        for k in range(len(in_i)):
+            cell = (int(in_i[k, 0] / w_i * 8), int(in_i[k, 1] / h_i * 8))
+            if cell not in cell_best or in_s[k] > in_s[cell_best[cell]]:
+                cell_best[cell] = k
+        chosen = sorted(cell_best.values(), key=lambda k: -float(in_s[k]))[:max_cps_per_pair]
+        for k in chosen:
+            c_lines.append(
+                f"c n{i} N{j} x{in_i[k, 0]:.3f} y{in_i[k, 1]:.3f} X{in_j[k, 0]:.3f} Y{in_j[k, 1]:.3f} t0"
+            )
+        links_per_image[i] += len(chosen)
+        links_per_image[j] += len(chosen)
+        linked_pairs += 1
+
+    if c_lines:
+        text = pto_path.read_text(encoding="utf-8", errors="ignore").rstrip("\n")
+        pto_path.write_text(text + "\n" + "\n".join(c_lines) + "\n", encoding="utf-8")
+
+    stats = {
+        "pairs_considered": len(pairs),
+        "pairs_linked": linked_pairs,
+        "control_points": len(c_lines),
+        "weakly_linked_frames": [k for k, c in enumerate(links_per_image) if c < 6],
+        "device": device,
+    }
+    logger.info("LightGlue control points: %s", stats)
+    return stats
+
+
+def _extrapolate_outside_mask(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """
+    Fill pixels outside `mask` with a smooth extrapolation of the masked content (push-pull
+    pyramid fill). The multi-band blender's low-frequency bands reach tens of pixels past each
+    mask edge; with black padding that bleeds in as dark halos along frame boundaries.
+    """
+    valid = (mask > 0).astype(np.float32)
+    if valid.all():
+        return bgr
+    img = bgr.astype(np.float32) * valid[..., None]
+    levels = [(img, valid)]
+    cur_img, cur_w = img, valid
+    while min(cur_w.shape[:2]) > 8:
+        cur_img = cv2.pyrDown(cur_img)
+        cur_w = cv2.pyrDown(cur_w)
+        levels.append((cur_img, cur_w))
+    # Pull back up: at each level, holes take the normalized colour from the coarser level
+    filled = levels[-1][0] / np.maximum(levels[-1][1], 1e-4)[..., None]
+    for lvl_img, lvl_w in reversed(levels[:-1]):
+        up = cv2.pyrUp(filled, dstsize=(lvl_img.shape[1], lvl_img.shape[0]))
+        norm = lvl_img / np.maximum(lvl_w, 1e-4)[..., None]
+        a = np.clip(lvl_w * 4.0, 0.0, 1.0)[..., None]
+        filled = norm * a + up * (1.0 - a)
+    out = bgr.astype(np.float32).copy()
+    out[valid == 0] = filled[valid == 0]
+    return np.clip(out, 0, 255)
+
+
+def blend_remapped_with_seams(
+    remapped_tifs: list[Path],
+    canvas_w: int,
+    canvas_h: int,
+    is_full_360: bool,
+    seam_method: str = "gc_color",
+    seam_work_width: int = 1024,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """
+    Composite nona's remapped RGBA frames with OpenCV graph-cut seam finding + multi-band
+    Laplacian blending, so seams route through low-difference regions (around furniture and door
+    frames rather than through them).
+
+    1. Each frame is un-premultiplied and only its solid core (alpha >= 240, eroded 2px) is used.
+    2. Sequential per-channel RGB gain normalization ([0.78, 1.28]) against already-placed frames.
+    3. Seams via GraphCutSeamFinder('COST_COLOR') at `seam_work_width`, falling back to
+       DpSeamFinder('COLOR') then Voronoi.
+    4. detail_MultiBandBlender on the full-resolution canvas.
+    Full-360 wrap: OpenCV's blender does not wrap, so the canvas is rotated to put the cut at the
+    column with the least multi-frame overlap; any frame crossing that cut is split into two
+    pieces (views of the same pixels), and the blended result is rotated back. The cut therefore
+    lands where (ideally) a single frame owns every row, so it is pixel-continuous.
+    Returns (RGBA canvas, stats); uncovered pixels have alpha 0 for void healing.
+    """
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    frames: list[tuple[np.ndarray, np.ndarray, int, int]] = []  # (bgr float32, core u8, x, y)
+    soft_masks: list[np.ndarray] = []  # alpha >= 128: covered, but only used to fill no-core gaps
+    for tif_path in remapped_tifs:
+        rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
+        alpha = rgba[:, :, 3].astype(np.float32)
+        core = cv2.erode((alpha >= 240).astype(np.uint8), erode_k, iterations=1)
+        if int(np.count_nonzero(core)) < 64:
+            continue
+        soft = (alpha >= 128).astype(np.uint8)
+        rgb = np.clip(rgba[:, :, :3].astype(np.float32) * (255.0 / np.maximum(alpha, 1.0))[..., None], 0, 255)
+        bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+        bgr[soft == 0] = 0
+        h, w = core.shape
+        if w > canvas_w:  # never wider than the canvas
+            bgr, core, soft, w = bgr[:, :canvas_w], core[:, :canvas_w], soft[:, :canvas_w], canvas_w
+        frames.append((bgr, core * 255, int(ox), int(oy)))
+        soft_masks.append(soft * 255)
+    if len(frames) < 2:
+        raise RuntimeError("Fewer than 2 usable remapped frames for seam blending.")
+
+    # 1b. Choose the wrap cut column (full 360 only): fewest rows covered by >= 2 frames
+    cut = 0
+    if is_full_360:
+        cover = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
+        for _, mask, x, y in frames:
+            h, w = mask.shape
+            y0, y1 = max(0, y), min(canvas_h, y + h)
+            if y1 <= y0:
+                continue
+            cols = (np.arange(w) + x) % canvas_w
+            cover[y0:y1, cols] += (mask[y0 - y : y1 - y] > 0).astype(np.uint8)
+        overlap_rows = (cover >= 2).sum(axis=0)
+        cut = int(np.argmin(overlap_rows))
+        del cover
+
+    # Split frames into non-wrapping pieces on the rotated canvas. Pieces are views, so the
+    # per-frame gain applied below propagates to every piece of that frame.
+    pieces: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []  # (frame idx, bgr, mask, x, y)
+    piece_soft: list[np.ndarray] = []
+    for fi, (bgr, mask, x, y) in enumerate(frames):
+        w = mask.shape[1]
+        soft = soft_masks[fi]
+        if is_full_360:
+            sx = (x - cut) % canvas_w
+            if sx + w <= canvas_w:
+                pieces.append((fi, bgr, mask, sx, y))
+                piece_soft.append(soft)
+            else:
+                split = canvas_w - sx
+                pieces.append((fi, bgr[:, :split], mask[:, :split], sx, y))
+                pieces.append((fi, bgr[:, split:], mask[:, split:], 0, y))
+                piece_soft.extend([soft[:, :split], soft[:, split:]])
+        else:
+            pieces.append((fi, bgr, mask, x, y))
+            piece_soft.append(soft)
+
+    def _clip(px: int, py: int, pw: int, ph: int) -> tuple[int, int, int, int] | None:
+        y0, y1 = max(0, py), min(canvas_h, py + ph)
+        x0, x1 = max(0, px), min(canvas_w, px + pw)
+        return (x0, y0, x1, y1) if (y1 > y0 and x1 > x0) else None
+
+    # 2. Sequential per-channel gain normalization against a running reference canvas
+    ref_sum = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    ref_cnt = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    gains_applied = 0
+    order = sorted(range(len(frames)), key=lambda k: -int(np.count_nonzero(frames[k][1])))
+    for fi in order:
+        frame_pieces = [p for p in pieces if p[0] == fi]
+        ref_acc, new_acc, n_ov = np.zeros(3), np.zeros(3), 0
+        for _, pb, pm, px, py in frame_pieces:
+            box = _clip(px, py, pm.shape[1], pm.shape[0])
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            lm = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+            cnt = ref_cnt[y0:y1, x0:x1]
+            ov = lm & (cnt > 0)
+            k = int(np.count_nonzero(ov))
+            if k:
+                ref_acc += (ref_sum[y0:y1, x0:x1][ov] / cnt[ov][:, None]).sum(axis=0)
+                new_acc += pb[y0 - py : y1 - py, x0 - px : x1 - px][ov].sum(axis=0)
+                n_ov += k
+        if n_ov >= 200:
+            gain = np.clip((ref_acc / n_ov) / np.maximum(new_acc / n_ov, 1.0), 0.78, 1.28).astype(np.float32)
+            fb = frames[fi][0]
+            fb *= gain[None, None, :]
+            np.clip(fb, 0, 255, out=fb)
+            gains_applied += 1
+        for _, pb, pm, px, py in frame_pieces:
+            box = _clip(px, py, pm.shape[1], pm.shape[0])
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            lm = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+            ref_sum[y0:y1, x0:x1][lm] += pb[y0 - py : y1 - py, x0 - px : x1 - px][lm]
+            ref_cnt[y0:y1, x0:x1][lm] += 1.0
+    del ref_sum, ref_cnt
+
+    # 3. Seam finding at reduced scale
+    s = min(1.0, seam_work_width / float(canvas_w))
+    small_imgs, small_masks, small_corners = [], [], []
+    for _, bgr, mask, x, y in pieces:
+        h, w = mask.shape
+        sw, sh = max(2, int(round(w * s))), max(2, int(round(h * s)))
+        small_imgs.append(cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32))
+        small_masks.append(cv2.UMat(cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST)))
+        small_corners.append((int(round(x * s)), int(round(y * s))))
+
+    seam_used = None
+    finders: list[tuple[str, Any]] = []
+    if seam_method == "gc_color":
+        finders.append(("gc_color", lambda: cv2.detail_GraphCutSeamFinder("COST_COLOR")))
+    finders.append(("dp_color", lambda: cv2.detail_DpSeamFinder("COLOR")))
+    finders.append(("voronoi", lambda: cv2.detail.SeamFinder_createDefault(cv2.detail.SeamFinder_VORONOI_SEAM)))
+    seam_masks_small = None
+    for name, factory in finders:
+        try:
+            masks_in = [cv2.UMat(m.get()) for m in small_masks]
+            seam_masks_small = factory().find(small_imgs, small_corners, masks_in)
+            seam_used = name
+            break
+        except Exception as exc:
+            logger.warning("Seam finder %s failed (%s); trying next.", name, exc)
+    if seam_masks_small is None:
+        raise RuntimeError("All OpenCV seam finders failed.")
+
+    # 4a. Full-resolution seam masks. Upscaling low-res seams leaves thin no-owner gaps where one
+    # frame's seam ends just before the neighbour's eroded core begins; those pixels ARE covered
+    # by some frame, so hand each one to a frame that covers it instead of leaving a fake void.
+    final_masks: list[np.ndarray] = []
+    owned = np.zeros((canvas_h, canvas_w), dtype=bool)
+    for (_, bgr, mask, x, y), sm in zip(pieces, seam_masks_small):
+        sm_np = sm.get() if isinstance(sm, cv2.UMat) else sm
+        h, w = mask.shape
+        seam_full = cv2.resize(cv2.dilate(sm_np, None), (w, h), interpolation=cv2.INTER_LINEAR_EXACT)
+        fm = cv2.bitwise_and(seam_full, mask)
+        final_masks.append(fm)
+        box = _clip(x, y, w, h)
+        if box is not None:
+            bx0, by0, bx1, by1 = box
+            owned[by0:by1, bx0:bx1] |= fm[by0 - y : by1 - y, bx0 - x : bx1 - x] > 0
+    # Pass 1 fills from solid cores; pass 2 from alpha >= 128 (e.g. the feathered bands that
+    # object-ownership masking leaves on the losing frame, or a frame's outer edge where no other
+    # frame reaches). Only alpha < 128 fringe pixels are never rendered.
+    gap_px = 0
+    for use_soft in (False, True):
+        for idx, ((_, bgr, mask, x, y), fm) in enumerate(zip(pieces, final_masks)):
+            h, w = mask.shape
+            box = _clip(x, y, w, h)
+            if box is None:
+                continue
+            bx0, by0, bx1, by1 = box
+            src = piece_soft[idx] if use_soft else mask
+            local_cov = src[by0 - y : by1 - y, bx0 - x : bx1 - x] > 0
+            gap = local_cov & ~owned[by0:by1, bx0:bx1]
+            k = int(np.count_nonzero(gap))
+            if k:
+                fm[by0 - y : by1 - y, bx0 - x : bx1 - x][gap] = 255
+                owned[by0:by1, bx0:bx1] |= gap
+                gap_px += k
+    del owned
+
+    # 4b. Multi-band blending at full resolution. Wide low-frequency bands (up to 2^8 px) let
+    # residual exposure differences fade over a few hundred pixels instead of showing as patches.
+    blend_width = math.sqrt(float(canvas_w * canvas_h)) * 0.15
+    num_bands = int(max(1, min(8, math.ceil(math.log2(max(2.0, blend_width))) - 1)))
+    blender = cv2.detail_MultiBandBlender()
+    blender.setNumBands(num_bands)
+    blender.prepare((0, 0, canvas_w, canvas_h))
+    fed = 0
+    for (_, bgr, mask, x, y), final_mask in zip(pieces, final_masks):
+        h, w = mask.shape
+        box = _clip(x, y, w, h)
+        if box is None or int(np.count_nonzero(final_mask)) == 0:
+            continue
+        x0, y0, x1, y1 = box
+        crop_mask = np.ascontiguousarray(final_mask[y0 - y : y1 - y, x0 - x : x1 - x])
+        crop_img = _extrapolate_outside_mask(
+            np.ascontiguousarray(bgr[y0 - y : y1 - y, x0 - x : x1 - x]), crop_mask
+        ).astype(np.int16)
+        blender.feed(crop_img, crop_mask, (x0, y0))
+        fed += 1
+    result, result_mask = blender.blend(None, None)
+    result = result.astype(np.float32)
+    result_mask = result_mask.astype(np.uint8)
+    if is_full_360:
+        # Level the wrap cut: the pixels either side of it come from the same frames, so any step
+        # there is purely the low-frequency bands having been blended independently on each side.
+        # Measure the per-row offset (vertically smoothed) and ramp it out over `ramp` columns.
+        ramp = min(128, canvas_w // 8)
+        left = result[:, -3:].mean(axis=1)
+        right = result[:, :3].mean(axis=1)
+        both = (result_mask[:, -3:].min(axis=1) > 0) & (result_mask[:, :3].min(axis=1) > 0)
+        offset = np.where(both[:, None], right - left, 0.0).astype(np.float32)
+        offset = cv2.GaussianBlur(offset[:, None, :], (1, 0), sigmaX=0.1, sigmaY=12)[:, 0, :]
+        weights = np.linspace(0.5, 0.0, ramp, dtype=np.float32)
+        result[:, :ramp] -= offset[:, None, :] * weights[None, :, None]
+        result[:, -ramp:] += offset[:, None, :] * weights[::-1][None, :, None]
+    result = np.clip(result, 0, 255).astype(np.uint8)
+    if cut:
+        result = np.roll(result, cut, axis=1)
+        result_mask = np.roll(result_mask, cut, axis=1)
+
+    canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    canvas[:, :, :3] = result[:, :, ::-1]
+    canvas[:, :, 3] = np.where(result_mask > 0, 255, 0).astype(np.uint8)
+    stats = {
+        "seam_finder": seam_used,
+        "blender": "multiband",
+        "num_bands": num_bands,
+        "frames_blended": len(frames),
+        "pieces_fed": fed,
+        "seam_gap_px_filled": gap_px,
+        "wrap_cut_column": cut,
+        "gain_normalized_frames": gains_applied,
+    }
+    return canvas, stats
+
+
+def inject_gpano_xmp(
+    jpeg_path: Path,
+    width: int,
+    height: int,
+    haov: float,
+    vaov: float,
+    is_full_360: bool,
+) -> dict[str, int]:
+    """
+    Insert a Google Photo Sphere (GPano) XMP packet as an APP1 segment so Google Photos and other
+    viewers open the JPEG as an interactive 360 deg panorama.
+    """
+    if is_full_360:
+        full_w, full_h = width, height
+    else:
+        full_w = max(width, int(round(width * 360.0 / max(1.0, haov))))
+        full_h = max(height, full_w // 2)
+    left = (full_w - width) // 2 if not is_full_360 else 0
+    top = (full_h - height) // 2 if not is_full_360 else 0
+    gpano = {
+        "FullPanoWidthPixels": full_w,
+        "FullPanoHeightPixels": full_h,
+        "CroppedAreaImageWidthPixels": width,
+        "CroppedAreaImageHeightPixels": height,
+        "CroppedAreaLeftPixels": left,
+        "CroppedAreaTopPixels": top,
+    }
+    attrs = "\n".join(f'    GPano:{k}="{v}"' for k, v in gpano.items())
+    xmp = (
+        '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+        ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '  <rdf:Description rdf:about=""\n'
+        '    xmlns:GPano="http://ns.google.com/photos/1.0/panorama/"\n'
+        '    GPano:UsePanoramaViewer="True"\n'
+        '    GPano:ProjectionType="equirectangular"\n'
+        '    GPano:PoseHeadingDegrees="0.0"\n'
+        f"{attrs}/>\n"
+        " </rdf:RDF>\n"
+        "</x:xmpmeta>\n"
+        '<?xpacket end="w"?>'
+    ).encode("utf-8")
+    payload = b"http://ns.adobe.com/xap/1.0/\x00" + xmp
+    segment = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+
+    data = jpeg_path.read_bytes()
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("Not a JPEG file")
+    # Insert after SOI and any leading APP0 (JFIF) / existing non-XMP APPn segments
+    pos = 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF and data[pos + 1] in (0xE0, 0xE1):
+        seg_len = int.from_bytes(data[pos + 2 : pos + 4], "big")
+        if data[pos + 1] == 0xE1 and data[pos + 4 : pos + 4 + 29] == b"http://ns.adobe.com/xap/1.0/\x00":
+            data = data[:pos] + data[pos + 2 + seg_len :]  # drop stale XMP
+            continue
+        pos += 2 + seg_len
+    jpeg_path.write_bytes(data[:pos] + segment + data[pos:])
+    return gpano
+
+
 def stitch_with_hugin(
     image_filenames: list[str],
     estimated_hfovs: list[float],
@@ -2107,11 +2909,20 @@ def stitch_with_hugin(
     job_dir: Path,
     output_path: Path,
     on_stage_update: Any = None,
+    timer: StageTimer | None = None,
+    pipeline_stats: dict[str, Any] | None = None,
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
     (a=b=c=0), linefind vertical leveling, two-pass cpclean, and full 360x180 coverage when multi-row.
+
+    v2: control points come from SuperPoint+LightGlue (MAGSAC-verified) with cpfind only as a
+    top-up for weakly linked frames, and seams are routed by OpenCV graph-cut + multi-band
+    blending (enblend / direct composite remain as fallbacks).
     """
+    timer = timer or StageTimer()
+    if pipeline_stats is None:
+        pipeline_stats = {}
     pto_gen = resolve_hugin_tool("pto_gen")
     cpfind = resolve_hugin_tool("cpfind")
     cpclean = resolve_hugin_tool("cpclean")
@@ -2168,30 +2979,52 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Matching features across frames...", 28)
 
-    # 2. Match control points on adjacent frames only (--multirow). --celeste (sky/cloud removal
-    # for outdoor panoramas) is intentionally omitted: on indoor captures it misclassifies plain
-    # painted ceilings as sky and discards them, starving cpfind of the control points needed to
-    # anchor the ceiling-adjacent upper ring to the horizon ring, which lets that ring's yaw drift
-    # and leaves enblend an overlap too thin/inconsistent to blend ("degenerate image/mask geometry").
-    run_cli(
-        [
-            cpfind,
-            "--multirow",
-            "--ransaciter=2000",
-            "--ransacdist=35",
-            "--sieve1size=150",
-            "-o",
-            "project.pto",
-            "project.pto",
-        ],
-        cwd=job_dir,
-    )
+    # 2a. Deep keypoint matching: SuperPoint + LightGlue, MAGSAC-verified, written as `c` lines.
+    run_cpfind = True
+    with timer.stage("deep_matching"):
+        try:
+            lg_stats = inject_lightglue_control_points(
+                pto_path,
+                [job_dir / name for name in image_filenames],
+                frame_priors,
+                estimated_hfovs,
+                timer=timer,
+            )
+            pipeline_stats["matching"] = {"engine": "superpoint+lightglue", **lg_stats}
+            run_cpfind = bool(lg_stats["weakly_linked_frames"]) or lg_stats["control_points"] == 0
+            if run_cpfind:
+                pipeline_stats["matching"]["cpfind_topup"] = True
+        except Exception as exc:
+            logger.warning("LightGlue matching unavailable (%s); using cpfind only.", exc)
+            pipeline_stats["matching"] = {"engine": "cpfind", "lightglue_error": str(exc)}
 
-    # 3. Prune outlier control points on close indoor walls right after cpfind
-    run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
+    # 2b. cpfind on adjacent frames (--multirow): full fallback when LightGlue is unavailable, or a
+    # top-up when some frames are weakly linked. --celeste (sky/cloud removal for outdoor
+    # panoramas) is intentionally omitted: on indoor captures it misclassifies plain painted
+    # ceilings as sky and discards them, starving the upper ring of control points.
+    if run_cpfind:
+        with timer.stage("cpfind"):
+            run_cli(
+                [
+                    cpfind,
+                    "--multirow",
+                    "--ransaciter=2000",
+                    "--ransacdist=35",
+                    "--sieve1size=150",
+                    "-o",
+                    "project.pto",
+                    "project.pto",
+                ],
+                cwd=job_dir,
+            )
+
+    # 3. Prune outlier control points on close indoor walls
+    with timer.stage("cpclean"):
+        run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
 
     if callable(on_stage_update):
         on_stage_update("Optimizing 360° sphere alignment...", 40)
+    t_optimise = time.perf_counter()
 
     # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
     # without unconstrained lens shift optimization
@@ -2297,8 +3130,11 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Remapping spherical projections...", 52)
 
+    timer.stages_ms["optimise_and_project"] = int(round((time.perf_counter() - t_optimise) * 1000))
+
     # 8. Remap images to multi-layer TIFFs via Hugin nona
-    run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
+    with timer.stage("nona_remap"):
+        run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
 
     remapped_tifs = sorted(Path(p) for p in glob.glob(str(job_dir / "remapped*.tif")))
     if not remapped_tifs:
@@ -2355,13 +3191,34 @@ def stitch_with_hugin(
         enblend_tifs = list(remapped_tifs)
     remapped_names = [p.name for p in enblend_tifs]
 
+    # 9a. Primary: OpenCV graph-cut seam routing + multi-band Laplacian blending
+    blend_stage_t0 = time.perf_counter()
+    seam_blended = False
+    try:
+        canvas_rgba, blend_stats = blend_remapped_with_seams(
+            enblend_tifs,
+            canvas_w=eff_canvas_w,
+            canvas_h=eff_canvas_h,
+            is_full_360=is_full_360,
+        )
+        Image.fromarray(canvas_rgba, mode="RGBA").save(str(stitched_tif), format="TIFF")
+        pipeline_stats["blending"] = blend_stats
+        seam_blended = True
+    except Exception as exc:
+        logger.warning("OpenCV seam/multi-band blending failed (%s); falling back to enblend.", exc)
+        pipeline_stats["blending"] = {"blender": "enblend", "opencv_error": str(exc)}
+
     wrap_flags = ["-w"] if is_full_360 else []
-    enblend_attempts = [
-        [enblend, "--fine-mask", "--optimize", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, "--primary-seam-generator=nft", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-    ]
-    last_enblend_err: Exception | None = None
+    enblend_attempts = (
+        []
+        if seam_blended
+        else [
+            [enblend, "--fine-mask", "--optimize", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+            [enblend, "--primary-seam-generator=nft", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+            [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        ]
+    )
+    last_enblend_err: Exception | None = None if seam_blended else RuntimeError("enblend not attempted")
     for attempt_idx, enblend_cmd in enumerate(enblend_attempts):
         try:
             stitched_tif.unlink(missing_ok=True)
@@ -2391,24 +3248,28 @@ def stitch_with_hugin(
             is_full_360=is_full_360,
         )
         Image.fromarray(composited, mode="RGBA").save(str(stitched_tif), format="TIFF")
+        pipeline_stats["blending"]["blender"] = "direct_alpha_composite"
+    timer.stages_ms["seam_blending"] = int(round((time.perf_counter() - blend_stage_t0) * 1000))
 
     for tif_file in remapped_tifs:
         tif_file.unlink(missing_ok=True)
 
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
-        raise RuntimeError("enblend did not produce a valid stitched TIFF.")
+        raise RuntimeError("Blending did not produce a valid stitched TIFF.")
 
     if callable(on_stage_update):
-        on_stage_update("AI scanning & repairing seam distortions...", 72)
+        on_stage_update("AI healing uncovered gaps...", 72)
 
-    # Pass seam_defect_mask=None so LaMa inpaints the artifact mask detect_stitch_artifacts found
-    # (voids, seam tears, smudges) without an additional hand-picked seam band.
-    _, _, ai_healing_stats = inpaint_tiny_pinholes(
-        stitched_tif,
-        output_path,
-        seam_defect_mask=None,
-        is_full_360=is_full_360,
-    )
+    # LaMa (+ Telea for oversized regions) strictly on genuine uncovered voids (alpha < 16): seams
+    # are already routed and blended, so heuristic seam-ridge repainting is disabled.
+    with timer.stage("void_healing"):
+        _, _, ai_healing_stats = inpaint_tiny_pinholes(
+            stitched_tif,
+            output_path,
+            seam_defect_mask=None,
+            is_full_360=is_full_360,
+            voids_only=True,
+        )
     stitched_tif.unlink(missing_ok=True)
 
     if not output_path.is_file() or output_path.stat().st_size == 0:
@@ -2517,6 +3378,10 @@ def health():
             "object_segmentation_ready": _importlib_available("ultralytics"),
             "lama_seam_healing_ready": _importlib_available("simple_lama_inpainting"),
             **ai_status,
+            "pipeline_version": "v2-lightglue-multiband",
+            "lightglue_local": _importlib_available("lightglue"),
+            "gpu_worker": GPU_KIND if _GPU_WORKER is not None else None,
+            "default_resolution": OUTPUT_RESOLUTION_PRESETS[DEFAULT_OUTPUT_RESOLUTION],
         }
     )
 
@@ -2574,8 +3439,35 @@ def _run_stitch_job(
     output_filename: str,
     output_path: Path,
     ai_quality: str = "4k",
+    resolution: str | None = None,
 ) -> None:
+    timer = StageTimer()
+    pipeline_stats: dict[str, Any] = {}
     try:
+        _update_stitch_job(
+            job_id,
+            status="stitching",
+            progress=12,
+            stage_label="Checking frame sharpness & overlap...",
+        )
+
+        # 0. Frame quality & duplicate pre-filter
+        with timer.stage("prefilter"):
+            try:
+                kept, prefilter_report = prefilter_frames(saved_paths, estimated_hfovs, frame_priors)
+            except Exception as exc:
+                logger.warning("Job %s pre-filter skipped (%s).", job_id, exc)
+                kept, prefilter_report = list(range(len(saved_paths))), {"error": str(exc)}
+        pipeline_stats["prefilter"] = prefilter_report
+        if len(kept) < len(saved_paths):
+            for idx, path in enumerate(saved_paths):
+                if idx not in kept:
+                    path.unlink(missing_ok=True)
+            saved_names = [saved_names[i] for i in kept]
+            saved_paths = [saved_paths[i] for i in kept]
+            estimated_hfovs = [estimated_hfovs[i] for i in kept]
+            frame_priors = [frame_priors[i] for i in kept]
+
         _update_stitch_job(
             job_id,
             status="stitching",
@@ -2599,6 +3491,8 @@ def _run_stitch_job(
                     progress=pct,
                     stage_label=lbl,
                 ),
+                timer=timer,
+                pipeline_stats=pipeline_stats,
             )
         except Exception as exc:
             hugin_error = str(exc)
@@ -2612,7 +3506,10 @@ def _run_stitch_job(
                 progress=45,
                 stage_label="Aligning floor & furniture edges...",
             )
-            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(saved_paths, output_path)
+            with timer.stage("opencv_fallback_stitch"):
+                width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(
+                    saved_paths, output_path
+                )
 
         width, height, haov, vaov = pad_equirectangular_canvas(
             output_path,
@@ -2621,19 +3518,31 @@ def _run_stitch_job(
             vaov=vaov,
         )
 
+        res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
         _update_stitch_job(
             job_id,
             status="enhancing",
             progress=80,
-            stage_label="Enhancing 4K resolution..." if ai_quality != "2k" else "Enhancing 2K resolution...",
+            stage_label="Enhancing 4K resolution..." if res_key == "4k" else "Enhancing 2.5K resolution...",
         )
-        width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
-            output_path,
-            is_full_360=is_full_360,
-            width=width,
-            height=height,
-            ai_quality=ai_quality,
-        )
+        with timer.stage("super_resolution"):
+            width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
+                output_path,
+                is_full_360=is_full_360,
+                width=width,
+                height=height,
+                ai_quality=ai_quality,
+                resolution=res_key,
+                timer=timer,
+            )
+
+        with timer.stage("gpano_xmp"):
+            try:
+                gpano = inject_gpano_xmp(output_path, width, height, haov, vaov, is_full_360)
+                pipeline_stats["gpano_xmp"] = gpano
+            except Exception as exc:
+                logger.warning("Job %s GPano XMP injection failed (%s).", job_id, exc)
+                pipeline_stats["gpano_xmp"] = {"error": str(exc)}
 
         _update_stitch_job(
             job_id,
@@ -2668,9 +3577,17 @@ def _run_stitch_job(
             "ai_quality": ai_quality,
             "ai_healing": ai_healing_summary,
             **ai_meta,
+            "pipeline_version": "v2-lightglue-multiband",
+            "pipeline": pipeline_stats,
         }
         if hugin_error:
             result_payload["fallback_reason"] = hugin_error
+        result_payload["telemetry"] = {
+            "stages_ms": dict(timer.stages_ms),
+            "total_ms": timer.total_ms(),
+            "cost": estimate_job_cost(timer),
+        }
+        logger.info("Job %s telemetry: %s", job_id, json.dumps(result_payload["telemetry"]))
 
         done_ts = time.time()
         _commit_modal_storage()
@@ -2746,6 +3663,9 @@ def stitch():
         raw_poses = request.form.get("poses") or request.form.get("angles")
         frame_priors = parse_poses_form_priors(raw_poses, original_names, raw_names)
         ai_quality = "2k" if (request.form.get("ai_quality") or "").strip().lower() == "2k" else "4k"
+        # Explicit `resolution` wins, then an explicit legacy `ai_quality`; default is 2.5K.
+        raw_resolution = request.form.get("resolution") or request.form.get("ai_quality")
+        resolution = normalize_output_resolution(raw_resolution)
 
         initial_label = "Preparing cloud studio..."
         now = time.time()
@@ -2777,6 +3697,7 @@ def stitch():
                 output_filename,
                 output_path,
                 ai_quality,
+                resolution,
             ),
             daemon=True,
         )
@@ -2987,6 +3908,13 @@ def session_start_stitch(session_id: str):
         or ""
     )
     ai_quality = "2k" if str(raw_quality).strip().lower() == "2k" else "4k"
+    raw_resolution = (
+        payload.get("resolution")
+        or request.form.get("resolution")
+        or session_meta.get("resolution")
+        or raw_quality
+    )
+    resolution = normalize_output_resolution(raw_resolution)
     stitch_mode = (
         payload.get("stitch_mode")
         or request.form.get("stitch_mode")
@@ -3088,6 +4016,7 @@ def session_start_stitch(session_id: str):
                 output_filename,
                 output_path,
                 ai_quality,
+                resolution,
             ),
             daemon=True,
         )
