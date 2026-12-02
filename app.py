@@ -43,7 +43,9 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
-MAX_INPUT_EDGE_PX = 2048
+# Long-edge cap for uploaded frames. 2560 keeps the app's 1600px (2.5K) / 1920px (4K) wide
+# portrait uploads (2133 / 2560 tall) at full detail instead of re-downscaling them to 2048.
+MAX_INPUT_EDGE_PX = int(os.environ.get("BORING360_MAX_INPUT_EDGE_PX", "2560"))
 MAX_OUTPUT_CANVAS_WIDTH = 2048
 FINAL_JPEG_QUALITY = 95
 
@@ -642,6 +644,9 @@ def apply_post_stitch_enhancement(
         out_h = max(32, int(round(out_h * ratio)))
         result_bgr = cv2.resize(result_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
     ai_meta["output_resolution"] = res_key
+    # The super-resolution output is sharpened before its final downscale to the target width,
+    # which softens it again; finish with a subtle luminance-only unsharp at the final size.
+    result_bgr = _final_luma_unsharp(result_bgr)
 
     rgb = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
     Image.fromarray(rgb).save(
@@ -653,6 +658,15 @@ def apply_post_stitch_enhancement(
     )
 
     return out_w, out_h, ai_enhanced, ai_meta
+
+
+def _final_luma_unsharp(bgr: np.ndarray, sigma: float = 0.9, amount: float = 0.18) -> np.ndarray:
+    """Subtle luminance-only unsharp mask (no chroma fringing) applied at the final output size."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan = lab[:, :, 0]
+    blur = cv2.GaussianBlur(l_chan, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    lab[:, :, 0] = cv2.addWeighted(l_chan, 1.0 + amount, blur, -amount, 0)
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
 _PTO_FLOAT_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
@@ -2214,6 +2228,9 @@ HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
 # 2.5K renders natively on CPU (no GPU super-resolution). Set to "0" to use RealESRGAN for 2.5K.
 NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
 SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
+# Width the graph-cut seam finder works at. 0 = full canvas resolution (2560 for 2.5K, 2048 for
+# the 4K pre-upscale canvas), so seams are routed around ring lights / monitor edges at the
+# resolution they're rendered at; the old 1280px shortcut let seams cut through thin objects.
 SEAM_WORK_WIDTH = int(os.environ.get("BORING360_SEAM_WORK_WIDTH", "1280"))
 # Below this pitch the floor is owned by one frame at a time (no slicing of feet/chair base).
 # Set to -90 to disable.
@@ -3039,8 +3056,8 @@ def blend_remapped_with_seams(
             }
             del owner, rank_of
 
-    # 3. Seam finding at reduced scale
-    s = min(1.0, seam_work_width / float(canvas_w))
+    # 3. Seam finding (at full canvas resolution when seam_work_width <= 0)
+    s = 1.0 if seam_work_width <= 0 else min(1.0, seam_work_width / float(canvas_w))
     small_imgs, small_masks, small_corners = [], [], []
     for _, bgr, mask, x, y in pieces:
         h, w = mask.shape
@@ -3239,6 +3256,7 @@ def stitch_with_hugin(
     canvas_cap_w: int = MAX_OUTPUT_CANVAS_WIDTH,
     native_canvas: bool = False,
     seam_cost: str = "color",
+    seam_work_width: int | None = None,
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
@@ -3553,7 +3571,7 @@ def stitch_with_hugin(
             canvas_h=eff_canvas_h,
             is_full_360=is_full_360,
             seam_cost=seam_cost,
-            seam_work_width=SEAM_WORK_WIDTH,
+            seam_work_width=SEAM_WORK_WIDTH if seam_work_width is None else seam_work_width,
         )
         Image.fromarray(canvas_rgba, mode="RGBA").save(str(stitched_tif), format="TIFF")
         pipeline_stats["blending"] = blend_stats
@@ -3878,6 +3896,7 @@ def _run_stitch_job(
                 canvas_cap_w=canvas_cap_w,
                 native_canvas=native_output,
                 seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
+                seam_work_width=options.get("seam_work_width"),
             )
         except Exception as exc:
             hugin_error = str(exc)
@@ -4208,6 +4227,12 @@ def session_upload_frame(session_id: str):
     try:
         file_storage.save(str(raw_path))
         hfov = prepare_input_image(raw_path, tmp_norm_path)
+        # The app re-encodes frames (EXIF stripped), so the EXIF estimate falls back to the 1x
+        # main-camera baseline. Frames shot on another lens (0.5x ultra-wide) send their real
+        # horizontal FOV; Hugin keeps FOV locked, so it must be right up front.
+        client_hfov = _parse_optional_float(request.form.get("hfov"))
+        if client_hfov is not None and 35.0 <= client_hfov <= 130.0:
+            hfov = client_hfov
         os.replace(tmp_norm_path, final_norm_path)
 
         frame_meta = {
@@ -4446,6 +4471,14 @@ def replay_job(source_job_id: str):
     options: dict[str, Any] = {"replay_of": source_job_id}
     if body.get("seam_cost") in {"color", "color_grad"}:
         options["seam_cost"] = body["seam_cost"]
+    if "seam_work_width" in body:
+        try:
+            sww = int(body["seam_work_width"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "seam_work_width must be an integer (0 = full resolution)."}), 400
+        if sww != 0 and not 320 <= sww <= 8192:
+            return jsonify({"error": "seam_work_width must be 0 or between 320 and 8192."}), 400
+        options["seam_work_width"] = sww
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = UPLOAD_ROOT / job_id

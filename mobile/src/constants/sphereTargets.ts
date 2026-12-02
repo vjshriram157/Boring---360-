@@ -1,4 +1,4 @@
-import type { SphereRow, SphereTarget } from '../types';
+import type { CaptureLens, SphereRow, SphereTarget } from '../types';
 
 /**
  * 34-target portrait-FOV spherical grid, defined column-first (10 vertical yaw columns, 36°
@@ -124,3 +124,102 @@ export const GUIDED_CAPTURE_SEQUENCE: SphereTarget[] = (() => {
   ordered.push(findTarget('zenith', 1));
   return ordered;
 })();
+
+/**
+ * 16-target layout for the 0.5x ultra-wide lens (~85-95 deg portrait HFOV, ~105-115 deg VFOV),
+ * roughly half the shots and half the seams of the 1x grid:
+ * - Horizon ring: 6 targets at   0 deg pitch (60 deg yaw steps)
+ * - Upper ring:   4 targets at +50 deg pitch (90 deg steps; its top edge also covers the zenith)
+ * - Lower ring:   4 targets at -50 deg pitch (90 deg steps, offset 45 deg from the upper ring)
+ * - Nadir:        2 targets at -78 deg pitch (0/180 deg) so the floor under the photographer is
+ *                 owned by a near-vertical shot (server nadir ownership) instead of grazing views.
+ * IDs carry a `w` prefix so they never collide with 1x targets.
+ */
+const WIDE_TARGETS: SphereTarget[] = (() => {
+  const targets: SphereTarget[] = [];
+  let index = 0;
+  for (let i = 0; i < 4; i++) {
+    targets.push({ id: `wu-${i}`, label: `WU${i + 1}`, row: 'upper', yawDeg: i * 90, pitchDeg: 50, index: index++ });
+  }
+  for (let i = 0; i < 6; i++) {
+    targets.push({ id: `wh-${i}`, label: `WH${i + 1}`, row: 'horizon', yawDeg: i * 60, pitchDeg: 0, index: index++ });
+  }
+  for (let i = 0; i < 4; i++) {
+    targets.push({ id: `wl-${i}`, label: `WL${i + 1}`, row: 'lower', yawDeg: 45 + i * 90, pitchDeg: -50, index: index++ });
+  }
+  for (let i = 0; i < 2; i++) {
+    targets.push({ id: `wn-${i}`, label: `WN${i + 1}`, row: 'nadir', yawDeg: i * 180, pitchDeg: -78, index: index++ });
+  }
+  return targets;
+})();
+
+function wide(id: string): SphereTarget {
+  const t = WIDE_TARGETS.find((x) => x.id === id);
+  if (!t) throw new Error(`Missing wide target ${id}`);
+  return t;
+}
+
+/** Horizon ring first (easiest to lock), then the upper ring, lower ring and the two floor shots. */
+const WIDE_SEQUENCE: SphereTarget[] = [
+  ...[0, 1, 2, 3, 4, 5].map((i) => wide(`wh-${i}`)),
+  ...[3, 2, 1, 0].map((i) => wide(`wu-${i}`)),
+  ...[0, 1, 2, 3].map((i) => wide(`wl-${i}`)),
+  wide('wn-0'),
+  wide('wn-1'),
+];
+
+export interface SphereLayout {
+  lens: CaptureLens;
+  targets: SphereTarget[];
+  rowGroups: Array<{ row: SphereRow; targets: SphereTarget[] }>;
+  horizonIds: string[];
+  sequence: SphereTarget[];
+  /** Field of view of the live preview, used to project targets onto the screen. */
+  previewHfovDeg: number;
+  previewVfovDeg: number;
+}
+
+function groupRows(targets: SphereTarget[]): SphereLayout['rowGroups'] {
+  return (['zenith', 'upper', 'horizon', 'lower', 'nadir'] as SphereRow[])
+    .map((row) => ({ row, targets: targets.filter((t) => t.row === row) }))
+    .filter((g) => g.targets.length > 0);
+}
+
+export const SPHERE_LAYOUTS: Record<CaptureLens, SphereLayout> = {
+  '1x': {
+    lens: '1x',
+    targets: SPHERE_TARGETS,
+    rowGroups: SPHERE_ROW_GROUPS,
+    horizonIds: HORIZON_TARGET_IDS,
+    sequence: GUIDED_CAPTURE_SEQUENCE,
+    previewHfovDeg: 50,
+    previewVfovDeg: 66,
+  },
+  '0.5x': {
+    lens: '0.5x',
+    targets: WIDE_TARGETS,
+    rowGroups: groupRows(WIDE_TARGETS),
+    horizonIds: WIDE_TARGETS.filter((t) => t.row === 'horizon').map((t) => t.id),
+    sequence: WIDE_SEQUENCE,
+    // ~2x the tangent span of the 1x preview (50 x 66 deg)
+    previewHfovDeg: 86,
+    previewVfovDeg: 105,
+  },
+};
+
+/** Every target of every layout (labels for the frame tray, etc.). */
+export const ALL_SPHERE_TARGETS: SphereTarget[] = [...SPHERE_TARGETS, ...WIDE_TARGETS];
+
+/**
+ * Horizontal FOV to send the server for a 0.5x frame: from EXIF `FocalLengthIn35mmFilm` when the
+ * camera reports it (portrait frame: horizontal span = 36mm * 3/4), else a typical ultra-wide value.
+ */
+export function ultraWideHfovFromExif(exif: Record<string, unknown> | undefined | null, isPortrait = true): number {
+  const raw = exif?.FocalLengthIn35mmFilm ?? exif?.FocalLenIn35mmFilm;
+  const f35 = typeof raw === 'number' ? raw : typeof raw === 'string' ? parseFloat(raw) : NaN;
+  if (Number.isFinite(f35) && f35 >= 8 && f35 <= 24) {
+    const span = isPortrait ? 27 : 36;
+    return (2 * Math.atan(span / (2 * f35)) * 180) / Math.PI;
+  }
+  return 90;
+}

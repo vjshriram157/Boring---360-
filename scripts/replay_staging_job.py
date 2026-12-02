@@ -19,8 +19,11 @@ def main() -> None:
     ap.add_argument("job_id")
     ap.add_argument("--seam-cost", choices=["color", "color_grad"])
     ap.add_argument("--resolution", choices=["2.5k", "4k"])
+    ap.add_argument("--seam-work-width", type=int, help="0 = full canvas resolution")
     args = ap.parse_args()
     body = {k: v for k, v in {"seam_cost": args.seam_cost, "resolution": args.resolution}.items() if v}
+    if args.seam_work_width is not None:
+        body["seam_work_width"] = args.seam_work_width
     req = urllib.request.Request(
         f"{STAGING_URL}/replay/{args.job_id}",
         data=json.dumps(body).encode(),

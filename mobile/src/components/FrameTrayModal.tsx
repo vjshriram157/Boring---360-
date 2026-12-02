@@ -3,7 +3,7 @@ import { Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'rea
 import { Ionicons } from '@expo/vector-icons';
 import { colors, monoFont, radii } from '../theme';
 import type { PanoramaHistoryItem, SelectedFrame } from '../types';
-import { SPHERE_TARGETS } from '../utils/sphereMath';
+import { ALL_SPHERE_TARGETS as SPHERE_TARGETS } from '../constants/sphereTargets';
 
 interface FrameTrayModalProps {
   visible: boolean;

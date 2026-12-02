@@ -8,8 +8,10 @@ const AI_QUALITY_STORAGE_KEY = '@boring360/ai_quality';
 const SERVER_URL_STORAGE_KEY = '@boring360/server_url';
 
 const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp', '.bmp']);
-const UPLOAD_MAX_WIDTH = 1600;
-const UPLOAD_JPEG_COMPRESS = 0.85;
+// Pre-upload frame width per output preset: 2.5K ('2k') -> 1600px, 4K -> 1920px. The server keeps
+// up to a 2560px long edge, so portrait frames arrive at full detail (no second downscale).
+const UPLOAD_WIDTH_BY_QUALITY: Record<AiQualityPreset, number> = { '2k': 1600, '4k': 1920 };
+const UPLOAD_JPEG_COMPRESS = 0.88;
 const SESSION_START_TIMEOUT_MS = 35000;
 const FRAME_UPLOAD_TIMEOUT_MS = 60000;
 const SESSION_STITCH_TIMEOUT_MS = 45000;
@@ -306,11 +308,13 @@ function buildUploadFilePart(frame: SelectedFrame, verifiedUri: string, index: n
   };
 }
 
-/** Downscale and compress each frame to <= 1600px JPEG (`quality=0.85`) before upload. */
+/** Downscale each frame to <= 1600px (2.5K) / 1920px (4K) wide JPEG at `compress=0.88` before upload. */
 async function prepareOptimizedUploadPart(
   frame: SelectedFrame,
-  index: number
+  index: number,
+  aiQuality: AiQualityPreset
 ): Promise<{ uri: string; name: string; type: string; isTemp: boolean }> {
+  const UPLOAD_MAX_WIDTH = UPLOAD_WIDTH_BY_QUALITY[aiQuality] ?? 1600;
   const verifiedUri = assertReadableFrameUri(frame.uri, index);
   const basePart = buildUploadFilePart(frame, verifiedUri, index);
   const jpgName = basePart.name.replace(/\.[^.]+$/, '') + '.jpg';
@@ -872,6 +876,10 @@ export function stitchPanorama(
               formData.append('target_id', frame.angles.targetId);
             }
           }
+          // Re-encoded frames lose EXIF, so the server can't infer FOV for a non-default lens.
+          if (frame.hfovDeg && frame.hfovDeg > 0) {
+            formData.append('hfov', frame.hfovDeg.toFixed(2));
+          }
 
           await xhrMultipartPost(
             `${base}/session/${encodeURIComponent(sessionId)}/frame`,
@@ -1036,7 +1044,7 @@ export function stitchPanorama(
         callbacks.onUploadProgress?.(0.02, `Optimizing ${total} frames...`);
         for (let i = 0; i < frames.length; i++) {
           if (cancelled) throw new UploadRequestError('Stitching request cancelled.', false);
-          const optimized = await prepareOptimizedUploadPart(frames[i], i);
+          const optimized = await prepareOptimizedUploadPart(frames[i], i, aiQuality);
           if (optimized.isTemp) {
             tempUris.push(optimized.uri);
           }
