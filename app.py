@@ -26,6 +26,7 @@ from ai_enhancer import (
     MAX_FINAL_OUTPUT_WIDTH,
     RealESRGANEnhancer,
 )
+from ai_enhancer import _apply_luminance_detail_and_clahe as apply_luminance_detail_pass
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_ROOT = Path(os.environ.get("BORING360_STORAGE_ROOT", str(BASE_DIR)))
@@ -554,6 +555,7 @@ def apply_post_stitch_enhancement(
     ai_quality: str = "4k",
     resolution: str | None = None,
     timer: "StageTimer | None" = None,
+    native_output: bool = False,
 ) -> tuple[int, int, bool, dict[str, object]]:
     """
     Run FP16 RealESRGAN_x2plus enhancement on the stitched panorama and save as 4:4:4 chroma JPEG
@@ -570,6 +572,34 @@ def apply_post_stitch_enhancement(
     quality_mode = "4k" if res_key == "4k" else "2k"
     ai_enhanced = False
     ai_meta: dict[str, object] = {}
+
+    if native_output:
+        # 2.5K CPU path: the canvas was already rendered at the target size by nona, so only a
+        # luminance-only CLAHE + unsharp detail pass runs (no GPU call, no upscaling).
+        t0 = time.perf_counter()
+        result_bgr = bgr
+        h0, w0 = result_bgr.shape[:2]
+        if is_full_360 and (w0, h0) != (target_w, target_h):
+            interp = cv2.INTER_AREA if w0 > target_w else cv2.INTER_LANCZOS4
+            result_bgr = cv2.resize(result_bgr, (target_w, target_h), interpolation=interp)
+        elif not is_full_360 and w0 > target_w:
+            result_bgr = cv2.resize(
+                result_bgr, (target_w, max(32, int(round(h0 * target_w / w0)))), interpolation=cv2.INTER_AREA
+            )
+        result_bgr = apply_luminance_detail_pass(result_bgr)
+        ai_meta = {
+            "ai_quality": quality_mode,
+            "ai_model": "native-2.5k+luma-detail",
+            "ai_backend": "cpu",
+            "ai_duration_ms": int(round((time.perf_counter() - t0) * 1000)),
+        }
+        out_h, out_w = result_bgr.shape[:2]
+        ai_meta["output_resolution"] = res_key
+        rgb = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb).save(
+            str(output_path), format="JPEG", quality=FINAL_JPEG_QUALITY, subsampling=0, optimize=True
+        )
+        return out_w, out_h, False, ai_meta
 
     try:
         if _GPU_WORKER is not None:
@@ -2181,6 +2211,8 @@ MODAL_GPU_USD_PER_SEC = {
 }
 USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
 HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
+# 2.5K renders natively on CPU (no GPU super-resolution). Set to "0" to use RealESRGAN for 2.5K.
+NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
 GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "2"))
 STITCH_SCALEDOWN_SEC = float(os.environ.get("BORING360_STITCH_SCALEDOWN_SEC", "0"))
 COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
@@ -2981,6 +3013,8 @@ def stitch_with_hugin(
     on_stage_update: Any = None,
     timer: StageTimer | None = None,
     pipeline_stats: dict[str, Any] | None = None,
+    canvas_cap_w: int = MAX_OUTPUT_CANVAS_WIDTH,
+    native_canvas: bool = False,
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
@@ -3186,12 +3220,19 @@ def stitch_with_hugin(
 
     canvas_w = int(pto_meta["width"] or 0)
     canvas_h = int(pto_meta["height"] or 0)
-    if canvas_w > MAX_OUTPUT_CANVAS_WIDTH and canvas_h > 0:
-        scaled_h = max(64, int(round(canvas_h * (MAX_OUTPUT_CANVAS_WIDTH / canvas_w))))
+    # Full spheres rendered for native output (2.5K) get exactly that canvas, even when Hugin's
+    # AUTO size is smaller, so no later resampling stage is needed. Otherwise cap the width.
+    force_native = native_canvas and is_full_360 and canvas_h > 0 and canvas_w != canvas_cap_w
+    if (canvas_w > canvas_cap_w and canvas_h > 0) or force_native:
+        scaled_h = (
+            canvas_cap_w // 2
+            if is_full_360
+            else max(64, int(round(canvas_h * (canvas_cap_w / canvas_w))))
+        )
         run_cli(
             [
                 pano_modify,
-                f"--canvas={MAX_OUTPUT_CANVAS_WIDTH}x{scaled_h}",
+                f"--canvas={canvas_cap_w}x{scaled_h}",
                 *([] if is_full_360 else ["--crop=AUTO"]),
                 "--output=project.pto",
                 "project.pto",
@@ -3199,8 +3240,9 @@ def stitch_with_hugin(
             cwd=job_dir,
         )
         pto_meta = parse_pto_panorama_line(pto_path)
-        canvas_w = int(pto_meta["width"] or MAX_OUTPUT_CANVAS_WIDTH)
+        canvas_w = int(pto_meta["width"] or canvas_cap_w)
         canvas_h = int(pto_meta["height"] or scaled_h)
+    pipeline_stats["canvas"] = {"width": canvas_w, "height": canvas_h, "native_output": bool(native_canvas)}
 
     if callable(on_stage_update):
         on_stage_update("Remapping spherical projections...", 52)
@@ -3568,6 +3610,12 @@ def _run_stitch_job(
 
         engine = "hugin"
         hugin_error = None
+        res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
+        # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
+        # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
+        # canvas + FP16 RealESRGAN x2 on the GPU worker.
+        native_output = res_key != "4k" and NATIVE_2K_OUTPUT
+        canvas_cap_w = OUTPUT_RESOLUTION_PRESETS[res_key][0] if native_output else MAX_OUTPUT_CANVAS_WIDTH
 
         try:
             width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
@@ -3584,6 +3632,8 @@ def _run_stitch_job(
                 ),
                 timer=timer,
                 pipeline_stats=pipeline_stats,
+                canvas_cap_w=canvas_cap_w,
+                native_canvas=native_output,
             )
         except Exception as exc:
             hugin_error = str(exc)
@@ -3609,14 +3659,13 @@ def _run_stitch_job(
             vaov=vaov,
         )
 
-        res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
         _update_stitch_job(
             job_id,
             status="enhancing",
             progress=80,
             stage_label="Enhancing 4K resolution..." if res_key == "4k" else "Enhancing 2.5K resolution...",
         )
-        with timer.stage("super_resolution"):
+        with timer.stage("super_resolution" if not native_output else "detail_pass"):
             width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
                 output_path,
                 is_full_360=is_full_360,
@@ -3625,6 +3674,7 @@ def _run_stitch_job(
                 ai_quality=ai_quality,
                 resolution=res_key,
                 timer=timer,
+                native_output=native_output and engine == "hugin",
             )
 
         with timer.stage("gpano_xmp"):

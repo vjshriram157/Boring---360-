@@ -34,9 +34,10 @@ STITCH_CPU_CORES = 4.0
 STITCH_MEMORY_MB = 8192
 GPU_CPU_CORES = 2.0
 GPU_MEMORY_MB = 8192
-# Snapshot restores make cold starts a few seconds, so idle keep-alive costs more than it saves
-# at sparse traffic: release containers almost immediately (2s is Modal's minimum).
-GPU_SCALEDOWN_SEC = 2
+# GPU: 15s keep-alive. A 2s window forced a fresh snapshot restore for every call, and some
+# restores stalled ~2 min on staging. 2.5K jobs make only one GPU call (matching) anyway.
+GPU_SCALEDOWN_SEC = 15
+# Stitch worker: CPU snapshot restores were consistently fast, so release it almost immediately.
 STITCH_SCALEDOWN_SEC = 2
 
 app = modal.App(APP_NAME)
