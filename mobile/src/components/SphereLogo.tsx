@@ -1,33 +1,22 @@
 import React from 'react';
-import Svg, { Circle, Ellipse, G, Line } from 'react-native-svg';
+import Svg, { Circle, Rect } from 'react-native-svg';
 import { colors } from '../theme';
 
 interface SphereLogoProps {
   size?: number;
+  /** Color shown through the cut-out of the "b" glyph. Defaults to the app canvas. */
+  cutoutColor?: string;
 }
 
-/** Geometric equirectangular sphere and precision aperture mark. */
-export function SphereLogo({ size = 64 }: SphereLogoProps) {
+/** Boring360 brand mark: lime "b" glyph cut from a solid ring. */
+export function SphereLogo({ size = 64, cutoutColor = colors.canvas }: SphereLogoProps) {
   return (
     <Svg width={size} height={size} viewBox="0 0 64 64" fill="none">
-      {/* Outer machined bezel */}
-      <Circle cx="32" cy="32" r="29" stroke={colors.borderStrong} strokeWidth="1.25" />
-      <Circle cx="32" cy="32" r="23" stroke={colors.textPrimary} strokeWidth="1.4" />
-
-      {/* Equirectangular projection meridians & equator */}
-      <Ellipse cx="32" cy="32" rx="11.5" ry="23" stroke={colors.textPrimary} strokeOpacity="0.58" strokeWidth="1.15" />
-      <Ellipse cx="32" cy="32" rx="23" ry="8.5" stroke={colors.textPrimary} strokeOpacity="0.58" strokeWidth="1.15" />
-
-      {/* Precision cardinal reticle ticks */}
-      <G stroke={colors.accent} strokeWidth="1.5" strokeLinecap="round">
-        <Line x1="32" y1="3" x2="32" y2="7.5" />
-        <Line x1="32" y1="56.5" x2="32" y2="61" />
-        <Line x1="3" y1="32" x2="7.5" y2="32" />
-        <Line x1="56.5" y1="32" x2="61" y2="32" />
-      </G>
-
-      {/* Center optical node */}
-      <Circle cx="32" cy="32" r="3.4" fill={colors.accent} />
+      <Circle cx="32" cy="32" r="30" fill={colors.accent} />
+      <Rect x="17" y="14" width="17" height="36" rx="8" fill={cutoutColor} />
+      <Circle cx="35.5" cy="33" r="12.5" fill={cutoutColor} />
+      <Rect x="26.5" y="26" width="4.5" height="11" rx="2.25" fill={colors.accent} />
+      <Rect x="35" y="26" width="4.5" height="11" rx="2.25" fill={colors.accent} />
     </Svg>
   );
 }

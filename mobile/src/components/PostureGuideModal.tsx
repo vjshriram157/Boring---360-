@@ -83,7 +83,7 @@ function SlideIllustration({ index }: { index: number }) {
         <Circle cx={85} cy={32} r={12} fill="none" stroke={ink} strokeWidth={2.2} />
         <Path d="M 65 86 L 68 56 C 69 49 101 49 102 56 L 105 86" fill="none" stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
         {/* Phone centered close to chest */}
-        <Rect x={76} y={58} width={18} height={28} rx={3} fill="rgba(250, 204, 21, 0.18)" stroke={accent} strokeWidth={2.2} />
+        <Rect x={76} y={58} width={18} height={28} rx={3} fill="rgba(160, 234, 61, 0.18)" stroke={accent} strokeWidth={2.2} />
         <Circle cx={85} cy={66} r={2.5} fill={accent} />
         <Line x1={85} y1={16} x2={85} y2={114} stroke={accent} strokeWidth={1.2} strokeDasharray="3 4" />
       </Svg>
@@ -125,7 +125,7 @@ function SlideIllustration({ index }: { index: number }) {
       <Line x1={54} y1={56} x2={108} y2={62} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
       <Rect x={105} y={60} width={16} height={6} rx={2} fill={accent} />
       <Line x1={113} y1={68} x2={113} y2={102} stroke={accent} strokeWidth={1.8} strokeDasharray="3 3" />
-      <Circle cx={113} cy={108} r={6} fill="rgba(250, 204, 21, 0.25)" stroke={accent} strokeWidth={2} />
+      <Circle cx={113} cy={108} r={6} fill="rgba(160, 234, 61, 0.25)" stroke={accent} strokeWidth={2} />
       <Circle cx={113} cy={108} r={2.2} fill={accent} />
     </Svg>
   );
@@ -249,14 +249,14 @@ export function PostureGuideModal({ visible, onDismiss }: PostureGuideModalProps
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(6, 7, 9, 0.88)',
+    backgroundColor: colors.overlay,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 20,
   },
   card: {
     borderRadius: radii.lg,
-    backgroundColor: '#0C0E12',
+    backgroundColor: colors.panel,
     borderWidth: 1,
     borderColor: colors.okBorder,
     overflow: 'hidden',

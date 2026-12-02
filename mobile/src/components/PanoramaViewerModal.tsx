@@ -94,7 +94,7 @@ function buildViewerHtml(
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #060709;
+      background: #0A1F15;
       touch-action: none;
       -webkit-user-select: none;
       user-select: none;

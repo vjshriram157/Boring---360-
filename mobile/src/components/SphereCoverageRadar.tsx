@@ -61,7 +61,7 @@ export function SphereCoverageRadar({
           <Line x1={4} y1={CY} x2={SIZE - 4} y2={CY} stroke="rgba(255,255,255,0.06)" strokeWidth={1} />
 
           {/* Live camera FOV cone */}
-          <Path d={wedgePath} fill="rgba(250, 204, 21, 0.22)" />
+          <Path d={wedgePath} fill="rgba(160, 234, 61, 0.22)" />
 
           {/* 34 Spherical anchor dots (2 zenith +72°, 10 upper +35°, 10 horizon 0°, 10 lower -35°, 2 nadir -72°) */}
           {SPHERE_TARGETS.map((t) => {

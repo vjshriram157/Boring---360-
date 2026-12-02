@@ -10,7 +10,7 @@
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#08090C",
+    "backgroundColor": "#21422F",
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
@@ -24,8 +24,9 @@
       "package": "com.vijayshriram.boring360",
       "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
-        "backgroundColor": "#08090C",
-        "foregroundImage": "./assets/adaptive-icon.png"
+        "backgroundColor": "#21422F",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false
     },
@@ -73,9 +74,9 @@
         "expo-splash-screen",
         {
           "image": "./assets/splash-icon.png",
-          "imageWidth": 140,
+          "imageWidth": 160,
           "resizeMode": "contain",
-          "backgroundColor": "#08090C"
+          "backgroundColor": "#21422F"
         }
       ],
       "expo-web-browser",
@@ -83,7 +84,7 @@
       [
         "expo-notifications",
         {
-          "color": "#FACC15",
+          "color": "#A0EA3D",
           "defaultChannel": "boring360-stitch"
         }
       ]

@@ -213,7 +213,7 @@ export function HomeScreen({
         {savedPanoramas.length === 0 ? (
           <View style={styles.emptyCard}>
             <View style={styles.emptyIconRing}>
-              <Ionicons name="planet-outline" size={32} color="#FACC15" />
+              <Ionicons name="planet-outline" size={32} color="#A0EA3D" />
             </View>
             <Text style={styles.emptyTitle}>No saved panoramas yet</Text>
             <Text style={styles.emptyBody}>
@@ -229,7 +229,7 @@ export function HomeScreen({
                 isStitching && styles.disabled,
               ]}
             >
-              <Ionicons name="aperture-outline" size={18} color="#09090B" />
+              <Ionicons name="aperture-outline" size={18} color="#0A1F15" />
               <Text style={styles.emptyCaptureBtnText}>Start 46-Frame Capture</Text>
             </Pressable>
           </View>
@@ -250,7 +250,7 @@ export function HomeScreen({
                   />
                   <View style={styles.thumbTopBadges}>
                     <View style={styles.thumbBadgeDark}>
-                      <Ionicons name="globe-outline" size={12} color="#FACC15" />
+                      <Ionicons name="globe-outline" size={12} color="#A0EA3D" />
                       <Text style={styles.thumbBadgeText}>360°</Text>
                     </View>
                     <View style={styles.thumbBadgeDark}>
@@ -287,7 +287,7 @@ export function HomeScreen({
                   </View>
                   <View style={styles.openPill}>
                     <Text style={styles.openPillText}>View 360°</Text>
-                    <Ionicons name="chevron-forward" size={14} color="#09090B" />
+                    <Ionicons name="chevron-forward" size={14} color="#0A1F15" />
                   </View>
                 </View>
               </Pressable>
@@ -308,7 +308,7 @@ export function HomeScreen({
           ]}
           accessibilityLabel="Capture new 360 panorama"
         >
-          <Ionicons name="add" size={20} color="#09090B" />
+          <Ionicons name="add" size={20} color="#0A1F15" />
           <Text style={styles.captureFabText}>Capture 360°</Text>
         </Pressable>
 
@@ -364,7 +364,7 @@ export function HomeScreen({
               }}
               style={({ pressed }) => [styles.menuItem, pressed && styles.menuItemPressed]}
             >
-              <Ionicons name="sparkles-outline" size={20} color="#FACC15" />
+              <Ionicons name="sparkles-outline" size={20} color="#A0EA3D" />
               <View style={styles.menuTextCol}>
                 <Text style={styles.menuItemTitle}>Output Clarity</Text>
                 <Text style={styles.menuItemSub}>
@@ -382,7 +382,7 @@ export function HomeScreen({
               }}
               style={({ pressed }) => [styles.menuItem, pressed && styles.menuItemPressed]}
             >
-              <Ionicons name="cloud-outline" size={20} color="#FACC15" />
+              <Ionicons name="cloud-outline" size={20} color="#A0EA3D" />
               <View style={styles.menuTextCol}>
                 <Text style={styles.menuItemTitle}>Studio Server URL</Text>
                 <Text style={styles.menuItemSub} numberOfLines={1}>
@@ -633,14 +633,14 @@ const styles = StyleSheet.create({
     height: 24,
     paddingHorizontal: 8,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(250, 204, 21, 0.14)',
+    backgroundColor: 'rgba(160, 234, 61, 0.14)',
     borderWidth: 1,
-    borderColor: 'rgba(250, 204, 21, 0.35)',
+    borderColor: 'rgba(160, 234, 61, 0.35)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   countPillText: {
-    color: '#FACC15',
+    color: '#A0EA3D',
     fontFamily: monoFont,
     fontSize: 12,
     fontWeight: '700',
@@ -664,9 +664,9 @@ const styles = StyleSheet.create({
     width: 68,
     height: 68,
     borderRadius: 34,
-    backgroundColor: 'rgba(250, 204, 21, 0.10)',
+    backgroundColor: 'rgba(160, 234, 61, 0.10)',
     borderWidth: 1,
-    borderColor: 'rgba(250, 204, 21, 0.32)',
+    borderColor: 'rgba(160, 234, 61, 0.32)',
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 4,
@@ -692,13 +692,13 @@ const styles = StyleSheet.create({
     height: 44,
     paddingHorizontal: 20,
     borderRadius: radii.pill,
-    backgroundColor: '#FACC15',
+    backgroundColor: '#A0EA3D',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
   emptyCaptureBtnText: {
-    color: '#09090B',
+    color: '#0A1F15',
     fontSize: 14,
     fontWeight: '800',
   },
@@ -716,7 +716,7 @@ const styles = StyleSheet.create({
     position: 'relative',
     width: '100%',
     aspectRatio: 2,
-    backgroundColor: '#121216',
+    backgroundColor: colors.canvas,
   },
   galleryThumb: {
     width: '100%',
@@ -790,10 +790,10 @@ const styles = StyleSheet.create({
     height: 32,
     paddingHorizontal: 12,
     borderRadius: radii.pill,
-    backgroundColor: '#FACC15',
+    backgroundColor: '#A0EA3D',
   },
   openPillText: {
-    color: '#09090B',
+    color: '#0A1F15',
     fontSize: 12.5,
     fontWeight: '800',
   },
@@ -815,14 +815,14 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 50,
     borderRadius: radii.pill,
-    backgroundColor: '#FACC15',
+    backgroundColor: '#A0EA3D',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
   },
   captureFabText: {
-    color: '#09090B',
+    color: '#0A1F15',
     fontSize: 15,
     fontWeight: '800',
     letterSpacing: -0.2,
@@ -939,9 +939,9 @@ const styles = StyleSheet.create({
   },
   primaryCard: {
     borderRadius: radii.lg,
-    backgroundColor: '#141417',
+    backgroundColor: '#11291C',
     borderWidth: 1.5,
-    borderColor: 'rgba(250, 204, 21, 0.45)',
+    borderColor: 'rgba(160, 234, 61, 0.45)',
     padding: 20,
     gap: 12,
   },
@@ -966,9 +966,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   primaryIconWrap: {
-    backgroundColor: 'rgba(250, 204, 21, 0.14)',
+    backgroundColor: 'rgba(160, 234, 61, 0.14)',
     borderWidth: 1,
-    borderColor: 'rgba(250, 204, 21, 0.40)',
+    borderColor: 'rgba(160, 234, 61, 0.40)',
   },
   secondaryIconWrap: {
     backgroundColor: colors.elevated,
@@ -979,10 +979,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(250, 204, 21, 0.14)',
+    backgroundColor: 'rgba(160, 234, 61, 0.14)',
   },
   guidedBadgeText: {
-    color: '#FEF08A',
+    color: '#F2B705',
     fontFamily: monoFont,
     fontSize: 10,
     fontWeight: '700',
@@ -1020,7 +1020,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     height: 44,
     borderRadius: radii.pill,
-    backgroundColor: '#FACC15',
+    backgroundColor: '#A0EA3D',
   },
   cardFooter: {
     flexDirection: 'row',
@@ -1029,10 +1029,10 @@ const styles = StyleSheet.create({
     marginTop: 4,
     paddingTop: 12,
     borderTopWidth: 1,
-    borderTopColor: '#27272A',
+    borderTopColor: '#1E3F28',
   },
   primaryCtaText: {
-    color: '#09090B',
+    color: '#0A1F15',
     fontSize: 14.5,
     fontWeight: '800',
   },
@@ -1179,7 +1179,7 @@ const styles = StyleSheet.create({
     borderColor: colors.borderSubtle,
   },
   qualityOptionSelected: {
-    backgroundColor: 'rgba(250, 204, 21, 0.12)',
+    backgroundColor: 'rgba(160, 234, 61, 0.12)',
     borderColor: colors.okBorder,
   },
   qualityOptionText: {

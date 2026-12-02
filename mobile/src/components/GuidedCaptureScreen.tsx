@@ -1288,9 +1288,9 @@ function GuidedCaptureScreenInner({
               color={reticleColor}
               trackColor={
                 isAlignedOnTarget
-                  ? 'rgba(250, 204, 21, 0.35)'
+                  ? 'rgba(160, 234, 61, 0.35)'
                   : isApproachingTarget
-                    ? 'rgba(254, 240, 138, 0.42)'
+                    ? 'rgba(242, 183, 5, 0.42)'
                     : 'rgba(250, 250, 250, 0.40)'
               }
             />
@@ -1678,18 +1678,18 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 2.5,
     borderColor: colors.accent,
-    backgroundColor: 'rgba(250, 204, 21, 0.16)',
+    backgroundColor: 'rgba(160, 234, 61, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
   },
   targetDotApproachingInner: {
     borderWidth: 3.5,
-    backgroundColor: 'rgba(254, 240, 138, 0.24)',
+    backgroundColor: 'rgba(242, 183, 5, 0.24)',
   },
   targetDotLockedInner: {
     borderWidth: 3.5,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(250, 204, 21, 0.30)',
+    backgroundColor: 'rgba(160, 234, 61, 0.30)',
   },
   targetDotCaptured: {
     width: 24,
@@ -2181,24 +2181,24 @@ const styles = StyleSheet.create({
   targetFrameBoxTilted: {
     borderWidth: 2,
     borderColor: colors.warn,
-    backgroundColor: 'rgba(254, 240, 138, 0.14)',
+    backgroundColor: 'rgba(242, 183, 5, 0.14)',
   },
   targetFrameBoxAligned: {
     borderWidth: 2,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(250, 204, 21, 0.18)',
+    backgroundColor: 'rgba(160, 234, 61, 0.18)',
   },
   targetFrameBoxHolding: {
     borderWidth: 2.5,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(250, 204, 21, 0.34)',
+    backgroundColor: 'rgba(160, 234, 61, 0.34)',
   },
   edgeOverlapStrip: {
     position: 'absolute',
     top: 0,
     bottom: 0,
     width: 10,
-    backgroundColor: 'rgba(250, 204, 21, 0.45)',
+    backgroundColor: 'rgba(160, 234, 61, 0.45)',
   },
   edgeOverlapLeft: {
     left: 0,
@@ -2250,7 +2250,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(250, 204, 21, 0.94)',
+    backgroundColor: 'rgba(160, 234, 61, 0.94)',
   },
   holdBadgeText: {
     color: colors.accentInk,
