@@ -898,7 +898,11 @@ export function PanoramaViewerModal({
             <View style={styles.badge}>
               <View style={[styles.badgeDot, { backgroundColor: isHugin ? colors.ok : colors.warn }]} />
               <Text style={styles.badgeText}>
-                {item.ai_quality === '2k' ? '2K 360°' : '4K 360°'}
+                {item.ai_quality !== '2k'
+                  ? '4K 360°'
+                  : item.width && item.width < 2560
+                    ? '2K 360°'
+                    : '2.5K 360°'}
               </Text>
             </View>
 

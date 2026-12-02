@@ -65,6 +65,7 @@ STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
 STITCH_JOB_TTL_SEC = 3600
 STITCH_RETRIEVED_GRACE_SEC = 900
+STITCH_JOB_STALE_SEC = float(os.environ.get("BORING360_JOB_STALE_SEC", "960"))
 
 _MODAL_JOBS_DICT: Any = None
 _MODAL_STORAGE_VOLUME: Any = None
@@ -2148,6 +2149,8 @@ MODAL_GPU_USD_PER_SEC = {
     "L4": float(os.environ.get("MODAL_L4_USD_PER_SEC", "0.000222")),
 }
 USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
+HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
+GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "15"))
 COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
 WEB_CPU_CORES = float(os.environ.get("BORING360_WEB_CPU_CORES", "8"))
 WEB_MEM_GIB = float(os.environ.get("BORING360_WEB_MEM_GIB", "8"))
@@ -2165,6 +2168,28 @@ def configure_gpu_worker(worker: Any) -> None:
     _GPU_WORKER = worker
 
 
+# Optional durable job launcher (set by modal_app_staging). When set, stitch jobs are handed to
+# a separately spawned Modal function call instead of an in-process daemon thread, so a web
+# container scale-down or redeploy can no longer kill an in-flight stitch. Job state already
+# lives in the shared modal.Dict and frames/outputs on the shared modal.Volume.
+_JOB_LAUNCHER: Any = None
+
+
+def configure_job_launcher(launcher: Any) -> None:
+    global _JOB_LAUNCHER
+    _JOB_LAUNCHER = launcher
+
+
+def _launch_stitch_job(args: tuple[Any, ...]) -> str:
+    """Start `_run_stitch_job(*args)` durably when configured, else on a daemon thread."""
+    if _JOB_LAUNCHER is not None:
+        _commit_modal_storage()  # frames must be visible to the worker container
+        _JOB_LAUNCHER(*args)
+        return "spawned"
+    threading.Thread(target=_run_stitch_job, args=args, daemon=True).start()
+    return "thread"
+
+
 def normalize_output_resolution(raw: Any) -> str:
     value = str(raw or "").strip().lower().replace("×", "x")
     if value in {"4k", "4096", "4096x2048", "uhd"}:
@@ -2179,12 +2204,14 @@ class StageTimer:
         self.start = time.perf_counter()
         self.stages_ms: dict[str, int] = {}
         self.gpu_seconds = 0.0
+        self.gpu_calls = 0
 
     def stage(self, name: str) -> "_StageCtx":
         return _StageCtx(self, name)
 
     def add_gpu_seconds(self, seconds: float) -> None:
         self.gpu_seconds += max(0.0, float(seconds))
+        self.gpu_calls += 1
 
     def total_ms(self) -> int:
         return int(round((time.perf_counter() - self.start) * 1000))
@@ -2207,28 +2234,35 @@ class _StageCtx:
 
 def estimate_job_cost(timer: StageTimer) -> dict[str, Any]:
     """
-    Estimate per-sphere Modal spend: the CPU web container is billed for the whole job wall time,
-    the GPU worker for the seconds its remote calls took (round-trip, including any cold start).
-    Idle keep-warm time between jobs is not attributed to a single sphere.
+    Estimate per-sphere Modal spend: the CPU stitch container is billed for the whole job wall
+    time, the GPU worker for the seconds its remote calls took (round-trip, including any cold
+    start). `worst_case` additionally charges the GPU's idle keep-alive tail (scaledown window)
+    after every call, i.e. the cost when no other job shares that warm GPU container.
     """
     wall_s = timer.total_ms() / 1000.0
     cpu_usd = wall_s * (WEB_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + WEB_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC)
     gpu_rate = MODAL_GPU_USD_PER_SEC.get(GPU_KIND.upper(), MODAL_GPU_USD_PER_SEC["T4"])
-    gpu_usd = timer.gpu_seconds * (
-        gpu_rate + GPU_WORKER_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + GPU_WORKER_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
-    )
+    gpu_rate_total = gpu_rate + GPU_WORKER_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + GPU_WORKER_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
+    gpu_usd = timer.gpu_seconds * gpu_rate_total
+    idle_s = GPU_SCALEDOWN_SEC * timer.gpu_calls if _GPU_WORKER is not None else 0.0
+    idle_usd = idle_s * gpu_rate_total
     total_usd = cpu_usd + gpu_usd
     total_inr = total_usd * USD_TO_INR
+    worst_inr = (total_usd + idle_usd) * USD_TO_INR
     return {
         "wall_seconds": round(wall_s, 2),
         "gpu_seconds": round(timer.gpu_seconds, 2),
+        "gpu_calls": timer.gpu_calls,
         "gpu_kind": GPU_KIND if _GPU_WORKER is not None else "none (in-process)",
         "cpu_usd": round(cpu_usd, 5),
         "gpu_usd": round(gpu_usd, 5),
         "total_usd": round(total_usd, 5),
         "total_inr": round(total_inr, 3),
+        "gpu_idle_tail_seconds_max": round(idle_s, 1),
+        "worst_case_inr": round(worst_inr, 3),
         "budget_inr": COST_BUDGET_INR,
         "within_budget": total_inr <= COST_BUDGET_INR,
+        "within_budget_worst_case": worst_inr <= COST_BUDGET_INR,
         "usd_to_inr": USD_TO_INR,
     }
 
@@ -3026,9 +3060,14 @@ def stitch_with_hugin(
         on_stage_update("Optimizing 360° sphere alignment...", 40)
     t_optimise = time.perf_counter()
 
-    # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
-    # without unconstrained lens shift optimization
-    run_cli([autooptimiser, "-a", "-m", "-l", "-s", "-o", "project.pto", "project.pto"], cwd=job_dir)
+    # 4. Auto-align geometry, horizon (-l), and size (-s) without unconstrained lens shift
+    # optimization. Hugin's photometric pass (-m) samples pixels from every image and was ~85% of
+    # this stage's CPU time (25-30s per sphere on Modal); v2 exposure/white balance is instead
+    # matched by the blender's per-channel gain normalization. Opt back in with
+    # BORING360_HUGIN_PHOTOMETRIC=1 (e.g. for captures with very large exposure swings).
+    ao_flags = ["-a", "-m", "-l", "-s"] if HUGIN_PHOTOMETRIC else ["-a", "-l", "-s"]
+    run_cli([autooptimiser, "-q", *ao_flags, "-o", "project.pto", "project.pto"], cwd=job_dir)
+    pipeline_stats["hugin_photometric"] = HUGIN_PHOTOMETRIC
     if valid_priors:
         _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
 
@@ -3142,15 +3181,16 @@ def stitch_with_hugin(
 
     eff_canvas_w = canvas_w if canvas_w > 0 else MAX_OUTPUT_CANVAS_WIDTH
     eff_canvas_h = canvas_h if canvas_h > 0 else max(64, eff_canvas_w // 2)
-    try:
-        apply_exclusive_object_ownership_masks(
-            remapped_tifs,
-            canvas_w=eff_canvas_w,
-            canvas_h=eff_canvas_h,
-            is_full_360=is_full_360,
-        )
-    except Exception as exc:
-        logger.warning("Object-ownership masking skipped: %s", exc)
+    with timer.stage("object_ownership"):
+        try:
+            apply_exclusive_object_ownership_masks(
+                remapped_tifs,
+                canvas_w=eff_canvas_w,
+                canvas_h=eff_canvas_h,
+                is_full_360=is_full_360,
+            )
+        except Exception as exc:
+            logger.warning("Object-ownership masking skipped: %s", exc)
 
     # Optical-flow rubber-sheet warping is intentionally disabled: dense 2D pixel warping bends
     # straight door frames, walls, and architectural lines into wavy curves on low-texture indoor
@@ -3444,6 +3484,21 @@ def _run_stitch_job(
     timer = StageTimer()
     pipeline_stats: dict[str, Any] = {}
     try:
+        # Durable workers may be retried after a crash: never redo a finished job, and only use
+        # frames still on disk (pruned frames from an earlier attempt are already deleted).
+        existing = _load_job_snapshot(job_id) or {}
+        if existing.get("status") == "completed":
+            logger.info("Job %s already completed; skipping duplicate run.", job_id)
+            return
+        present = [i for i, p in enumerate(saved_paths) if Path(p).is_file()]
+        if len(present) < len(saved_paths):
+            saved_names = [saved_names[i] for i in present]
+            saved_paths = [saved_paths[i] for i in present]
+            estimated_hfovs = [estimated_hfovs[i] for i in present]
+            frame_priors = [frame_priors[i] for i in present]
+        if len(saved_paths) < 2:
+            raise RuntimeError("Fewer than 2 uploaded frames are available for this job.")
+
         _update_stitch_job(
             job_id,
             status="stitching",
@@ -3685,9 +3740,8 @@ def stitch():
         )
         _commit_modal_storage()
 
-        worker = threading.Thread(
-            target=_run_stitch_job,
-            args=(
+        _launch_stitch_job(
+            (
                 job_id,
                 job_dir,
                 saved_names,
@@ -3698,10 +3752,8 @@ def stitch():
                 output_path,
                 ai_quality,
                 resolution,
-            ),
-            daemon=True,
+            )
         )
-        worker.start()
 
         return (
             jsonify(
@@ -4004,9 +4056,8 @@ def session_start_stitch(session_id: str):
         )
         _commit_modal_storage()
 
-        worker = threading.Thread(
-            target=_run_stitch_job,
-            args=(
+        _launch_stitch_job(
+            (
                 job_id,
                 job_dir,
                 saved_names,
@@ -4017,10 +4068,8 @@ def session_start_stitch(session_id: str):
                 output_path,
                 ai_quality,
                 resolution,
-            ),
-            daemon=True,
+            )
         )
-        worker.start()
 
         return (
             jsonify(
@@ -4062,6 +4111,21 @@ def stitch_status(job_id: str):
 
     if job is None:
         return jsonify({"error": "Stitch job not found or expired.", "job_id": job_id}), 404
+
+    # A job that stopped reporting progress (its worker died and exhausted retries) must not
+    # spin forever on the client: report it as failed once it is clearly stale.
+    if job.get("status") in {"queued", "stitching", "enhancing"}:
+        last = float(job.get("updated_at") or job.get("created_at") or now)
+        if now - last > STITCH_JOB_STALE_SEC:
+            _update_stitch_job(
+                job_id,
+                status="failed",
+                progress=100,
+                stage_label="Stitching failed",
+                error="Stitching worker stopped responding; please retry.",
+                expires_at=now + STITCH_JOB_TTL_SEC,
+            )
+            job = _load_job_snapshot(job_id) or job
 
     snapshot = dict(job)
     # Keep completed/failed metadata retained for at least STITCH_RETRIEVED_GRACE_SEC after polling

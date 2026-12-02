@@ -4,9 +4,16 @@ Boring360 v2 STAGING deployment (`boring360-v2-test`).
 Kept separate from the production `modal_app.py` (`boring360`): its own app name, volume and job
 dict, so staging traffic never touches production data.
 
-Architecture (cost): the Flask web container runs Hugin / OpenCV on CPU, and only the two
-GPU-heavy steps (SuperPoint+LightGlue matching, FP16 RealESRGAN) are sent to a small T4 worker
-class, so the GPU is billed for seconds per sphere rather than the whole job.
+Architecture:
+  * `web`          - light Flask container: uploads, session frames, status/result polling.
+                     It never runs a stitch itself; it spawns one durable `StitchWorker.run` call
+                     per job, so a web scale-down or redeploy can't kill an in-flight stitch.
+  * `StitchWorker` - CPU container that runs the Hugin/OpenCV pipeline. Memory-snapshotted with
+                     LaMa + YOLO already loaded; retried once if the container dies.
+  * `GpuWorker`    - T4 container for SuperPoint+LightGlue and FP16 RealESRGAN only, so the GPU is
+                     billed for seconds per sphere. Memory-snapshotted with all three models loaded
+                     on CPU (moved to CUDA on restore) and a 15s scaledown window.
+Job state lives in a shared modal.Dict, frames/outputs on a shared modal.Volume.
 
 Deploy:  modal deploy modal_app_staging.py
 """
@@ -19,12 +26,15 @@ import modal
 
 APP_NAME = "boring360-v2-test"
 GPU_KIND = os.environ.get("BORING360_GPU_KIND", "T4")
+LIGHTGLUE_COMMIT = "5a650c444718caffc2669dc0094cde908f42dd73"  # pinned for reproducible builds
 ROOT_DIR = Path(__file__).resolve().parent
 MODAL_STORAGE_ROOT = "/data/boring360"
-WEB_CPU_CORES = 4.0
-WEB_MEMORY_MB = 8192
+
+STITCH_CPU_CORES = 4.0
+STITCH_MEMORY_MB = 8192
 GPU_CPU_CORES = 2.0
 GPU_MEMORY_MB = 8192
+GPU_SCALEDOWN_SEC = 15
 
 app = modal.App(APP_NAME)
 
@@ -56,7 +66,7 @@ image = (
     )
     .run_commands(
         "pip install --no-deps simple-lama-inpainting fire",
-        "pip install --no-deps git+https://github.com/cvg/LightGlue.git",
+        f"pip install --no-deps git+https://github.com/cvg/LightGlue.git@{LIGHTGLUE_COMMIT}",
         "mkdir -p /app/weights /app/weights/torch /app/uploads /app/outputs",
         (
             "python -c \"import urllib.request; "
@@ -70,7 +80,21 @@ image = (
         "TORCH_HOME=/app/weights/torch python -c \"from lightglue import SuperPoint, LightGlue; "
         "SuperPoint(max_num_keypoints=2048); LightGlue(features='superpoint')\"",
     )
-    .env({"TORCH_HOME": "/app/weights/torch", "YOLO_CONFIG_DIR": "/tmp/Ultralytics"})
+    .env(
+        {
+            "TORCH_HOME": "/app/weights/torch",
+            "YOLO_CONFIG_DIR": "/tmp/Ultralytics",
+            "BORING360_LAZY_AI": "1",
+            "BORING360_GPU_KIND": GPU_KIND,
+            "BORING360_GPU_SCALEDOWN_SEC": str(GPU_SCALEDOWN_SEC),
+            # Cost telemetry describes the container that runs the stitch (StitchWorker)
+            "BORING360_WEB_CPU_CORES": str(STITCH_CPU_CORES),
+            "BORING360_WEB_MEM_GIB": str(STITCH_MEMORY_MB / 1024),
+            "BORING360_GPU_CPU_CORES": str(GPU_CPU_CORES),
+            "BORING360_GPU_MEM_GIB": str(GPU_MEMORY_MB / 1024),
+            "AI_ENHANCE_TIMEOUT_SEC": "120",
+        }
+    )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
     .add_local_file(ROOT_DIR / "ai_enhancer.py", "/app/ai_enhancer.py")
     .add_local_file(ROOT_DIR / "deep_matcher.py", "/app/deep_matcher.py")
@@ -78,26 +102,45 @@ image = (
 )
 
 
+def _use_shared_storage_env() -> None:
+    os.environ["BORING360_STORAGE_ROOT"] = MODAL_STORAGE_ROOT
+    os.environ["BORING360_OUTPUT_DIR"] = f"{MODAL_STORAGE_ROOT}/outputs"
+    os.environ["BORING360_UPLOAD_DIR"] = f"{MODAL_STORAGE_ROOT}/uploads"
+    os.environ["BORING360_SESSION_DIR"] = f"{MODAL_STORAGE_ROOT}/sessions"
+    if "/app" not in sys.path:
+        sys.path.insert(0, "/app")
+
+
 @app.cls(
     image=image,
     gpu=GPU_KIND,
     cpu=GPU_CPU_CORES,
     memory=GPU_MEMORY_MB,
-    scaledown_window=60,
+    scaledown_window=GPU_SCALEDOWN_SEC,
     timeout=300,
+    enable_memory_snapshot=True,
 )
 class GpuWorker:
-    @modal.enter()
-    def load(self) -> None:
+    @modal.enter(snap=True)
+    def load_weights(self) -> None:
+        # Snapshot phase: no GPU attached yet, so load every model onto CPU memory once.
         if "/app" not in sys.path:
             sys.path.insert(0, "/app")
         import ai_enhancer
         import deep_matcher
 
-        deep_matcher.load_models()
+        deep_matcher.load_models(device="cpu")
         self.enhancer = ai_enhancer.RealESRGANEnhancer(Path("/app"))
-        if not self.enhancer.initialize():
-            raise RuntimeError("RealESRGAN failed to initialize on the GPU worker.")
+        if not self.enhancer.load_cpu():
+            raise RuntimeError("RealESRGAN weights failed to load.")
+
+    @modal.enter(snap=False)
+    def to_gpu(self) -> None:
+        import deep_matcher
+
+        deep_matcher.move_models("cuda")
+        if not self.enhancer.move_to_cuda():
+            raise RuntimeError("RealESRGAN could not be moved to CUDA.")
 
     @modal.method()
     def match_frames(self, images: list[bytes], pairs: list[tuple[int, int]]) -> dict:
@@ -129,10 +172,48 @@ class GpuWorker:
         return buf.tobytes(), meta
 
 
+@app.cls(
+    image=image,
+    cpu=STITCH_CPU_CORES,
+    memory=STITCH_MEMORY_MB,
+    timeout=900,
+    scaledown_window=30,
+    retries=modal.Retries(max_retries=1, initial_delay=2.0),
+    volumes={MODAL_STORAGE_ROOT: outputs_volume},
+    enable_memory_snapshot=True,
+)
+class StitchWorker:
+    @modal.enter(snap=True)
+    def preload(self) -> None:
+        # Snapshot phase: import the pipeline and load LaMa + YOLO into CPU memory once. Storage
+        # paths stay on local disk here; the shared volume is wired up after restore.
+        if "/app" not in sys.path:
+            sys.path.insert(0, "/app")
+        import app as app_module
+
+        app_module._get_lama_model()
+        app_module._get_yolo_seg_model()
+        self.app_module = app_module
+
+    @modal.enter(snap=False)
+    def connect(self) -> None:
+        _use_shared_storage_env()
+        self.app_module.configure_modal_persistence(jobs_dict=jobs_dict, storage_volume=outputs_volume)
+        self.app_module.configure_gpu_worker(GpuWorker())
+
+    @modal.method()
+    def run(self, job_args: list) -> None:
+        self.app_module._reload_modal_storage()  # see frames the web container just committed
+        try:
+            self.app_module._run_stitch_job(*job_args)
+        finally:
+            self.app_module._commit_modal_storage()
+
+
 @app.function(
     image=image,
-    cpu=WEB_CPU_CORES,
-    memory=WEB_MEMORY_MB,
+    cpu=2.0,
+    memory=4096,
     scaledown_window=120,
     timeout=900,
     volumes={MODAL_STORAGE_ROOT: outputs_volume},
@@ -140,20 +221,7 @@ class GpuWorker:
 @modal.concurrent(max_inputs=32)
 @modal.wsgi_app()
 def web():
-    os.environ["BORING360_STORAGE_ROOT"] = MODAL_STORAGE_ROOT
-    os.environ["BORING360_OUTPUT_DIR"] = f"{MODAL_STORAGE_ROOT}/outputs"
-    os.environ["BORING360_UPLOAD_DIR"] = f"{MODAL_STORAGE_ROOT}/uploads"
-    os.environ["BORING360_SESSION_DIR"] = f"{MODAL_STORAGE_ROOT}/sessions"
-    os.environ["BORING360_LAZY_AI"] = "1"
-    os.environ["BORING360_GPU_KIND"] = GPU_KIND
-    os.environ["BORING360_WEB_CPU_CORES"] = str(WEB_CPU_CORES)
-    os.environ["BORING360_WEB_MEM_GIB"] = str(WEB_MEMORY_MB / 1024)
-    os.environ["BORING360_GPU_CPU_CORES"] = str(GPU_CPU_CORES)
-    os.environ["BORING360_GPU_MEM_GIB"] = str(GPU_MEMORY_MB / 1024)
-    os.environ["AI_ENHANCE_TIMEOUT_SEC"] = "120"
-
-    if "/app" not in sys.path:
-        sys.path.insert(0, "/app")
+    _use_shared_storage_env()
 
     import app as app_module
 
@@ -161,5 +229,6 @@ def web():
         jobs_dict=jobs_dict,
         storage_volume=outputs_volume,
     )
-    app_module.configure_gpu_worker(GpuWorker())
+    app_module.configure_gpu_worker(GpuWorker())  # reported by /health; stitches run in StitchWorker
+    app_module.configure_job_launcher(lambda *args: StitchWorker().run.spawn(list(args)))
     return app_module.app

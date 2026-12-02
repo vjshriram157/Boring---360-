@@ -125,7 +125,7 @@ export function HomeScreen({
             <View>
               <Text style={styles.brandName}>Boring360</Text>
               <Text style={styles.brandTag}>
-                {aiQuality === '4k' ? '4K Studio · Saved 360° Gallery' : '2K Studio · Saved 360° Gallery'}
+                {aiQuality === '4k' ? '4K Studio · Saved 360° Gallery' : '2.5K Studio · Saved 360° Gallery'}
               </Text>
             </View>
           </View>
@@ -255,7 +255,11 @@ export function HomeScreen({
                     </View>
                     <View style={styles.thumbBadgeDark}>
                       <Text style={styles.thumbBadgeText}>
-                        {item.aiQuality === '2k' ? '2K' : '4K'}
+                        {item.aiQuality !== '2k'
+                          ? '4K'
+                          : item.width && item.width < 2560
+                            ? '2K'
+                            : '2.5K'}
                         {item.isEnhanced ? ' · AI' : ''}
                       </Text>
                     </View>
@@ -368,7 +372,7 @@ export function HomeScreen({
               <View style={styles.menuTextCol}>
                 <Text style={styles.menuItemTitle}>Output Clarity</Text>
                 <Text style={styles.menuItemSub}>
-                  {aiQuality === '4k' ? '4K Ultra Clarity' : '2K Standard Clarity'}
+                  {aiQuality === '4k' ? '4K Ultra Clarity' : '2.5K Standard Clarity'}
                 </Text>
               </View>
             </Pressable>
@@ -452,6 +456,30 @@ export function HomeScreen({
 
             <Pressable
               onPress={() => {
+                onChangeAiQuality('2k');
+                setQualityModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.qualityOption,
+                aiQuality === '2k' && styles.qualityOptionSelected,
+                pressed && styles.cardPressed,
+              ]}
+            >
+              <View style={styles.qualityOptionText}>
+                <Text style={styles.qualityOptionTitle}>2.5K Standard Clarity · Default</Text>
+                <Text style={styles.qualityOptionSub}>
+                  2560×1280 (2.5K) crisp resolution · Faster processing & lighter file size
+                </Text>
+              </View>
+              <Ionicons
+                name={aiQuality === '2k' ? 'checkmark-circle' : 'ellipse-outline'}
+                size={22}
+                color={aiQuality === '2k' ? colors.ok : colors.textMuted}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
                 onChangeAiQuality('4k');
                 setQualityModalOpen(false);
               }}
@@ -471,30 +499,6 @@ export function HomeScreen({
                 name={aiQuality === '4k' ? 'checkmark-circle' : 'ellipse-outline'}
                 size={22}
                 color={aiQuality === '4k' ? colors.ok : colors.textMuted}
-              />
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                onChangeAiQuality('2k');
-                setQualityModalOpen(false);
-              }}
-              style={({ pressed }) => [
-                styles.qualityOption,
-                aiQuality === '2k' && styles.qualityOptionSelected,
-                pressed && styles.cardPressed,
-              ]}
-            >
-              <View style={styles.qualityOptionText}>
-                <Text style={styles.qualityOptionTitle}>2K Standard Clarity</Text>
-                <Text style={styles.qualityOptionSub}>
-                  2048×1024 crisp resolution · Faster processing & lighter file size
-                </Text>
-              </View>
-              <Ionicons
-                name={aiQuality === '2k' ? 'checkmark-circle' : 'ellipse-outline'}
-                size={22}
-                color={aiQuality === '2k' ? colors.ok : colors.textMuted}
               />
             </Pressable>
           </View>

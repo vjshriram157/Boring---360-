@@ -61,7 +61,7 @@ function deriveConsumerStage(
   const serverPct = Math.max(8, Math.min(100, Math.round(progress.serverProgress ?? 18)));
   if (progress.phase === 'enhancing' || serverPct >= 70) {
     return {
-      title: aiQuality === '2k' ? 'Enhancing 2K detail...' : 'Enhancing 4K detail...',
+      title: aiQuality === '2k' ? 'Enhancing 2.5K detail...' : 'Enhancing 4K detail...',
       subtitle: 'Refining crisp indoor edges & balanced lighting',
       pct: serverPct,
     };
@@ -188,7 +188,7 @@ export function StitchingScreen({
         <View style={styles.qualityPill}>
           <View style={styles.yellowDot} />
           <Text style={styles.qualityText}>
-            {aiQuality === '2k' ? '2K STANDARD CLARITY' : '4K ULTRA CLARITY'}
+            {aiQuality === '2k' ? '2.5K STANDARD CLARITY' : '4K ULTRA CLARITY'}
           </Text>
         </View>
         <Text style={styles.timerText}>{formatElapsed(stitchProgress.elapsedSeconds)}</Text>

@@ -115,7 +115,7 @@ function StudioRoot() {
 
   const [activeScreen, setActiveScreen] = useState<'home' | 'camera'>('home');
   const [postureModalMode, setPostureModalMode] = useState<'enter-camera' | 'tips' | null>(null);
-  const [aiQuality, setAiQuality] = useState<AiQualityPreset>('4k');
+  const [aiQuality, setAiQuality] = useState<AiQualityPreset>('2k');
   const [serverUrl, setServerUrl] = useState<string>(DEFAULT_SERVER_URL);
   const [serverModalOpen, setServerModalOpen] = useState(false);
 

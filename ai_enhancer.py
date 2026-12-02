@@ -261,6 +261,35 @@ class RealESRGANEnhancer:
                 logger.warning("Failed to initialize %s: %s", AI_MODEL_NAME, exc)
                 return False
 
+    def load_cpu(self) -> bool:
+        """Load weights onto CPU only (Modal memory-snapshot phase, before a GPU is attached)."""
+        with self._lock:
+            if self._pt_model is not None:
+                return True
+            try:
+                self._pt_model = self._load_pytorch_model()
+                self._pt_device = torch.device("cpu")
+                self._pt_half = False
+                self._backend = "pytorch-cpu"
+                self._init_error = None
+                return True
+            except Exception as exc:
+                self._init_error = str(exc)
+                logger.warning("Failed to load %s on CPU: %s", AI_MODEL_NAME, exc)
+                return False
+
+    def move_to_cuda(self) -> bool:
+        """Move a CPU-loaded model onto CUDA in FP16 (after snapshot restore)."""
+        with self._lock:
+            if self._pt_model is None or not torch.cuda.is_available():
+                return False
+            self._pt_model = self._pt_model.cuda().half()
+            self._pt_device = torch.device("cuda")
+            self._pt_half = True
+            self._backend = "pytorch-cuda"
+            logger.info("%s moved to CUDA (half=True)", AI_MODEL_NAME)
+            return True
+
     def status(self) -> dict[str, Any]:
         ready = (self._pt_model is not None) or (self._ort_session is not None)
         return {

@@ -178,19 +178,22 @@ export async function prewarmCloudStudio(force: boolean = false): Promise<void> 
   }
 }
 
-/** Load the persisted clarity preset (`'4k'` default or `'2k'`). */
+/**
+ * Load the persisted clarity preset. `'2k'` (2560×1280 / 2.5K) is the default; `'4k'`
+ * (4096×2048) only when the user explicitly picked it.
+ */
 export async function loadAiQuality(): Promise<AiQualityPreset> {
   try {
     const stored = await AsyncStorage.getItem(AI_QUALITY_STORAGE_KEY);
-    return stored === '2k' ? '2k' : '4k';
+    return stored === '4k' ? '4k' : '2k';
   } catch {
-    return '4k';
+    return '2k';
   }
 }
 
 /** Persist the selected clarity preset to AsyncStorage. */
 export async function saveAiQuality(quality: AiQualityPreset): Promise<AiQualityPreset> {
-  const normalized: AiQualityPreset = quality === '2k' ? '2k' : '4k';
+  const normalized: AiQualityPreset = quality === '4k' ? '4k' : '2k';
   await AsyncStorage.setItem(AI_QUALITY_STORAGE_KEY, normalized).catch(() => {});
   return normalized;
 }
@@ -222,6 +225,7 @@ export function formatConsumerStageLabel(rawLabel?: string, status?: string): st
     normalized.includes('sharpen') ||
     normalized.includes('enhanc')
   ) {
+    if (normalized.includes('2.5k')) return 'Enhancing 2.5K detail...';
     return normalized.includes('2k') ? 'Enhancing 2K detail...' : 'Enhancing 4K detail...';
   }
   if (
@@ -404,7 +408,7 @@ export function buildPosesPayload(
 export function buildStitchMultipartFormData(
   frames: SelectedFrame[],
   parts: Array<{ uri: string; name: string; type: string }>,
-  aiQuality: AiQualityPreset = '4k'
+  aiQuality: AiQualityPreset = '2k'
 ): FormData {
   const formData = new FormData();
   for (let i = 0; i < parts.length; i++) {
@@ -1025,7 +1029,7 @@ export function stitchPanorama(
     (async () => {
       try {
         base = await loadServerUrl();
-        const aiQuality: AiQualityPreset = callbacks.aiQuality === '2k' ? '2k' : '4k';
+        const aiQuality: AiQualityPreset = callbacks.aiQuality === '4k' ? '4k' : '2k';
         const total = Math.max(1, frames.length);
         const preparedParts: Array<{ uri: string; name: string; type: string }> = [];
 

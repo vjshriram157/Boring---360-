@@ -34,23 +34,40 @@ def is_available() -> bool:
     return importlib.util.find_spec("lightglue") is not None and importlib.util.find_spec("torch") is not None
 
 
-def load_models(max_keypoints: int = DEFAULT_MAX_KEYPOINTS) -> dict[str, Any]:
-    """Load SuperPoint + LightGlue once per process (weights are cached under TORCH_HOME)."""
+def load_models(max_keypoints: int = DEFAULT_MAX_KEYPOINTS, device: str | None = None) -> dict[str, Any]:
+    """
+    Load SuperPoint + LightGlue once per process (weights are cached under TORCH_HOME).
+    Pass device="cpu" to load during a Modal memory-snapshot phase (no GPU attached yet), then
+    call `move_models("cuda")` after restore.
+    """
     with _MODEL_LOCK:
         if _MODELS:
             return _MODELS
         import torch
         from lightglue import LightGlue, SuperPoint
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        extractor = SuperPoint(max_num_keypoints=max_keypoints).eval().to(device)
-        matcher_conf: dict[str, Any] = {"features": "superpoint"}
-        if device.type == "cuda":
-            matcher_conf["mp"] = True  # fp16 mixed precision on GPU
-        matcher = LightGlue(**matcher_conf).eval().to(device)
-        _MODELS.update({"device": device, "extractor": extractor, "matcher": matcher})
-        logger.info("SuperPoint+LightGlue loaded on %s", device)
+        dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        extractor = SuperPoint(max_num_keypoints=max_keypoints).eval().to(dev)
+        matcher = LightGlue(features="superpoint").eval().to(dev)
+        matcher.conf.mp = dev.type == "cuda"  # fp16 mixed precision on GPU
+        _MODELS.update({"device": dev, "extractor": extractor, "matcher": matcher})
+        logger.info("SuperPoint+LightGlue loaded on %s", dev)
         return _MODELS
+
+
+def move_models(device: str) -> None:
+    """Move already-loaded models to `device` (used after a CPU memory-snapshot restore)."""
+    import torch
+
+    with _MODEL_LOCK:
+        if not _MODELS:
+            return
+        dev = torch.device(device)
+        _MODELS["extractor"].to(dev)
+        _MODELS["matcher"].to(dev)
+        _MODELS["matcher"].conf.mp = dev.type == "cuda"
+        _MODELS["device"] = dev
+        logger.info("SuperPoint+LightGlue moved to %s", dev)
 
 
 def _to_tensor(bgr: np.ndarray, device: Any) -> Any:
