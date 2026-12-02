@@ -55,7 +55,7 @@ export async function requestNotificationPermission(): Promise<boolean> {
         name: 'Cloud Stitching Alerts',
         importance: Notifications.AndroidImportance.HIGH,
         vibrationPattern: [0, 220, 140, 220],
-        lightColor: '#FACC15',
+        lightColor: '#A0EA3D',
       });
     }
 
@@ -134,7 +134,7 @@ export async function sendPanoramaReadyNotification(
         name: 'Cloud Stitching Alerts',
         importance: Notifications.AndroidImportance.HIGH,
         vibrationPattern: [0, 220, 140, 220],
-        lightColor: '#FACC15',
+        lightColor: '#A0EA3D',
       });
     }
 
