@@ -1,10 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
+  Image,
   type LayoutChangeEvent,
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -28,9 +27,7 @@ import { CircularProgressRing } from './CircularProgressRing';
 import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
 import { colors, monoFont, radii } from '../theme';
-import { SPHERE_LAYOUTS, ultraWideHfovFromExif } from '../constants/sphereTargets';
 import type {
-  CaptureLens,
   SelectedFrame,
   SphereTarget,
   StitchProgress,
@@ -44,7 +41,9 @@ import {
   evaluateTargetAlignment,
   getAdjacentRowTargets,
   getCameraBasis,
+  GUIDED_CAPTURE_SEQUENCE,
   type GuidanceDelta,
+  HORIZON_TARGET_IDS,
   isFrameTooCloseToCaptured,
   isTargetStrictlyInsideBox,
   LINEAR_SHAKE_THRESHOLD_G,
@@ -52,6 +51,8 @@ import {
   projectTargetToScreen,
   safeFinite,
   type SharpnessEvaluation,
+  SPHERE_ROW_GROUPS,
+  SPHERE_TARGETS,
   TARGET_APPROACH_THRESHOLD_DEG,
   TARGET_DWELL_MS,
   TARGET_LOCK_THRESHOLD_DEG,
@@ -79,16 +80,14 @@ interface GuidedCaptureScreenProps {
    */
   autoSubmitted: boolean;
   onAutoSubmit: () => void;
-  /** Capture lens; '0.5x' uses the 16-target ultra-wide layout. */
-  lens: CaptureLens;
-  /** Switch lens. Only offered before the first frame (the target layout changes with it). */
-  onChangeLens: (lens: CaptureLens) => void;
   onCancelStitch: () => void;
   onDismissError: () => void;
   onExit: () => void;
 }
 
 const DEFAULT_BASIS = getCameraBasis(0, Math.PI / 2, 0);
+/** Fraction of the previous frame shown by the onion-skin overlap guide. */
+const ONION_OVERLAP = 0.35;
 const RAD_TO_DEG = 180 / Math.PI;
 
 function formatElapsed(totalSeconds: number): string {
@@ -205,8 +204,6 @@ function GuidedCaptureScreenInner({
   onStitch,
   autoSubmitted,
   onAutoSubmit,
-  lens,
-  onChangeLens,
   onCancelStitch,
   onDismissError,
   onExit,
@@ -215,23 +212,13 @@ function GuidedCaptureScreenInner({
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView | null>(null);
 
-  // Target layout + preview FOV for the selected lens. Read through a ref inside the sensor loop.
-  const layout = SPHERE_LAYOUTS[lens];
-  const layoutRef = useRef(layout);
-  layoutRef.current = layout;
-  const lensRef = useRef(lens);
-  lensRef.current = lens;
-  // iOS: physical ultra-wide via expo-camera `selectedLens`. Android: expo-camera clamps zoom to
-  // >= 1x and has no lens selection, so 0.5x is offered only where an ultra-wide is reachable.
-  const [ultraWideLensId, setUltraWideLensId] = useState<string | null>(null);
-  const ultraWideAvailable = Platform.OS === 'ios' && ultraWideLensId !== null;
-
   const [cameraReady, setCameraReady] = useState(false);
   const [motionSensorAvailable, setMotionSensorAvailable] = useState<boolean | null>(null);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [shutterFlash, setShutterFlash] = useState(false);
   const [guideVisible, setGuideVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [onionSkinEnabled, setOnionSkinEnabled] = useState(true);
   const [focusMode, setFocusMode] = useState<FocusMode>('off');
   const [cameraZoom, setCameraZoom] = useState(0);
   const [isHoldingStable, setIsHoldingStable] = useState(false);
@@ -317,7 +304,7 @@ function GuidedCaptureScreenInner({
   // session clears it). After "Cancel Processing" the manual Create button is used instead.
   useEffect(() => {
     if (
-      capturedTargetIds.size < layout.targets.length ||
+      capturedTargetIds.size < SPHERE_TARGETS.length ||
       autoSubmitted ||
       !isActive ||
       stitchProgress !== null ||
@@ -327,7 +314,7 @@ function GuidedCaptureScreenInner({
     }
     const t = setTimeout(onAutoSubmit, 220);
     return () => clearTimeout(t);
-  }, [autoSubmitted, capturedTargetIds.size, isActive, layout.targets.length, onAutoSubmit, stitchError, stitchProgress]);
+  }, [autoSubmitted, capturedTargetIds.size, isActive, onAutoSubmit, stitchError, stitchProgress]);
 
   useEffect(() => {
     viewportRef.current = viewport;
@@ -346,23 +333,18 @@ function GuidedCaptureScreenInner({
   }, [guideVisible, isActive, menuOpen]);
 
   useEffect(() => {
-    const stale =
-      projectedTargets.length === 0 || projectedTargets.length !== layout.targets.length ||
-      !layout.targets.some((t) => t.id === projectedTargets[0]?.target.id);
-    if (viewport.width > 0 && viewport.height > 0 && stale) {
-      const initialProjected = layout.targets.map((target) =>
-        projectTargetToScreen(
-          target, DEFAULT_BASIS, 0, viewport.width, viewport.height, layout.previewHfovDeg, layout.previewVfovDeg
-        )
+    if (viewport.width > 0 && viewport.height > 0 && projectedTargets.length === 0) {
+      const initialProjected = SPHERE_TARGETS.map((target) =>
+        projectTargetToScreen(target, DEFAULT_BASIS, 0, viewport.width, viewport.height)
       );
       setProjectedTargets(initialProjected);
-      const firstSeq = layout.sequence[0];
+      const firstSeq = GUIDED_CAPTURE_SEQUENCE[0];
       const firstProjected = firstSeq
         ? initialProjected.find((item) => item.target.id === firstSeq.id)
         : null;
       setNearestUncaptured(firstProjected ?? initialProjected[0] ?? null);
     }
-  }, [layout, projectedTargets, viewport.height, viewport.width]);
+  }, [projectedTargets.length, viewport.height, viewport.width]);
 
   useEffect(() => {
     return () => {
@@ -601,14 +583,6 @@ function GuidedCaptureScreenInner({
               roll: postLiveRoll,
               targetId: target.id,
             },
-            // The server's FOV is locked during alignment, so ultra-wide frames carry their own.
-            hfovDeg:
-              lensRef.current === '0.5x'
-                ? ultraWideHfovFromExif(
-                    photo.exif as Record<string, unknown> | undefined,
-                    (photo.height ?? 1) >= (photo.width ?? 0)
-                  )
-                : undefined,
           });
         }
       } catch {
@@ -717,19 +691,18 @@ function GuidedCaptureScreenInner({
           const { width, height } = viewportRef.current;
           if (width <= 0 || height <= 0) return;
 
-          const lay = layoutRef.current;
-          const projected = lay.targets.map((target) =>
-            projectTargetToScreen(target, basis, effectiveRefYaw, width, height, lay.previewHfovDeg, lay.previewVfovDeg)
+          const projected = SPHERE_TARGETS.map((target) =>
+            projectTargetToScreen(target, basis, effectiveRefYaw, width, height)
           );
           setProjectedTargets(projected);
 
-          // Deterministically advance activeTargetIndex through the layout's capture sequence
+          // Deterministically advance activeTargetIndex through GUIDED_CAPTURE_SEQUENCE
           const captured = capturedIdsRef.current;
-          const nextIdx = lay.sequence.findIndex((t) => !captured.has(t.id));
+          const nextIdx = GUIDED_CAPTURE_SEQUENCE.findIndex((t) => !captured.has(t.id));
           if (nextIdx >= 0) {
             activeTargetIndexRef.current = nextIdx;
           }
-          const activeTarget = nextIdx >= 0 ? lay.sequence[nextIdx] : null;
+          const activeTarget = nextIdx >= 0 ? GUIDED_CAPTURE_SEQUENCE[nextIdx] : null;
           const closest = activeTarget
             ? projected.find((item) => item.target.id === activeTarget.id) ?? null
             : null;
@@ -963,7 +936,7 @@ function GuidedCaptureScreenInner({
       !captured.has(nearestUncaptured.target.id) &&
       isTargetStrictlyInsideBox(nearestUncaptured.target, basis, refYaw)
         ? nearestUncaptured.target
-        : layoutRef.current.sequence.find(
+        : GUIDED_CAPTURE_SEQUENCE.find(
             (t) => !captured.has(t.id) && isTargetStrictlyInsideBox(t, basis, refYaw)
           );
     if (candidate) {
@@ -972,9 +945,9 @@ function GuidedCaptureScreenInner({
   }, [isActive, nearestUncaptured, snapPhoto]);
 
   const capturedSphereCount = capturedTargetIds.size;
-  const coveragePct = Math.round((capturedSphereCount / layout.targets.length) * 100);
-  const isHorizonComplete = layout.horizonIds.every((id) => capturedTargetIds.has(id));
-  const isSphereComplete = capturedSphereCount === layout.targets.length;
+  const coveragePct = Math.round((capturedSphereCount / SPHERE_TARGETS.length) * 100);
+  const isHorizonComplete = HORIZON_TARGET_IDS.every((id) => capturedTargetIds.has(id));
+  const isSphereComplete = capturedSphereCount === SPHERE_TARGETS.length;
   const isReadyOptimal = isHorizonComplete || isSphereComplete;
 
   const isStitching = stitchProgress !== null;
@@ -989,6 +962,27 @@ function GuidedCaptureScreenInner({
     nearestUncaptured !== null &&
     nearestUncaptured.angularErrorDeg <= TARGET_APPROACH_THRESHOLD_DEG &&
     !isAlignedOnTarget;
+
+  // Onion-skin overlap guide: while closing in on the next target, ghost the ~35% edge strip of
+  // the previous shot on the side it overlaps, so horizons and furniture edges can be matched.
+  // The side comes from where the previous and next targets project on screen, so it works for
+  // both vertical (same column) and horizontal (next column) steps without sign conventions.
+  const onionSkin = useMemo(() => {
+    if (!onionSkinEnabled || !nearestUncaptured || viewport.width <= 0) return null;
+    if (!(isApproachingTarget || isAlignedOnTarget)) return null;
+    if (Math.abs(nearestUncaptured.target.pitchDeg) >= 70) return null; // poles: no clean strip
+    const prev = frames[frames.length - 1];
+    if (!prev?.uri || !prev.targetId) return null;
+    const prevProj = projectedTargets.find((p) => p.target.id === prev.targetId);
+    if (!prevProj || !prevProj.isInFront) return null;
+    const dx = prevProj.screenX - nearestUncaptured.screenX;
+    const dy = prevProj.screenY - nearestUncaptured.screenY;
+    if (Math.hypot(dx, dy) < 8) return null;
+    // The previous frame lies toward (dx, dy) from the current view: that screen edge overlaps it.
+    const side: 'left' | 'right' | 'top' | 'bottom' =
+      Math.abs(dx) >= Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : dy < 0 ? 'top' : 'bottom';
+    return { uri: prev.uri, side };
+  }, [frames, isAlignedOnTarget, isApproachingTarget, nearestUncaptured, onionSkinEnabled, projectedTargets, viewport.width]);
 
   // Compute SVG directional vector track from center reticle toward nearest uncaptured target
   const guidanceVector = useMemo(() => {
@@ -1095,7 +1089,7 @@ function GuidedCaptureScreenInner({
 
   const reticleColor = is3AxisAligned ? colors.ok : colors.accent;
   const adjacentEdges = nearestUncaptured
-    ? getAdjacentRowTargets(nearestUncaptured.target, layout.rowGroups)
+    ? getAdjacentRowTargets(nearestUncaptured.target)
     : { leftId: null, rightId: null };
   const hasLeftAdjacent = Boolean(adjacentEdges.leftId && capturedTargetIds.has(adjacentEdges.leftId));
   const hasRightAdjacent = Boolean(adjacentEdges.rightId && capturedTargetIds.has(adjacentEdges.rightId));
@@ -1114,24 +1108,36 @@ function GuidedCaptureScreenInner({
         autofocus={focusMode}
         zoom={cameraZoom}
         animateShutter={false}
-        selectedLens={lens === '0.5x' && ultraWideLensId ? ultraWideLensId : undefined}
-        onAvailableLensesChanged={({ lenses }) => {
-          const uw = lenses.find((l) => /UltraWide/i.test(l.deviceType));
-          setUltraWideLensId(uw ? uw.deviceType : null);
-        }}
-        onCameraReady={() => {
-          setCameraReady(true);
-          if (Platform.OS === 'ios') {
-            cameraRef.current
-              ?.getAvailableLensesAsync()
-              .then((lenses) => {
-                const uw = lenses.find((l) => /UltraWide/i.test(l.deviceType));
-                setUltraWideLensId(uw ? uw.deviceType : null);
-              })
-              .catch(() => {});
-          }
-        }}
+        onCameraReady={() => setCameraReady(true)}
       />
+
+      {/* Onion-skin: previous shot's overlapping ~35% edge strip, ghosted at 35% opacity */}
+      {onionSkin ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.onionStrip,
+            onionSkin.side === 'left' || onionSkin.side === 'right'
+              ? { top: 0, bottom: 0, width: viewport.width * ONION_OVERLAP, [onionSkin.side]: 0,
+                  [onionSkin.side === 'left' ? 'borderRightWidth' : 'borderLeftWidth']: 1 }
+              : { left: 0, right: 0, height: viewport.height * ONION_OVERLAP, [onionSkin.side]: 0,
+                  [onionSkin.side === 'top' ? 'borderBottomWidth' : 'borderTopWidth']: 1 },
+          ]}
+        >
+          <Image
+            source={{ uri: onionSkin.uri }}
+            resizeMode="cover"
+            style={{
+              position: 'absolute',
+              width: viewport.width,
+              height: viewport.height,
+              // Show the previous frame's FAR edge: e.g. strip on the left => its right-hand 35%.
+              left: onionSkin.side === 'left' ? -viewport.width * (1 - ONION_OVERLAP) : 0,
+              top: onionSkin.side === 'top' ? -viewport.height * (1 - ONION_OVERLAP) : 0,
+            }}
+          />
+        </View>
+      ) : null}
 
       {/* Subtle Shutter Snap Frame */}
       {shutterFlash ? <View style={[StyleSheet.absoluteFill, styles.shutterFlash]} pointerEvents="none" /> : null}
@@ -1334,7 +1340,7 @@ function GuidedCaptureScreenInner({
             style={styles.reticleBox}
           >
             <View style={styles.reticleHaloRing} />
-            {/* Center-pivot ring: the lens should stay on this point while the phone rotates */}
+            {/* Center-pivot ring: the camera lens should stay on this point while the phone rotates */}
             <View style={styles.pivotRing} />
             <CircularProgressRing
               size={78}
@@ -1420,8 +1426,8 @@ function GuidedCaptureScreenInner({
           </View>
         ) : null}
 
-        {/* Center-pivot stability hint: parallax (doubled lights, broken edges) comes from the lens
-            moving between shots, so coach rotating the phone around its camera, not the body. */}
+        {/* Center-pivot stability hint: doubled lights / broken edges come from the lens moving
+            between shots (parallax), so coach rotating the phone around its camera, not the body. */}
         {!isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
           <View style={styles.pivotHintWrap} pointerEvents="none">
             <View style={styles.pivotHintPill}>
@@ -1474,7 +1480,7 @@ function GuidedCaptureScreenInner({
 
         <View style={[styles.hudPill, styles.coveragePill]}>
           <Text style={[styles.coverageText, isReadyOptimal && styles.coverageTextReady]}>
-            {capturedSphereCount} / {layout.targets.length}
+            {capturedSphereCount} / {SPHERE_TARGETS.length}
           </Text>
           <View style={styles.pillDivider} />
           <Text style={[styles.coveragePct, isReadyOptimal && styles.coverageTextReady]}>
@@ -1517,46 +1523,6 @@ function GuidedCaptureScreenInner({
         </View>
       </View>
 
-      {/* 0.5x / 1x lens toggle: only before the first frame, since the target layout changes */}
-      {frames.length === 0 && !referenceLocked && !isStitching ? (
-        <View style={[styles.lensToggleWrap, { top: insets.top + 58 }]}>
-          <View style={styles.lensToggle} accessibilityRole="radiogroup">
-            {(['0.5x', '1x'] as CaptureLens[]).map((option) => {
-              const selected = lens === option;
-              const unavailable = option === '0.5x' && !ultraWideAvailable;
-              return (
-                <Pressable
-                  key={option}
-                  onPress={() => {
-                    if (unavailable) {
-                      Alert.alert(
-                        'Ultra-wide not available',
-                        Platform.OS === 'android'
-                          ? 'The 0.5x lens needs the upcoming camera update on Android. 1x capture is used for now.'
-                          : 'This device has no ultra-wide camera, so 1x capture is used.'
-                      );
-                      return;
-                    }
-                    if (!selected) onChangeLens(option);
-                  }}
-                  style={[styles.lensOption, selected && styles.lensOptionSelected, unavailable && styles.disabled]}
-                  accessibilityRole="radio"
-                  accessibilityState={{ selected, disabled: unavailable }}
-                  accessibilityLabel={
-                    option === '0.5x' ? 'Ultra-wide lens, 16 shots' : `Main lens, ${SPHERE_LAYOUTS['1x'].targets.length} shots`
-                  }
-                >
-                  <Text style={[styles.lensOptionText, selected && styles.lensOptionTextSelected]}>{option}</Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <Text style={styles.lensCaption}>
-            {lens === '0.5x' ? `${layout.targets.length} shots · ultra-wide` : `${layout.targets.length} shots · main lens`}
-          </Text>
-        </View>
-      ) : null}
-
       {/* Floating Stitch Error Bar (stitch progress is shown on full-screen StitchingScreen) */}
       {stitchError ? (
         <View style={[styles.floatingBar, styles.errorBar, { bottom: Math.max(18, insets.bottom + 12) + 142 }]}>
@@ -1581,7 +1547,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         <View style={styles.dotMatrixWrapClean} pointerEvents="none">
-          {layout.rowGroups.map((group) => (
+          {SPHERE_ROW_GROUPS.map((group) => (
             <View key={group.row} style={styles.dotMatrixRow}>
               {group.targets.map((target) => {
                 const isCaptured = capturedTargetIds.has(target.id);
@@ -1613,7 +1579,7 @@ function GuidedCaptureScreenInner({
           >
             <Ionicons name="sparkles-outline" size={16} color={colors.accentInk} />
             <Text style={styles.createPanoBtnText}>
-              Create 360° Panorama ({frames.length}/{layout.targets.length})
+              Create 360° Panorama ({frames.length}/{SPHERE_TARGETS.length})
             </Text>
           </Pressable>
         ) : null}
@@ -1665,6 +1631,26 @@ function GuidedCaptureScreenInner({
                 <Text style={styles.captureMenuItemTitle}>Pro Capture Tips</Text>
                 <Text style={styles.captureMenuItemSub}>4-step posture & alignment guide</Text>
               </View>
+            </Pressable>
+
+            <View style={styles.captureMenuDivider} />
+
+            <Pressable
+              onPress={() => setOnionSkinEnabled((v) => !v)}
+              style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: onionSkinEnabled }}
+            >
+              <Ionicons name="layers-outline" size={19} color={colors.textPrimary} />
+              <View style={styles.captureMenuTextCol}>
+                <Text style={styles.captureMenuItemTitle}>Overlap Guide: {onionSkinEnabled ? 'On' : 'Off'}</Text>
+                <Text style={styles.captureMenuItemSub}>Ghost the edge of your last shot to line up</Text>
+              </View>
+              <Ionicons
+                name={onionSkinEnabled ? 'toggle' : 'toggle-outline'}
+                size={26}
+                color={onionSkinEnabled ? colors.accent : colors.textMuted}
+              />
             </Pressable>
           </Pressable>
         </Pressable>
@@ -1941,45 +1927,11 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
-  lensToggleWrap: {
+  onionStrip: {
     position: 'absolute',
-    left: 0,
-    right: 0,
-    alignItems: 'center',
-    gap: 4,
-  },
-  lensToggle: {
-    flexDirection: 'row',
-    padding: 3,
-    gap: 2,
-    borderRadius: radii.pill,
-    backgroundColor: colors.hudGlassStrong,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  lensOption: {
-    minWidth: 44,
-    height: 30,
-    paddingHorizontal: 10,
-    borderRadius: radii.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  lensOptionSelected: {
-    backgroundColor: colors.accent,
-  },
-  lensOptionText: {
-    color: colors.textPrimary,
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  lensOptionTextSelected: {
-    color: colors.accentInk,
-  },
-  lensCaption: {
-    color: colors.textSecondary,
-    fontSize: 11,
-    fontWeight: '600',
+    overflow: 'hidden',
+    opacity: 0.35,
+    borderColor: 'rgba(160, 234, 61, 0.7)',
   },
   polarTipWrap: {
     position: 'absolute',

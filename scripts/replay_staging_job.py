@@ -20,10 +20,18 @@ def main() -> None:
     ap.add_argument("--seam-cost", choices=["color", "color_grad"])
     ap.add_argument("--resolution", choices=["2.5k", "4k"])
     ap.add_argument("--seam-work-width", type=int, help="0 = full canvas resolution")
+    ap.add_argument("--blender", choices=["opencv", "enblend"], help="enblend = enblend --fine-mask")
+    ap.add_argument("--nona-interp", type=int, choices=[0, 1, 2, 3, 4, 7], help="3 = sinc256 (Lanczos-class)")
+    ap.add_argument("--native-4k", action="store_true", help="render 4K natively (no RealESRGAN)")
     args = ap.parse_args()
-    body = {k: v for k, v in {"seam_cost": args.seam_cost, "resolution": args.resolution}.items() if v}
+    body = {k: v for k, v in {"seam_cost": args.seam_cost, "resolution": args.resolution,
+                              "blender": args.blender}.items() if v}
     if args.seam_work_width is not None:
         body["seam_work_width"] = args.seam_work_width
+    if args.nona_interp is not None:
+        body["nona_interp"] = args.nona_interp
+    if args.native_4k:
+        body["native_4k"] = True
     req = urllib.request.Request(
         f"{STAGING_URL}/replay/{args.job_id}",
         data=json.dumps(body).encode(),

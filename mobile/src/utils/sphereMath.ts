@@ -75,11 +75,8 @@ export interface GuidanceDelta {
 }
 
 /** Return immediate left/right neighbor target IDs within the same horizontal ring (if any). */
-export function getAdjacentRowTargets(
-  target: SphereTarget,
-  rowGroups: Array<{ row: string; targets: SphereTarget[] }> = SPHERE_ROW_GROUPS
-): { leftId: string | null; rightId: string | null } {
-  const group = rowGroups.find((g) => g.row === target.row);
+export function getAdjacentRowTargets(target: SphereTarget): { leftId: string | null; rightId: string | null } {
+  const group = SPHERE_ROW_GROUPS.find((g) => g.row === target.row);
   if (!group || group.targets.length <= 1) {
     return { leftId: null, rightId: null };
   }

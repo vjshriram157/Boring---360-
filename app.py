@@ -2241,6 +2241,35 @@ KEEP_JOB_INPUTS = os.environ.get("BORING360_KEEP_INPUTS") == "1"
 KEEP_JOB_INPUTS_MAX = int(os.environ.get("BORING360_KEEP_INPUTS_MAX", "20"))
 
 
+# nona interpolator (PTO `m` line `i`): 0 poly3/bicubic (Hugin default), 1 spline16, 2 spline36,
+# 3 sinc256 (Lanczos-class windowed sinc, sharpest), 4 spline64, 7 sinc1024.
+NONA_INTERPOLATOR = int(os.environ.get("BORING360_NONA_INTERP", "0"))
+# Render 4K natively at 4096x2048 with nona instead of RealESRGAN-upscaling a 2048 canvas.
+# Replay of 11a73b753fa1: native laplacian_var 6497 vs ESRGAN 1347 (ESRGAN smears fine detail)
+# and Rs1.05 vs Rs1.56 (no T4 cold start). Set BORING360_NATIVE_4K=0 to restore the ESRGAN path.
+NATIVE_4K_OUTPUT = os.environ.get("BORING360_NATIVE_4K", "1") != "0"
+
+
+class _SkipOpenCvBlend(Exception):
+    """Internal: route blending straight to enblend."""
+
+
+def _set_pto_interpolator(pto_path: Path, interp: int) -> None:
+    """Set nona's interpolator via the PTO `m` line (`i<n>`), adding the line if missing."""
+    lines = pto_path.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("m "):
+            if re.search(r"(?<=\s)i\d+\b", line):
+                lines[i] = re.sub(r"(?<=\s)i\d+\b", f"i{interp}", line)
+            else:
+                lines[i] = f"{line} i{interp}"
+            break
+    else:
+        idx = next((k for k, l in enumerate(lines) if l.startswith("p ")), len(lines) - 1)
+        lines.insert(idx + 1, f"m i{interp}")
+    pto_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _input_archive_root() -> Path:
     return STORAGE_ROOT / "inputs"
 
@@ -3257,6 +3286,8 @@ def stitch_with_hugin(
     native_canvas: bool = False,
     seam_cost: str = "color",
     seam_work_width: int | None = None,
+    blender: str = "opencv",
+    nona_interp: int | None = None,
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
@@ -3501,7 +3532,10 @@ def stitch_with_hugin(
 
     timer.stages_ms["optimise_and_project"] = int(round((time.perf_counter() - t_optimise) * 1000))
 
-    # 8. Remap images to multi-layer TIFFs via Hugin nona
+    # 8. Remap images to multi-layer TIFFs via Hugin nona, with the chosen interpolator
+    interp = NONA_INTERPOLATOR if nona_interp is None else int(nona_interp)
+    _set_pto_interpolator(pto_path, interp)
+    pipeline_stats["nona_interpolator"] = interp
     with timer.stage("nona_remap"):
         run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
 
@@ -3561,10 +3595,16 @@ def stitch_with_hugin(
         enblend_tifs = list(remapped_tifs)
     remapped_names = [p.name for p in enblend_tifs]
 
-    # 9a. Primary: OpenCV graph-cut seam routing + multi-band Laplacian blending
+    # 9a. Primary: OpenCV graph-cut seam routing + multi-band Laplacian blending.
+    # blender="enblend" skips it and goes straight to `enblend --fine-mask` (full-resolution seam
+    # masks) - note enblend has no nadir ownership or per-frame gain normalization.
     blend_stage_t0 = time.perf_counter()
     seam_blended = False
+    if blender == "enblend":
+        pipeline_stats["blending"] = {"blender": "enblend", "forced": True}
     try:
+        if blender == "enblend":
+            raise _SkipOpenCvBlend()
         canvas_rgba, blend_stats = blend_remapped_with_seams(
             enblend_tifs,
             canvas_w=eff_canvas_w,
@@ -3576,6 +3616,8 @@ def stitch_with_hugin(
         Image.fromarray(canvas_rgba, mode="RGBA").save(str(stitched_tif), format="TIFF")
         pipeline_stats["blending"] = blend_stats
         seam_blended = True
+    except _SkipOpenCvBlend:
+        pass
     except Exception as exc:
         logger.warning("OpenCV seam/multi-band blending failed (%s); falling back to enblend.", exc)
         pipeline_stats["blending"] = {"blender": "enblend", "opencv_error": str(exc)}
@@ -3766,11 +3808,28 @@ def serve_output(filename: str):
         target_path.relative_to(OUTPUT_ROOT.resolve())
     except ValueError:
         return jsonify({"error": "Invalid output filename."}), 400
-    if not target_path.is_file():
+    expected_bytes: int | None = None
+    m = re.fullmatch(r"pano_([0-9a-f]{12})\.jpg", filename)
+    if m:
+        job = _load_job_snapshot(m.group(1))
+        if job and job.get("status") == "completed":
+            raw = job.get("output_bytes") or (job.get("result") or {}).get("output_bytes")
+            expected_bytes = int(raw) if raw else None
+    stale = expected_bytes is not None and (
+        not target_path.is_file() or target_path.stat().st_size != expected_bytes
+    )
+    if not target_path.is_file() or stale:
         _reload_modal_storage()
     if not target_path.is_file():
         return jsonify({"error": "Panorama output not found."}), 404
-    return send_from_directory(str(OUTPUT_ROOT), filename)
+    if expected_bytes is not None and target_path.stat().st_size != expected_bytes:
+        # Still the stale copy after a reload: ask the client to retry rather than serve it.
+        resp = jsonify({"error": "Panorama is still syncing; retry shortly."})
+        resp.headers["Retry-After"] = "2"
+        return resp, 503
+    resp = send_from_directory(str(OUTPUT_ROOT), filename)
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.route("/result/<job_id>", methods=["GET"])
@@ -3875,7 +3934,9 @@ def _run_stitch_job(
         # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
         # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
         # canvas + FP16 RealESRGAN x2 on the GPU worker.
-        native_output = res_key != "4k" and NATIVE_2K_OUTPUT
+        native_output = (
+            bool(options.get("native_4k", NATIVE_4K_OUTPUT)) if res_key == "4k" else NATIVE_2K_OUTPUT
+        )
         canvas_cap_w = OUTPUT_RESOLUTION_PRESETS[res_key][0] if native_output else MAX_OUTPUT_CANVAS_WIDTH
 
         try:
@@ -3897,6 +3958,8 @@ def _run_stitch_job(
                 native_canvas=native_output,
                 seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
                 seam_work_width=options.get("seam_work_width"),
+                blender=str(options.get("blender") or "opencv"),
+                nona_interp=options.get("nona_interp"),
             )
         except Exception as exc:
             hugin_error = str(exc)
@@ -3992,6 +4055,12 @@ def _run_stitch_job(
             "cost": estimate_job_cost(timer),
         }
         logger.info("Job %s telemetry: %s", job_id, json.dumps(result_payload["telemetry"]))
+        # Lets /outputs detect a stale copy: an earlier mid-pipeline volume commit can leave a web
+        # replica holding the pre-upscale 2048px file, which it would otherwise keep serving.
+        try:
+            result_payload["output_bytes"] = int(output_path.stat().st_size)
+        except OSError:
+            pass
 
         done_ts = time.time()
         _commit_modal_storage()
@@ -4227,12 +4296,6 @@ def session_upload_frame(session_id: str):
     try:
         file_storage.save(str(raw_path))
         hfov = prepare_input_image(raw_path, tmp_norm_path)
-        # The app re-encodes frames (EXIF stripped), so the EXIF estimate falls back to the 1x
-        # main-camera baseline. Frames shot on another lens (0.5x ultra-wide) send their real
-        # horizontal FOV; Hugin keeps FOV locked, so it must be right up front.
-        client_hfov = _parse_optional_float(request.form.get("hfov"))
-        if client_hfov is not None and 35.0 <= client_hfov <= 130.0:
-            hfov = client_hfov
         os.replace(tmp_norm_path, final_norm_path)
 
         frame_meta = {
@@ -4479,6 +4542,12 @@ def replay_job(source_job_id: str):
         if sww != 0 and not 320 <= sww <= 8192:
             return jsonify({"error": "seam_work_width must be 0 or between 320 and 8192."}), 400
         options["seam_work_width"] = sww
+    if body.get("blender") in {"opencv", "enblend"}:
+        options["blender"] = body["blender"]
+    if body.get("nona_interp") in {0, 1, 2, 3, 4, 7}:
+        options["nona_interp"] = int(body["nona_interp"])
+    if isinstance(body.get("native_4k"), bool):
+        options["native_4k"] = body["native_4k"]
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = UPLOAD_ROOT / job_id

@@ -32,6 +32,25 @@ export function qualityLabelForWidth(width: number | null | undefined): string {
   return '2K';
 }
 
+/**
+ * Download a finished panorama, retrying while the server answers 503 (it does that for a moment
+ * after completion if the stored file is still the pre-final version on its replica).
+ */
+export async function downloadPanoramaWithRetry(url: string, dest: File, attempts = 4): Promise<File> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await File.downloadFileAsync(url, dest, { idempotent: true });
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Panorama download failed.');
+}
+
 function fileExists(uri: string): boolean {
   if (IS_WEB || !uri.startsWith('file://')) return true;
   try {
@@ -159,7 +178,7 @@ export async function savePanoramaToGallery(
     if (sourceLocalUri) {
       await new File(sourceLocalUri).copy(dest);
     } else {
-      await File.downloadFileAsync(item.fullImageUrl, dest, { idempotent: true });
+      await downloadPanoramaWithRetry(item.fullImageUrl, dest);
     }
     fileUri = dest.uri;
     thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);

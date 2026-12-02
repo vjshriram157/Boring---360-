@@ -876,10 +876,6 @@ export function stitchPanorama(
               formData.append('target_id', frame.angles.targetId);
             }
           }
-          // Re-encoded frames lose EXIF, so the server can't infer FOV for a non-default lens.
-          if (frame.hfovDeg && frame.hfovDeg > 0) {
-            formData.append('hfov', frame.hfovDeg.toFixed(2));
-          }
 
           await xhrMultipartPost(
             `${base}/session/${encodeURIComponent(sessionId)}/frame`,

@@ -29,12 +29,7 @@ export interface SelectedFrame {
   source: 'camera' | 'gallery';
   targetId?: string;
   angles?: FrameAngles;
-  /** Horizontal FOV of the lens this frame was shot with (sent only for the 0.5x ultra-wide). */
-  hfovDeg?: number;
 }
-
-/** Capture lens: '1x' main camera (30 targets) or '0.5x' ultra-wide (16 targets). */
-export type CaptureLens = '1x' | '0.5x';
 
 export interface HealthResponse {
   status: string;

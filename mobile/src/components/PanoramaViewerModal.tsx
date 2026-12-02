@@ -13,7 +13,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
-import { qualityLabelForWidth } from '../services/collectionStorage';
+import { downloadPanoramaWithRetry, qualityLabelForWidth } from '../services/collectionStorage';
 import { confirmDeletePanorama, saveToPhoneGallery, sharePanorama } from '../services/galleryActions';
 import { colors, monoFont, radii } from '../theme';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
@@ -757,9 +757,7 @@ export function PanoramaViewerModal({
 
     const safeName = item.filename || `pano_${item.job_id}.jpg`;
     const targetFile = new File(Paths.cache, safeName);
-    const downloaded = await File.downloadFileAsync(item.fullImageUrl, targetFile, {
-      idempotent: true,
-    });
+    const downloaded = await downloadPanoramaWithRetry(item.fullImageUrl, targetFile);
     localCacheRef.current.set(item.fullImageUrl, downloaded.uri);
     return downloaded.uri;
   };

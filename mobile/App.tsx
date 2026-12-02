@@ -56,7 +56,6 @@ import { colors } from './src/theme';
 import type {
   AiQualityPreset,
   AppUserSession,
-  CaptureLens,
   PanoramaHistoryItem,
   SavedPanoramaItem,
   SelectedFrame,
@@ -123,7 +122,6 @@ function StudioRoot() {
   const [serverModalOpen, setServerModalOpen] = useState(false);
 
   const [frames, setFrames] = useState<SelectedFrame[]>([]);
-  const [captureLens, setCaptureLens] = useState<CaptureLens>('1x');
   const [activeStitchFrameCount, setActiveStitchFrameCount] = useState<number>(0);
   const [stitchError, setStitchError] = useState<string | null>(null);
   const [stitchProgress, setStitchProgress] = useState<StitchProgress | null>(null);
@@ -758,11 +756,6 @@ function StudioRoot() {
                 onStitch={() => void runStitchForFrames(frames)}
                 autoSubmitted={autoSubmitted}
                 onAutoSubmit={handleAutoSubmit}
-                lens={captureLens}
-                onChangeLens={(next) => {
-                  setFrames([]);
-                  setCaptureLens(next);
-                }}
                 onCancelStitch={handleCancelStitch}
                 onDismissError={() => setStitchError(null)}
                 onExit={handleExitCamera}
