@@ -98,6 +98,8 @@ image = (
             "BORING360_GPU_CPU_CORES": str(GPU_CPU_CORES),
             "BORING360_GPU_MEM_GIB": str(GPU_MEMORY_MB / 1024),
             "AI_ENHANCE_TIMEOUT_SEC": "120",
+            # Staging only: archive each capture's frames + poses for POST /replay/<job_id>
+            "BORING360_KEEP_INPUTS": "1",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

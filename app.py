@@ -2213,6 +2213,53 @@ USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
 HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
 # 2.5K renders natively on CPU (no GPU super-resolution). Set to "0" to use RealESRGAN for 2.5K.
 NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
+SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
+SEAM_WORK_WIDTH = int(os.environ.get("BORING360_SEAM_WORK_WIDTH", "1280"))
+# Staging: keep each job's input frames + gyro poses so captures can be replayed through
+# pipeline changes without re-shooting (POST /replay/<job_id>). Oldest archives are pruned.
+KEEP_JOB_INPUTS = os.environ.get("BORING360_KEEP_INPUTS") == "1"
+KEEP_JOB_INPUTS_MAX = int(os.environ.get("BORING360_KEEP_INPUTS_MAX", "20"))
+
+
+def _input_archive_root() -> Path:
+    return STORAGE_ROOT / "inputs"
+
+
+def _archive_job_inputs(
+    job_id: str,
+    names: list[str],
+    paths: list[Path],
+    hfovs: list[float],
+    priors: list[tuple[float, float, float] | None],
+    ai_quality: str,
+    resolution: str | None,
+) -> None:
+    try:
+        root = _input_archive_root()
+        dest = root / job_id
+        dest.mkdir(parents=True, exist_ok=True)
+        for name, path in zip(names, paths):
+            shutil.copy2(path, dest / name)
+        (dest / "inputs.json").write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "created_at": time.time(),
+                    "names": names,
+                    "hfovs": hfovs,
+                    "priors": [list(p) if p is not None else None for p in priors],
+                    "ai_quality": ai_quality,
+                    "resolution": resolution,
+                }
+            ),
+            encoding="utf-8",
+        )
+        archives = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
+        for old in archives[:-KEEP_JOB_INPUTS_MAX]:
+            shutil.rmtree(old, ignore_errors=True)
+        _commit_modal_storage()
+    except Exception as exc:
+        logger.warning("Job %s input archiving skipped: %s", job_id, exc)
 GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "2"))
 STITCH_SCALEDOWN_SEC = float(os.environ.get("BORING360_STITCH_SCALEDOWN_SEC", "0"))
 COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
@@ -2421,7 +2468,12 @@ def prefilter_frames(
     ]
     median_sharp = statistics.median(sharpness) if sharpness else 0.0
     median_ratio = statistics.median(detail_ratio) if detail_ratio else 0.0
-    blur_threshold = max(12.0, 0.35 * median_sharp)
+    # Relative to this capture's own median, so plain-wall/floor captures aren't judged by a
+    # textured room's standard. 25% (was 35%) keeps borderline-sharp frames that matter for
+    # coverage (e.g. a desk frame at 34% of the median). Severe blur (<10% of median) may be
+    # dropped with a looser coverage check; ordinary blur needs a close, sharp substitute.
+    blur_threshold = max(12.0, 0.25 * median_sharp)
+    severe_threshold = max(6.0, 0.10 * median_sharp)
     ratio_threshold = 0.6 * median_ratio
 
     def is_blurry(k: int) -> bool:
@@ -2478,12 +2530,13 @@ def prefilter_frames(
         if idx in dropped or not is_blurry(idx) or not can_drop():
             continue
         covered_by: int | None = None
+        cover_radius = 0.5 if sharpness[idx] < severe_threshold else 0.35
         if has_priors:
             for other in range(n):
                 if other == idx or other in dropped:
                     continue
                 d = prior_dist(idx, other)
-                if d is not None and d <= 0.5 * median_hfov and not is_blurry(other):
+                if d is not None and d <= cover_radius * median_hfov and not is_blurry(other):
                     covered_by = other
                     break
         elif sharpness[idx] < 0.15 * median_sharp and n >= 8:
@@ -2700,13 +2753,115 @@ def _extrapolate_outside_mask(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return np.clip(out, 0, 255)
 
 
+def _topup_neighbour_subset(
+    weak: list[int],
+    priors: list[tuple[float, float, float] | None],
+    n: int,
+    max_yaw_deg: float = 60.0,
+    max_pitch_deg: float = 45.0,
+) -> list[int]:
+    """Weakly linked frames plus their neighbours within +/-60 deg yaw and +/-45 deg pitch."""
+    subset = set(weak)
+    for w in weak:
+        pw = priors[w] if w < len(priors) else None
+        if pw is None:
+            subset.update(k % n for k in (w - 2, w - 1, w + 1, w + 2))
+            continue
+        for j in range(n):
+            pj = priors[j]
+            if j == w or pj is None:
+                continue
+            pitch_ok = abs(pj[1] - pw[1]) <= max_pitch_deg
+            # Near the poles yaw is meaningless, so pitch proximity alone decides
+            near_pole = abs(pj[1]) >= 65.0 or abs(pw[1]) >= 65.0
+            yaw_ok = near_pole or abs(_wrap_angle_deg(pj[0] - pw[0])) <= max_yaw_deg
+            if pitch_ok and yaw_ok:
+                subset.add(j)
+    return sorted(subset)
+
+
+def _resolve_pto_image_lines(i_lines: list[str]) -> list[str]:
+    """Replace `name=K` lens links (e.g. `v=0`) with image K's explicit values."""
+    tokens = [line.split() for line in i_lines]
+    resolved: list[str] = []
+    for toks in tokens:
+        out: list[str] = []
+        for tok in toks:
+            m = re.fullmatch(r"([A-Za-z]+)=(\d+)", tok)
+            if m and int(m.group(2)) < len(tokens):
+                name = m.group(1)
+                ref = next(
+                    (t for t in tokens[int(m.group(2))] if re.fullmatch(rf"{name}{_PTO_FLOAT_PATTERN}", t)),
+                    None,
+                )
+                out.append(ref if ref is not None else tok)
+            else:
+                out.append(tok)
+        resolved.append(" ".join(out))
+    return resolved
+
+
+def _targeted_cpfind_topup(
+    cpfind_bin: str,
+    pto_path: Path,
+    job_dir: Path,
+    weak: list[int],
+    priors: list[tuple[float, float, float] | None],
+    n: int,
+) -> dict[str, Any]:
+    """
+    Run cpfind on a sub-project containing only the weak frames and their neighbours, then
+    append the control points that touch a weak frame back into the main project (re-indexed).
+    """
+    subset = _topup_neighbour_subset(weak, priors, n)
+    lines = pto_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    i_lines = [ln for ln in lines if ln.startswith("i ")]
+    header = [ln for ln in lines if ln.startswith(("p ", "m "))]
+    resolved = _resolve_pto_image_lines(i_lines)
+    sub_lines = header + [resolved[k] for k in subset]
+    sub_in = job_dir / "topup_in.pto"
+    sub_out = job_dir / "topup_out.pto"
+    sub_in.write_text("\n".join(sub_lines) + "\n", encoding="utf-8")
+    use_prealigned = all(priors[k] is not None for k in subset)
+    run_cli(
+        [
+            cpfind_bin,
+            *(["--prealigned"] if use_prealigned else []),
+            "--ransaciter=2000",
+            "--ransacdist=35",
+            "--sieve1size=150",
+            "-o",
+            sub_out.name,
+            sub_in.name,
+        ],
+        cwd=job_dir,
+    )
+    weak_set = set(weak)
+    added: list[str] = []
+    for ln in sub_out.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = re.match(r"c n(\d+) N(\d+) (.*)$", ln)
+        if not m:
+            continue
+        a, b = subset[int(m.group(1))], subset[int(m.group(2))]
+        if a in weak_set or b in weak_set:
+            added.append(f"c n{a} N{b} {m.group(3)}")
+    if added:
+        text = pto_path.read_text(encoding="utf-8", errors="ignore").rstrip("\n")
+        pto_path.write_text(text + "\n" + "\n".join(added) + "\n", encoding="utf-8")
+    sub_in.unlink(missing_ok=True)
+    sub_out.unlink(missing_ok=True)
+    stats = {"weak_frames": weak, "subset_frames": len(subset), "control_points_added": len(added), "prealigned": use_prealigned}
+    logger.info("Targeted cpfind top-up: %s", stats)
+    return stats
+
+
 def blend_remapped_with_seams(
     remapped_tifs: list[Path],
     canvas_w: int,
     canvas_h: int,
     is_full_360: bool,
-    seam_method: str = "gc_color",
-    seam_work_width: int = 1024,
+    seam_cost: str = "color",
+    seam_work_width: int = 1280,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """
     Composite nona's remapped RGBA frames with OpenCV graph-cut seam finding + multi-band
@@ -2834,9 +2989,14 @@ def blend_remapped_with_seams(
         small_corners.append((int(round(x * s)), int(round(y * s))))
 
     seam_used = None
-    finders: list[tuple[str, Any]] = []
-    if seam_method == "gc_color":
-        finders.append(("gc_color", lambda: cv2.detail_GraphCutSeamFinder("COST_COLOR")))
+    # COST_COLOR charges a seam for every pixel where the two frames disagree, so it pays to cross a
+    # parallax-misaligned chair/table leg and routes around it. COST_COLOR_GRAD divides that by the
+    # local gradient, which makes cuts *cheaper* along strong edges (thin legs, light rings) - it
+    # is selectable per job (`seam_cost="color_grad"`) for A/B replays, not the default.
+    gc_type = "COST_COLOR_GRAD" if seam_cost == "color_grad" else "COST_COLOR"
+    finders: list[tuple[str, Any]] = [
+        (f"gc_{seam_cost}", lambda: cv2.detail_GraphCutSeamFinder(gc_type, 10000.0, 1000.0)),
+    ]
     finders.append(("dp_color", lambda: cv2.detail_DpSeamFinder("COLOR")))
     finders.append(("voronoi", lambda: cv2.detail.SeamFinder_createDefault(cv2.detail.SeamFinder_VORONOI_SEAM)))
     seam_masks_small = None
@@ -2933,6 +3093,7 @@ def blend_remapped_with_seams(
     canvas[:, :, 3] = np.where(result_mask > 0, 255, 0).astype(np.uint8)
     stats = {
         "seam_finder": seam_used,
+        "seam_work_width": int(round(canvas_w * s)),
         "blender": "multiband",
         "num_bands": num_bands,
         "frames_blended": len(frames),
@@ -3015,6 +3176,7 @@ def stitch_with_hugin(
     pipeline_stats: dict[str, Any] | None = None,
     canvas_cap_w: int = MAX_OUTPUT_CANVAS_WIDTH,
     native_canvas: bool = False,
+    seam_cost: str = "color",
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
@@ -3095,15 +3257,25 @@ def stitch_with_hugin(
                 timer=timer,
             )
             pipeline_stats["matching"] = {"engine": "superpoint+lightglue", **lg_stats}
-            run_cpfind = bool(lg_stats["weakly_linked_frames"]) or lg_stats["control_points"] == 0
-            if run_cpfind:
-                pipeline_stats["matching"]["cpfind_topup"] = True
+            run_cpfind = lg_stats["control_points"] == 0
+            weak = list(lg_stats["weakly_linked_frames"])
+            if weak and not run_cpfind:
+                # Top up ONLY the weakly linked frames and their angular neighbours, never a
+                # full cpfind pass over every frame (which cost ~50s + slower optimisation).
+                with timer.stage("cpfind_targeted"):
+                    try:
+                        pipeline_stats["matching"]["cpfind_topup"] = _targeted_cpfind_topup(
+                            cpfind, pto_path, job_dir, weak, frame_priors, len(image_filenames)
+                        )
+                    except Exception as exc:
+                        logger.warning("Targeted cpfind top-up failed (%s); continuing.", exc)
+                        pipeline_stats["matching"]["cpfind_topup"] = {"error": str(exc)}
         except Exception as exc:
             logger.warning("LightGlue matching unavailable (%s); using cpfind only.", exc)
             pipeline_stats["matching"] = {"engine": "cpfind", "lightglue_error": str(exc)}
 
-    # 2b. cpfind on adjacent frames (--multirow): full fallback when LightGlue is unavailable, or a
-    # top-up when some frames are weakly linked. --celeste (sky/cloud removal for outdoor
+    # 2b. Full cpfind on adjacent frames (--multirow): only when LightGlue is unavailable or found
+    # nothing at all. --celeste (sky/cloud removal for outdoor
     # panoramas) is intentionally omitted: on indoor captures it misclassifies plain painted
     # ceilings as sky and discards them, starving the upper ring of control points.
     if run_cpfind:
@@ -3318,6 +3490,8 @@ def stitch_with_hugin(
             canvas_w=eff_canvas_w,
             canvas_h=eff_canvas_h,
             is_full_360=is_full_360,
+            seam_cost=seam_cost,
+            seam_work_width=SEAM_WORK_WIDTH,
         )
         Image.fromarray(canvas_rgba, mode="RGBA").save(str(stitched_tif), format="TIFF")
         pipeline_stats["blending"] = blend_stats
@@ -3558,9 +3732,13 @@ def _run_stitch_job(
     output_path: Path,
     ai_quality: str = "4k",
     resolution: str | None = None,
+    options: dict[str, Any] | None = None,
 ) -> None:
     timer = StageTimer()
     pipeline_stats: dict[str, Any] = {}
+    options = dict(options or {})
+    if options:
+        pipeline_stats["options"] = options
     try:
         # Durable workers may be retried after a crash: never redo a finished job, and only use
         # frames still on disk (pruned frames from an earlier attempt are already deleted).
@@ -3576,6 +3754,9 @@ def _run_stitch_job(
             frame_priors = [frame_priors[i] for i in present]
         if len(saved_paths) < 2:
             raise RuntimeError("Fewer than 2 uploaded frames are available for this job.")
+
+        if KEEP_JOB_INPUTS and not options.get("replay_of"):
+            _archive_job_inputs(job_id, saved_names, saved_paths, estimated_hfovs, frame_priors, ai_quality, resolution)
 
         _update_stitch_job(
             job_id,
@@ -3634,6 +3815,7 @@ def _run_stitch_job(
                 pipeline_stats=pipeline_stats,
                 canvas_cap_w=canvas_cap_w,
                 native_canvas=native_output,
+                seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
             )
         except Exception as exc:
             hugin_error = str(exc)
@@ -4176,6 +4358,62 @@ def session_start_stitch(session_id: str):
         if output_path.exists():
             output_path.unlink(missing_ok=True)
         return jsonify({"error": f"Failed to queue stitch job: {exc}", "job_id": job_id}), 422
+
+
+@app.route("/replay/<source_job_id>", methods=["POST"])
+def replay_job(source_job_id: str):
+    """
+    Staging only (BORING360_KEEP_INPUTS=1): re-run an archived capture through the current
+    pipeline. JSON body may override `resolution`, `ai_quality` and `seam_cost`.
+    """
+    if not KEEP_JOB_INPUTS:
+        return jsonify({"error": "Replay is disabled on this deployment."}), 404
+    if not _JOB_ID_RE.fullmatch(source_job_id or ""):
+        return jsonify({"error": "Invalid job ID."}), 400
+    src = _input_archive_root() / source_job_id
+    if not (src / "inputs.json").is_file():
+        _reload_modal_storage()
+    if not (src / "inputs.json").is_file():
+        return jsonify({"error": "No archived inputs for that job."}), 404
+
+    meta = json.loads((src / "inputs.json").read_text(encoding="utf-8"))
+    body = request.get_json(silent=True) or {}
+    ai_quality = str(body.get("ai_quality") or meta.get("ai_quality") or "2k")
+    raw_res = body.get("resolution") or meta.get("resolution") or ai_quality
+    resolution = normalize_output_resolution(raw_res)
+    options: dict[str, Any] = {"replay_of": source_job_id}
+    if body.get("seam_cost") in {"color", "color_grad"}:
+        options["seam_cost"] = body["seam_cost"]
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = UPLOAD_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    names: list[str] = list(meta["names"])
+    paths = [job_dir / n for n in names]
+    for n, p in zip(names, paths):
+        shutil.copy2(src / n, p)
+    priors = [tuple(p) if p else None for p in meta.get("priors", [None] * len(names))]
+    output_filename = f"pano_{job_id}.jpg"
+    output_path = OUTPUT_ROOT / output_filename
+    now = time.time()
+    _create_stitch_job(
+        job_id,
+        {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 5,
+            "stage_label": "Replaying archived capture...",
+            "frame_count": len(names),
+            "ai_quality": ai_quality,
+            "replay_of": source_job_id,
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    _launch_stitch_job(
+        (job_id, job_dir, names, paths, list(meta["hfovs"]), priors, output_filename, output_path, ai_quality, resolution, options)
+    )
+    return jsonify({"job_id": job_id, "replay_of": source_job_id, "status": "queued", "options": options}), 202
 
 
 @app.route("/status/<job_id>", methods=["GET"])
