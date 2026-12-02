@@ -2215,6 +2215,9 @@ HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
 NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
 SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
 SEAM_WORK_WIDTH = int(os.environ.get("BORING360_SEAM_WORK_WIDTH", "1280"))
+# Below this pitch the floor is owned by one frame at a time (no slicing of feet/chair base).
+# Set to -90 to disable.
+NADIR_OWNER_PITCH = float(os.environ.get("BORING360_NADIR_OWNER_PITCH", "-60"))
 # Staging: keep each job's input frames + gyro poses so captures can be replayed through
 # pipeline changes without re-shooting (POST /replay/<job_id>). Oldest archives are pruned.
 KEEP_JOB_INPUTS = os.environ.get("BORING360_KEEP_INPUTS") == "1"
@@ -2978,6 +2981,64 @@ def blend_remapped_with_seams(
             ref_cnt[y0:y1, x0:x1][lm] += 1.0
     del ref_sum, ref_cnt
 
+    # 2b. Nadir ownership (full 360 only). The floor directly below the photographer holds their
+    # feet, chair base and tripod/hand - objects within ~0.5m that shift between the downward
+    # shots, so no seam can reconcile them and the graph cut slices them into fragments. Below
+    # NADIR_OWNER_PITCH each pixel is given exclusively to ONE frame: the frame covering the most
+    # of that zone owns everything it covers, the next-best fills only what remains, and so on.
+    # Above the line frames still overlap the owner, so the seam into the floor stays graph-cut.
+    nadir_stats: dict[str, Any] = {}
+    if is_full_360 and NADIR_OWNER_PITCH > -90.0:
+        y_cut = int(round(canvas_h * (90.0 - NADIR_OWNER_PITCH) / 180.0))
+        zone_cover: dict[int, int] = {}
+        for fi, _, pm, px, py in pieces:
+            r0 = max(0, y_cut - py)
+            if r0 < pm.shape[0]:
+                zone_cover[fi] = zone_cover.get(fi, 0) + int(np.count_nonzero(pm[r0:]))
+        ranked = [fi for fi, c in sorted(zone_cover.items(), key=lambda kv: -kv[1]) if c > 0]
+        if len(ranked) >= 2:
+            zone_h = canvas_h - y_cut
+            owner = np.full((zone_h, canvas_w), -1, dtype=np.int32)
+            rank_of = {fi: r for r, fi in enumerate(ranked)}
+            for fi in ranked:  # best-covering frame claims first
+                for pfi, _, pm, px, py in pieces:
+                    if pfi != fi:
+                        continue
+                    box = _clip(px, py, pm.shape[1], pm.shape[0])
+                    if box is None:
+                        continue
+                    x0, y0, x1, y1 = box
+                    y0 = max(y0, y_cut)
+                    if y1 <= y0:
+                        continue
+                    local = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+                    region = owner[y0 - y_cut : y1 - y_cut, x0:x1]
+                    region[(region < 0) & local] = fi
+            removed = 0
+            for pfi, _, pm, px, py in pieces:
+                box = _clip(px, py, pm.shape[1], pm.shape[0])
+                if box is None:
+                    continue
+                x0, y0, x1, y1 = box
+                y0 = max(y0, y_cut)
+                if y1 <= y0:
+                    continue
+                region = owner[y0 - y_cut : y1 - y_cut, x0:x1]
+                local = pm[y0 - py : y1 - py, x0 - px : x1 - px]
+                lose = (region >= 0) & (region != pfi) & (local > 0)
+                k = int(np.count_nonzero(lose))
+                if k:
+                    local[lose] = 0  # pieces are views: the frame's own core mask is updated
+                    removed += k
+            nadir_stats = {
+                "pitch_deg": NADIR_OWNER_PITCH,
+                "owner_frame": ranked[0],
+                "frames_in_zone": len(ranked),
+                "owner_share": round(float(np.count_nonzero(owner == ranked[0])) / max(1, int(np.count_nonzero(owner >= 0))), 3),
+                "overlap_px_removed": removed,
+            }
+            del owner, rank_of
+
     # 3. Seam finding at reduced scale
     s = min(1.0, seam_work_width / float(canvas_w))
     small_imgs, small_masks, small_corners = [], [], []
@@ -3094,6 +3155,7 @@ def blend_remapped_with_seams(
     stats = {
         "seam_finder": seam_used,
         "seam_work_width": int(round(canvas_w * s)),
+        "nadir_ownership": nadir_stats or None,
         "blender": "multiband",
         "num_bands": num_bands,
         "frames_blended": len(frames),
