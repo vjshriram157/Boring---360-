@@ -41,9 +41,10 @@ PAIR_REJECT_DEG = 1.0        # pair median error against the current solution
 # Recovers synthetic distortion exactly (tests case C), so enable it for wide/ultrawide lenses.
 REFINE_DISTORTION = os.environ.get("BORING360_AI_REFINE_DISTORTION", "0") == "1"
 SIGMA_K = 0.25
-# Hard bounds on the shared focal scale (solved focal / focal from the app's HFOV). Real captures
-# so far: 0.998 (357f) and 1.22 (7e10, app over-reports HFOV ~65 vs ~55 deg). Production job
-# 56b8b0ff4994 ran away to 1.47 on weak matches, shrinking every frame and leaving 4.3% holes.
+# Hard bounds on the shared focal scale (solved focal / focal from the app's HFOV). With the old
+# angle-only cost, noisy captures drifted upward (7e10: 1.22; prod 56b8b0ff4994: 1.47, which shrank
+# every frame and left 4.3% holes); the cost is now pixel-scaled (see residuals), the bounds stay
+# as a backstop.
 FOCAL_SCALE_MIN = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MIN", "0.8"))
 FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.25"))
 
@@ -133,7 +134,11 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
     def residuals(x):
         Rs, fs, k = unpack(x)
         wi, wj = world_rays(Rs, fs, k)
-        parts = [sqrt_w * np.cross(wi, wj).ravel() / SIGMA_MATCH_RAD,
+        # Scale the angular residual by fs so it is measured in (source) pixels: a pure ray-angle
+        # cost shrinks for every match as focal grows, so noisy/parallax captures dragged the shared
+        # focal upward (7e10: 1.22, prod 25fff5b6629b: 1.25 at the bound, 56b8b0ff4994: 1.47)
+        # and shrank the frames until the sphere had gaps. Identical to the old cost at fs = 1.
+        parts = [sqrt_w * np.cross(wi, wj).ravel() * (fs / SIGMA_MATCH_RAD),
                  np.cross(Rs[pk][:, :, 2], P_fwd).ravel() / SIGMA_AXIS_RAD]
         if use_roll_prior:
             parts.append(np.cross(Rs[pk][:, :, 0], P_right).ravel() / sigma_roll)
@@ -175,7 +180,8 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
     x, nfev = x0, 0
     pair_ok = np.ones(PID.max() + 1, bool)
     for it in range(IRLS_ROUNDS):
-        wi, wj = world_rays(*unpack(x))
+        Rs_it, fs_it, k_it = unpack(x)
+        wi, wj = world_rays(Rs_it, fs_it, k_it)
         ang = np.degrees(np.arccos(np.clip(np.sum(wi * wj, axis=1), -1, 1)))
         if it >= 1 and refine_dist:
             # re-judge every pair against the current solution: border-heavy pairs that only
@@ -188,7 +194,7 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
             sel = PID == pid
             if np.median(ang[sel]) > gate:
                 pair_ok[pid] = False
-        r = np.linalg.norm(np.cross(wi, wj), axis=1) / SIGMA_MATCH_RAD
+        r = np.linalg.norm(np.cross(wi, wj), axis=1) * (fs_it / SIGMA_MATCH_RAD)
         c = HUBER_C if it else HUBER_C * 20  # first round: only drop gross outliers
         w = np.where(r <= c, 1.0, c / np.maximum(r, 1e-12)) * pair_ok[PID]
         sqrt_w[:] = np.repeat(np.sqrt(w), 3)

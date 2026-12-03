@@ -111,8 +111,38 @@ def main() -> int:
         align.REFINE_DISTORTION = False
     print("\n-- case D: focal runaway guard (app says 25 deg HFOV for a 65 deg lens -> holes -> must refuse)")
     check_coverage_guard(tex)
+    print("\n-- case E: small gaps are filled (incl. one across the 0/360 seam), big gaps refuse")
+    check_hole_fill()
     print("\nai_stitcher geometry test passed")
     return 0
+
+
+def check_hole_fill() -> None:
+    """Prod job 25fff5b6629b passed the 99.5% guard with a black floor wedge; such gaps must be
+    inpainted, and a single gap over MAX_HOLE_FRACTION must raise (Hugin fallback)."""
+    W, H = 1024, 512
+    yy, xx = np.mgrid[0:H, 0:W]
+    pano = np.dstack([(xx * 255 // W), (yy * 255 // H), np.full((H, W), 128)]).astype(np.uint8)
+    valid = np.ones((H, W), bool)
+    valid[400:410, 300:340] = False       # floor wedge
+    valid[100:103, 500:503] = False       # speck
+    valid[200:208, :6] = False            # gap across the seam
+    valid[200:208, -6:] = False
+    src = pano.copy()
+    pano[~valid] = 0
+    out, info = engine.fill_small_holes(pano, valid)
+    print(f"holes {info['holes']} filled_px {info['filled_px']} largest {info['largest_hole_pct']}%")
+    assert out.shape == pano.shape and (out[~valid] > 0).all(), "gaps left black"
+    assert np.abs(out[~valid].astype(int) - src[~valid].astype(int)).mean() < 25, "fill does not match surroundings"
+    assert (out[valid] == pano[valid]).all(), "covered pixels changed"
+    big = np.ones((H, W), bool)
+    big[100:160, 100:160] = False  # 0.69% of the sphere
+    try:
+        engine.fill_small_holes(pano.copy(), big)
+    except RuntimeError as exc:
+        print(f"refused as expected: {exc}")
+    else:
+        raise AssertionError("large gap was filled instead of refused")
 
 
 def check_coverage_guard(tex: np.ndarray) -> None:

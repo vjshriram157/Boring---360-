@@ -34,6 +34,43 @@ COMPOSE_INTERP = cv2.INTER_CUBIC
 # Minimum filled fraction of the sphere. Good captures reach 99.9-100%; job 56b8b0ff4994 shipped
 # at 95.7% with black holes. Below this the engine raises so the job falls back to Hugin.
 MIN_COVERAGE = float(os.environ.get("BORING360_AI_MIN_COVERAGE", "0.995"))
+# Gaps that pass MIN_COVERAGE are filled (cv2.inpaint, Telea) instead of shipping black: prod job
+# 25fff5b6629b passed at 99.87% with a black floor wedge and specks. Any single gap larger than
+# this fraction of the sphere is too big to fill believably, so the job falls back to Hugin.
+MAX_HOLE_FRACTION = float(os.environ.get("BORING360_AI_MAX_HOLE_FRACTION", "0.002"))
+HOLE_PAD_PX = 16
+
+
+def fill_small_holes(pano: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Inpaint the uncovered pixels of an equirect pano in place (horizontal wrap aware).
+    Raises RuntimeError if any single gap exceeds MAX_HOLE_FRACTION of the sphere."""
+    H, W = valid.shape
+    void = (~valid).astype(np.uint8)
+    info = {"holes": 0, "filled_px": 0, "largest_hole_pct": 0.0}
+    if not void.any():
+        return pano, info
+    p = min(W // 4, 256)  # wrap pad so a gap crossing the 0/360 seam is one component
+    vpad = np.concatenate([void[:, -p:], void, void[:, :p]], axis=1)
+    ipad = np.concatenate([pano[:, -p:], pano, pano[:, :p]], axis=1)
+    ncomp, labels, cstats, _ = cv2.connectedComponentsWithStats(vpad, connectivity=8)
+    largest = 0
+    for c in range(1, ncomp):
+        x, y, w, h, area = (int(v) for v in cstats[c])
+        if x + w <= p or x >= p + W:
+            continue  # lies only in the wrap pad: its twin inside the canvas is handled
+        largest = max(largest, area)
+        if area > MAX_HOLE_FRACTION * H * W:
+            raise RuntimeError(f"ai_stitcher gap of {100 * area / (H * W):.2f}% of the sphere "
+                               f"> {100 * MAX_HOLE_FRACTION:.2f}%")
+        x0, y0 = max(0, x - HOLE_PAD_PX), max(0, y - HOLE_PAD_PX)
+        x1, y1 = min(vpad.shape[1], x + w + HOLE_PAD_PX), min(H, y + h + HOLE_PAD_PX)
+        m = (labels[y0:y1, x0:x1] == c).astype(np.uint8) * 255
+        ipad[y0:y1, x0:x1] = cv2.inpaint(np.ascontiguousarray(ipad[y0:y1, x0:x1]), m, 5, cv2.INPAINT_TELEA)
+        info["holes"] += 1
+    out = np.ascontiguousarray(ipad[:, p:p + W])
+    info["filled_px"] = int(void.sum())
+    info["largest_hole_pct"] = round(100 * largest / (H * W), 4)
+    return out, info
 
 # Optional remote matcher (e.g. the Modal T4 GpuWorker): fn(list[bytes], pairs) -> MatchReport
 _REMOTE_MATCHER: Callable[..., matching.MatchReport] | None = None
@@ -150,6 +187,8 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
         # Never ship a sphere with holes: app._run_stitch_job catches this and runs Hugin instead.
         raise RuntimeError(f"ai_stitcher coverage {100 * coverage:.2f}% < {100 * MIN_COVERAGE:.1f}% "
                            f"(focal_scale {ba.get('focal_scale')}, pairs_rejected {ba.get('pairs_rejected')})")
+    with timer.stage("ai_fill"):
+        pano, stats["holes"] = fill_small_holes(pano, valid)
 
     with timer.stage("ai_encode"):
         output_path = Path(output_path)
@@ -157,5 +196,6 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
             raise RuntimeError("failed to write panorama")
 
     stats["engine"] = "ai_stitcher"
-    healing = {"regions_healed": 0, "repaired_area_pct": 0.0, "void_px": int((~valid).sum()), "seam_px": 0, "smudge_px": 0}
+    healing = {"regions_healed": stats["holes"]["holes"], "repaired_area_pct": round(100 * (1 - coverage), 3),
+               "void_px": 0, "seam_px": 0, "smudge_px": 0}
     return W, H, 360.0, 180.0, True, healing
