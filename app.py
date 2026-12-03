@@ -362,6 +362,18 @@ def parse_angles_form_priors(
     return parse_poses_form_priors(raw_angles, filenames)
 
 
+FULL_FRAME_DIAGONAL_MM = 43.267  # 36 x 24 mm
+
+
+def hfov_from_focal35(fl35: float, width: int, height: int) -> float:
+    """Horizontal FOV (deg) of an upright width x height image from its 35mm-equivalent focal
+    length. The equivalence is defined on the diagonal, so the horizontal span is the full-frame
+    diagonal scaled by width/diagonal (36 mm for 3:2 landscape, ~26 mm for 3:4 portrait)."""
+    span_mm = FULL_FRAME_DIAGONAL_MM * width / math.hypot(width, height)
+    hfov = 2.0 * math.degrees(math.atan(span_mm / (2.0 * fl35)))
+    return round(max(35.0, min(115.0, hfov)), 1)
+
+
 def estimate_hfov_from_pil(pil_img: Image.Image, width: int, height: int) -> float:
     """
     Estimate horizontal field of view (degrees) for upright post-EXIF dimensions.
@@ -383,10 +395,7 @@ def estimate_hfov_from_pil(pil_img: Image.Image, width: int, height: int) -> flo
     aspect = width / max(1.0, float(height))
     is_portrait = height > width
     if fl35 is not None:
-        # 35mm full-frame reference width (36mm landscape, scaled by aspect in portrait)
-        sensor_span_mm = 36.0 * aspect if is_portrait else 36.0
-        hfov = 2.0 * math.degrees(math.atan(sensor_span_mm / (2.0 * fl35)))
-        return round(max(35.0, min(115.0, hfov)), 1)
+        return hfov_from_focal35(fl35, width, height)
 
     # Calibrated mobile primary camera baseline (65.0° portrait, 68.0° landscape)
     if is_portrait:
@@ -4331,6 +4340,15 @@ def session_upload_frame(session_id: str):
         file_storage.save(str(raw_path))
         hfov = prepare_input_image(raw_path, tmp_norm_path)
         os.replace(tmp_norm_path, final_norm_path)
+        # The mobile app re-encodes frames before upload (EXIF lost), so it sends the capture's
+        # EXIF focal length as form fields; without it the HFOV is the 65 deg default.
+        hfov_source = "server_estimate"  # file EXIF if present, else the 65 deg default
+        focal_35 = _parse_optional_float(request.form.get("focal_35mm"))
+        focal_mm = _parse_optional_float(request.form.get("focal_mm"))
+        if focal_35 is not None and 8.0 <= focal_35 <= 300.0:
+            with Image.open(final_norm_path) as norm_img:
+                hfov = hfov_from_focal35(focal_35, *norm_img.size)
+            hfov_source = "app_exif"
 
         frame_meta = {
             "index": frame_index,
@@ -4339,6 +4357,9 @@ def session_upload_frame(session_id: str):
             "pitch": _parse_optional_float(request.form.get("pitch")),
             "roll": _parse_optional_float(request.form.get("roll")),
             "hfov": float(hfov),
+            "hfov_source": hfov_source,
+            "focal_35mm": focal_35,
+            "focal_mm": focal_mm,
             "saved_at": time.time(),
         }
         tmp_meta_path = session_dir / f"tmp_meta_{frame_index:03d}_{unique_suffix}.json"
@@ -4437,6 +4458,9 @@ def session_start_stitch(session_id: str):
     estimated_hfovs: list[float] = []
     frame_priors: list[tuple[float, float, float] | None] = []
     match_keys: list[str] = []
+    lens_sources: list[str] = []
+    lens_f35: list[float] = []
+    lens_fmm: list[float] = []
 
     raw_poses = (
         payload.get("poses")
@@ -4461,6 +4485,11 @@ def session_start_stitch(session_id: str):
                     hfov_val = _parse_optional_float(meta.get("hfov"))
                     if hfov_val is not None and 20.0 <= hfov_val <= 140.0:
                         hfov = hfov_val
+                    lens_sources.append(str(meta.get("hfov_source") or "unknown"))
+                    for key, bucket in (("focal_35mm", lens_f35), ("focal_mm", lens_fmm)):
+                        val = _parse_optional_float(meta.get(key))
+                        if val is not None:
+                            bucket.append(val)
                     target_id = meta.get("target_id")
                     if isinstance(target_id, str) and target_id.strip():
                         target_key = f"sphere_{target_id.strip()}.jpg"
@@ -4504,6 +4533,12 @@ def session_start_stitch(session_id: str):
                 "ai_quality": ai_quality,
                 "created_at": now,
                 "updated_at": now,
+                "lens": {
+                    "hfov_median": round(statistics.median(estimated_hfovs), 1) if estimated_hfovs else None,
+                    "sources": {s: lens_sources.count(s) for s in sorted(set(lens_sources))},
+                    "focal_35mm_median": round(statistics.median(lens_f35), 2) if lens_f35 else None,
+                    "focal_mm_median": round(statistics.median(lens_fmm), 3) if lens_fmm else None,
+                },
             },
         )
         _commit_modal_storage()

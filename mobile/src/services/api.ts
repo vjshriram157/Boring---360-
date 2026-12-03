@@ -876,6 +876,8 @@ export function stitchPanorama(
               formData.append('target_id', frame.angles.targetId);
             }
           }
+          if (frame.lens?.focal35mm) formData.append('focal_35mm', String(frame.lens.focal35mm));
+          if (frame.lens?.focalMm) formData.append('focal_mm', String(frame.lens.focalMm));
 
           await xhrMultipartPost(
             `${base}/session/${encodeURIComponent(sessionId)}/frame`,

@@ -28,6 +28,7 @@ import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
 import { colors, monoFont, radii } from '../theme';
 import type {
+  FrameLens,
   SelectedFrame,
   SphereTarget,
   StitchProgress,
@@ -89,6 +90,31 @@ const DEFAULT_BASIS = getCameraBasis(0, Math.PI / 2, 0);
 /** Fraction of the previous frame shown by the onion-skin overlap guide. */
 const ONION_OVERLAP = 0.35;
 const RAD_TO_DEG = 180 / Math.PI;
+
+/** EXIF numbers arrive as numbers or rational strings ("543/100") depending on platform. */
+function exifNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === 'string') {
+    const [num, den] = value.split('/').map(Number);
+    const v = den ? num / den : num;
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Lens data from the capture's EXIF. Upload re-encodes each frame (ImageManipulator), which drops
+ * EXIF, so without this the server always assumed a 65° lens.
+ */
+function readExifLens(exif: unknown): FrameLens | undefined {
+  if (!exif || typeof exif !== 'object') return undefined;
+  const tags = exif as Record<string, unknown>;
+  const lens: FrameLens = {
+    focal35mm: exifNumber(tags.FocalLengthIn35mmFilm),
+    focalMm: exifNumber(tags.FocalLength),
+  };
+  return lens.focal35mm || lens.focalMm ? lens : undefined;
+}
 
 function formatElapsed(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
@@ -577,6 +603,7 @@ function GuidedCaptureScreenInner({
             height: photo.height,
             source: 'camera',
             targetId: target.id,
+            lens: readExifLens(photo.exif),
             angles: {
               yaw: Math.round(postRelYaw * 10) / 10,
               pitch: postLivePitch,

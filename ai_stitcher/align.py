@@ -44,9 +44,12 @@ SIGMA_K = 0.25
 # Hard bounds on the shared focal scale (solved focal / focal from the app's HFOV). With the old
 # angle-only cost, noisy captures drifted upward (7e10: 1.22; prod 56b8b0ff4994: 1.47, which shrank
 # every frame and left 4.3% holes); the cost is now pixel-scaled (see residuals), the bounds stay
-# as a backstop.
+# as a backstop. Max 1.4 (~49 deg for the app's 65 deg default): with the unbiased cost, prod
+# captures 25fff5b6629b and 80b28a212aa3 still pinned the old 1.25 bound, i.e. the current phone's
+# lens is narrower than 65 deg (the app's capture guide assumes 50 deg). Coverage guard + gap fill
+# still refuse/repair undersized frames.
 FOCAL_SCALE_MIN = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MIN", "0.8"))
-FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.25"))
+FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.4"))
 
 
 def priors_have_roll(priors: list) -> bool:

@@ -29,6 +29,15 @@ export interface SelectedFrame {
   source: 'camera' | 'gallery';
   targetId?: string;
   angles?: FrameAngles;
+  /** Lens data from the camera's EXIF (lost when the frame is re-encoded for upload). */
+  lens?: FrameLens;
+}
+
+export interface FrameLens {
+  /** EXIF FocalLengthIn35mmFilm (mm); lets the server compute the real field of view. */
+  focal35mm?: number;
+  /** EXIF FocalLength (mm, physical); diagnostic only. */
+  focalMm?: number;
 }
 
 export interface HealthResponse {
