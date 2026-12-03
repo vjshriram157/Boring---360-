@@ -3,7 +3,9 @@ import { FlatList, Modal, Pressable, StyleSheet, Text, useWindowDimensions, View
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GalleryCard } from './GalleryCard';
-import { confirmDeletePanorama, saveToPhoneGallery, sharePanorama } from '../services/galleryActions';
+import { confirmDeletePanorama, saveToPhoneGallery } from '../services/galleryActions';
+import type { SharePanoramaInput } from '../services/shareLinks';
+import { ShareSheetModal } from './ShareSheetModal';
 import { colors, radii } from '../theme';
 import type { SavedPanoramaItem } from '../types';
 
@@ -25,6 +27,7 @@ export function GalleryScreen({ items, captureDisabled, onBack, onOpen, onDelete
   const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const [menuItem, setMenuItem] = useState<SavedPanoramaItem | null>(null);
+  const [shareItem, setShareItem] = useState<SharePanoramaInput | null>(null);
 
   const contentWidth = Math.min(windowWidth, MAX_CONTENT_WIDTH) - H_PADDING * 2;
   const cardWidth = Math.floor((contentWidth - GAP) / 2);
@@ -34,7 +37,15 @@ export function GalleryScreen({ items, captureDisabled, onBack, onOpen, onDelete
     setMenuItem(null);
     if (!item) return;
     if (action === 'save') void saveToPhoneGallery(item.fileUri);
-    else if (action === 'share') void sharePanorama(item.fileUri, item.title);
+    else if (action === 'share') {
+      setShareItem({
+        jobId: item.jobId,
+        title: item.title,
+        haov: item.haov,
+        vaov: item.vaov,
+        getLocalFileUri: async () => item.fileUri,
+      });
+    }
     else confirmDeletePanorama(() => onDelete(item.id));
   };
 
@@ -98,11 +109,13 @@ export function GalleryScreen({ items, captureDisabled, onBack, onOpen, onDelete
               {menuItem?.title} · {menuItem?.qualityLabel}
             </Text>
             <SheetRow icon="download-outline" label="Save to Phone Gallery" onPress={() => runMenuAction('save')} />
-            <SheetRow icon="share-outline" label="Share" onPress={() => runMenuAction('share')} />
+            <SheetRow icon="share-social-outline" label="Share…" onPress={() => runMenuAction('share')} />
             <SheetRow icon="trash-outline" label="Delete" danger onPress={() => runMenuAction('delete')} />
           </View>
         </Pressable>
       </Modal>
+
+      <ShareSheetModal visible={shareItem !== null} input={shareItem} onClose={() => setShareItem(null)} />
     </View>
   );
 }

@@ -53,6 +53,7 @@ image = (
         "libgl1",
         "libglib2.0-0",
         "git",
+        "ffmpeg",  # shared-link pan videos (H.264 via libx264)
     )
     .pip_install(
         "Flask>=3.1.0",
@@ -113,6 +114,7 @@ image = (
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
     .add_local_file(ROOT_DIR / "ai_enhancer.py", "/app/ai_enhancer.py")
     .add_local_file(ROOT_DIR / "deep_matcher.py", "/app/deep_matcher.py")
+    .add_local_file(ROOT_DIR / "share_render.py", "/app/share_render.py")
     .add_local_dir(ROOT_DIR / "ai_stitcher", "/app/ai_stitcher",
                    ignore=["bench_data", "bench_results", "**/__pycache__"])
     .add_local_dir(ROOT_DIR / "templates", "/app/templates")

@@ -16,9 +16,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
 import { downloadPanoramaWithRetry, qualityLabelForWidth } from '../services/collectionStorage';
-import { confirmDeletePanorama, saveToPhoneGallery, sharePanorama } from '../services/galleryActions';
+import { confirmDeletePanorama, saveToPhoneGallery } from '../services/galleryActions';
+import type { SharePanoramaInput } from '../services/shareLinks';
 import { getViewerPreviewUri } from '../services/viewerPreview';
 import { buildViewerHtml } from './panoramaViewerHtml';
+import { ShareSheetModal } from './ShareSheetModal';
 import { colors, monoFont, radii } from '../theme';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
 
@@ -61,7 +63,8 @@ export function PanoramaViewerModal({
   const [gyroActive, setGyroActive] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [tinyPlanetMode, setTinyPlanetMode] = useState(false);
-  const [busyAction, setBusyAction] = useState<'save' | 'share' | null>(null);
+  const [busyAction, setBusyAction] = useState<'save' | null>(null);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const { width: windowWidth } = useWindowDimensions();
   const compactHud = windowWidth < 420;
@@ -121,6 +124,7 @@ export function PanoramaViewerModal({
       setAutoRotate(false);
       setTinyPlanetMode(false);
       setBusyAction(null);
+      setShareSheetOpen(false);
       setResolvedImageUrl(null);
       return;
     }
@@ -353,16 +357,20 @@ export function PanoramaViewerModal({
     }
   };
 
-  const handleShare = async () => {
+  const shareInput = useMemo<SharePanoramaInput | null>(() => {
+    if (!item) return null;
+    return {
+      jobId: item.job_id,
+      title: galleryEntry?.title ?? (item.is_full_360 === false ? 'Wide Panorama' : '360° Room'),
+      haov: item.haov,
+      vaov: item.vaov,
+      getLocalFileUri: localFileUri,
+    };
+  }, [item, galleryEntry?.title, localFileUri]);
+
+  const handleShare = () => {
     if (!item || busyAction) return;
-    setBusyAction('share');
-    try {
-      await sharePanorama(await localFileUri(), galleryEntry?.title ?? '360° panorama');
-    } catch (err) {
-      Alert.alert('Share Failed', err instanceof Error ? err.message : 'Unable to share the panorama.');
-    } finally {
-      setBusyAction(null);
-    }
+    setShareSheetOpen(true);
   };
 
   const handleDelete = () => {
@@ -537,11 +545,7 @@ export function PanoramaViewerModal({
             style={styles.hudIconBtn}
             accessibilityLabel="Share panorama"
           >
-            {busyAction === 'share' ? (
-              <ActivityIndicator size="small" color={colors.textPrimary} />
-            ) : (
-              <Ionicons name="share-outline" size={18} color={colors.textPrimary} />
-            )}
+            <Ionicons name="share-social-outline" size={18} color={colors.textPrimary} />
           </Pressable>
           {galleryEntry && onDelete ? (
             <Pressable onPress={handleDelete} style={styles.hudIconBtn} accessibilityLabel="Delete panorama">
@@ -581,6 +585,12 @@ export function PanoramaViewerModal({
           </View>
 
         </View>
+
+        <ShareSheetModal
+          visible={shareSheetOpen}
+          input={shareInput}
+          onClose={() => setShareSheetOpen(false)}
+        />
       </View>
     </Modal>
   );

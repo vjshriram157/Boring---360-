@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  {% if unavailable %}
+  <title>Link unavailable · Boring360</title>
+  <meta name="robots" content="noindex, nofollow" />
+  {% else %}
+  <title>{{ og.title }} · Boring360</title>
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <meta name="description" content="{{ og.description }}" />
+  <!-- Open Graph: WhatsApp / Facebook / Telegram / iMessage read these for the preview card -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Boring360" />
+  <meta property="og:title" content="{{ og.title }} · 360° view" />
+  <meta property="og:description" content="{{ og.description }}" />
+  <meta property="og:url" content="{{ og.url }}" />
+  <meta property="og:image" content="{{ og.image }}" />
+  <meta property="og:image:secure_url" content="{{ og.image }}" />
+  <meta property="og:image:type" content="image/jpeg" />
+  <meta property="og:image:width" content="{{ og.image_width }}" />
+  <meta property="og:image:height" content="{{ og.image_height }}" />
+  <meta property="og:image:alt" content="Preview of a 360° panorama" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="{{ og.title }} · 360° view" />
+  <meta name="twitter:description" content="{{ og.description }}" />
+  <meta name="twitter:image" content="{{ og.image }}" />
+  {% endif %}
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0A1F15" />
+  <style>
+    :root {
+      --canvas: #0A1F15;
+      --ink: #F6FAF1;
+      --muted: rgba(246, 250, 241, 0.72);
+      --accent: #A0EA3D;
+      --accent-ink: #0A1F15;
+      --glass: rgba(10, 31, 21, 0.62);
+      --border: rgba(246, 250, 241, 0.16);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--canvas); color: var(--ink);
+      font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior: none;
+    }
+    #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+    #gl:active { cursor: grabbing; }
+    .glass {
+      background: var(--glass); border: 1px solid var(--border);
+      -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    }
+    header {
+      position: fixed; top: 0; left: 0; right: 0;
+      padding: calc(env(safe-area-inset-top) + 12px) 14px 0;
+      display: flex; align-items: center; gap: 8px; pointer-events: none;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+      border-radius: 999px; font-weight: 700; font-size: 13px; white-space: nowrap;
+    }
+    .pill.accent { background: var(--accent); color: var(--accent-ink); border: 0; }
+    .title { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .controls {
+      position: fixed; left: 50%; transform: translateX(-50%);
+      bottom: calc(env(safe-area-inset-bottom) + 18px);
+      display: flex; gap: 8px; padding: 6px; border-radius: 999px;
+    }
+    .controls button {
+      appearance: none; border: 0; background: transparent; color: var(--ink);
+      height: 44px; min-width: 44px; padding: 0 14px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      font: inherit; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    .controls button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+    .controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .controls svg { width: 20px; height: 20px; flex: none; }
+    .controls .label { display: none; }
+    @media (min-width: 480px) { .controls .label { display: inline; } }
+    #hint {
+      position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      padding: 12px 18px; border-radius: 14px; font-weight: 600; text-align: center;
+      pointer-events: none; transition: opacity .6s ease; opacity: 0;
+    }
+    #hint.show { opacity: 1; }
+    #status {
+      position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 14px; padding: 28px; text-align: center; background: var(--canvas);
+    }
+    #status .bar { width: min(240px, 70vw); height: 4px; border-radius: 2px; background: rgba(246,250,241,.15); overflow: hidden; }
+    #status .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+    #status h1 { font-size: 18px; }
+    #status p { color: var(--muted); max-width: 320px; }
+    #status button {
+      margin-top: 4px; padding: 11px 20px; border: 0; border-radius: 10px;
+      background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 14px;
+    }
+    .brand { position: fixed; right: 14px; bottom: calc(env(safe-area-inset-bottom) + 84px); font-size: 11px; color: var(--muted); pointer-events: none; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+{% if unavailable %}
+  <div id="status">
+    <h1>This 360° link is no longer available</h1>
+    <p>It may have expired or been switched off by the person who shared it.</p>
+  </div>
+{% else %}
+  <canvas id="gl" aria-label="Interactive 360° panorama. Drag to look around, pinch to zoom."></canvas>
+
+  <header>
+    <span class="pill accent">360°</span>
+    <span class="pill glass title">{{ og.title }}</span>
+  </header>
+
+  <div id="hint" class="glass">Drag to look around<br /><small style="font-weight:500;color:var(--muted)">Pinch to zoom · tap Motion to use your phone</small></div>
+
+  <nav class="controls glass" aria-label="Viewer controls">
+    <button id="btnGyro" type="button" aria-pressed="false" title="Look around by moving your phone">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg>
+      <span class="label">Motion</span>
+    </button>
+    <button id="btnPlanet" type="button" aria-pressed="false" title="Tiny planet view">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M3 15c2.5 2 15.5-1.5 18-6"/></svg>
+      <span class="label">Planet</span>
+    </button>
+    <button id="btnRotate" type="button" aria-pressed="true" title="Auto-rotate">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
+      <span class="label">Rotate</span>
+    </button>
+    <button id="btnFull" type="button" aria-pressed="false" title="Full screen">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      <span class="label">Full screen</span>
+    </button>
+  </nav>
+
+  <div class="brand">Shared with Boring360 · link expires {{ og.expires }}</div>
+
+  <div id="status" role="status">
+    <h1>Loading 360° view…</h1>
+    <div class="bar"><i id="progress"></i></div>
+    <p id="statusMsg"></p>
+    <button id="retry" type="button" class="hidden">Try again</button>
+  </div>
+
+  <script>
+  (function () {
+    'use strict';
+    var CFG = {{ cfg | tojson }};
+    var DEG = Math.PI / 180;
+
+    var canvas = document.getElementById('gl');
+    var statusEl = document.getElementById('status');
+    var statusTitle = statusEl.querySelector('h1');
+    var statusMsg = document.getElementById('statusMsg');
+    var progressEl = document.getElementById('progress');
+    var retryBtn = document.getElementById('retry');
+    var hintEl = document.getElementById('hint');
+
+    function fail(title, msg) {
+      statusEl.classList.remove('hidden');
+      statusTitle.textContent = title;
+      statusMsg.textContent = msg || '';
+      progressEl.parentNode.classList.add('hidden');
+      retryBtn.classList.remove('hidden');
+    }
+
+    // ---- WebGL setup: WebGL2 handles NPOT textures with REPEAT; WebGL1 needs power-of-two ----
+    var glOpts = { antialias: false, alpha: false, depth: false, stencil: false, preserveDrawingBuffer: false };
+    // `?gl=1` forces the WebGL1 path, for testing older phones.
+    var gl = /[?&]gl=1\b/.test(location.search) ? null : canvas.getContext('webgl2', glOpts);
+    var isGL2 = !!gl;
+    if (!gl) gl = canvas.getContext('webgl', glOpts) || canvas.getContext('experimental-webgl', glOpts);
+    if (!gl) { fail('3D view unavailable', 'This browser does not support WebGL. Try opening the link in Chrome or Safari.'); return; }
+
+    var VS = 'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }';
+    var FS = [
+      'precision highp float;',
+      'varying vec2 vUv;',
+      'uniform sampler2D uTex;',
+      'uniform float uAspect, uYaw, uPitch, uHfov, uStereo, uHaov, uVaov;',
+      'void main(){',
+      '  float k = clamp(uStereo, 0.0, 1.0);',
+      '  float scale = tan(uHfov / (2.0 * (1.0 + k)));',
+      '  float px = vUv.x * scale;',
+      '  float py = vUv.y * scale / max(0.25, uAspect);',
+      '  float s2 = px*px + py*py;',
+      '  float t = (k + sqrt(max(0.0, 1.0 + (1.0 - k*k) * s2))) / (s2 + 1.0);',
+      '  vec3 d = normalize(vec3(t*px, t*py, t - k));',
+      '  float cp = cos(uPitch), sp = sin(uPitch);',
+      '  d = vec3(d.x, d.y*cp + d.z*sp, -d.y*sp + d.z*cp);',
+      '  float cy = cos(uYaw), sy = sin(uYaw);',
+      '  d = vec3(d.x*cy + d.z*sy, d.y, -d.x*sy + d.z*cy);',
+      '  float u = 0.5 + atan(d.x, d.z) / uHaov;',
+      '  float v = 0.5 - asin(clamp(d.y, -1.0, 1.0)) / uVaov;',
+      '  if ((uHaov < 6.2 && (u < 0.0 || u > 1.0)) || (uVaov < 3.12 && (v < 0.0 || v > 1.0))) {',
+      '    gl_FragColor = vec4(0.04, 0.12, 0.08, 1.0); return;',
+      '  }',
+      '  gl_FragColor = texture2D(uTex, vec2(fract(u), clamp(v, 0.001, 0.999)));',
+      '}'
+    ].join('\n');
+
+    function shader(type, src) {
+      var s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader');
+      return s;
+    }
+    var prog;
+    try {
+      prog = gl.createProgram();
+      gl.attachShader(prog, shader(gl.VERTEX_SHADER, VS));
+      gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, FS));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || 'link');
+    } catch (e) { fail('3D view unavailable', 'Your device could not start the 360° renderer.'); return; }
+    gl.useProgram(prog);
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    var aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    var U = {};
+    ['uTex', 'uAspect', 'uYaw', 'uPitch', 'uHfov', 'uStereo', 'uHaov', 'uVaov'].forEach(function (n) { U[n] = gl.getUniformLocation(prog, n); });
+
+    var haov = Math.max(30, Math.min(360, CFG.haov || 360));
+    var vaov = Math.max(20, Math.min(180, CFG.vaov || 180));
+    var full = haov >= 355;
+    var tex = gl.createTexture();
+
+    // ---- View state ----
+    var initialHfov = full ? 100 : Math.min(100, Math.max(45, haov * 0.72));
+    var S = { yaw: 0, pitch: 0, hfov: initialHfov, stereo: 0, planet: false, rotate: true, vy: 0, vp: 0, ready: false };
+    var anim = null, dragging = false, interacted = false;
+
+    function wrap(y) { return ((y + 180) % 360 + 360) % 360 - 180; }
+    function clampYaw(y) { return full ? wrap(y) : Math.max(-haov / 2, Math.min(haov / 2, y)); }
+    function clampPitch(p) {
+      if (S.planet || S.stereo > 0.15) return Math.max(-90, Math.min(90, p));
+      var lim = Math.min(89.5, vaov / 2);
+      return Math.max(-lim, Math.min(lim, p));
+    }
+    function clampHfov(f) {
+      return S.planet || S.stereo > 0.35 ? Math.max(120, Math.min(315, f)) : Math.max(30, Math.min(120, f));
+    }
+
+    function resize() {
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      var w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+      var h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+    }
+    function draw() {
+      resize();
+      gl.uniform1i(U.uTex, 0);
+      gl.uniform1f(U.uAspect, canvas.width / Math.max(1, canvas.height));
+      gl.uniform1f(U.uYaw, S.yaw * DEG);
+      gl.uniform1f(U.uPitch, S.pitch * DEG);
+      gl.uniform1f(U.uHfov, S.hfov * DEG);
+      gl.uniform1f(U.uStereo, S.stereo);
+      gl.uniform1f(U.uHaov, haov * DEG);
+      gl.uniform1f(U.uVaov, vaov * DEG);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    function ease(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+    function animateTo(pitch, hfov, stereo, ms, yaw) {
+      S.vy = S.vp = 0;
+      var ty = typeof yaw === 'number' ? yaw : S.yaw;
+      anim = { t0: performance.now(), ms: ms || 700, y0: S.yaw, dy: wrap(ty - S.yaw), p0: S.pitch, p1: pitch, f0: S.hfov, f1: hfov, s0: S.stereo, s1: stereo };
+    }
+
+    var last = performance.now();
+    function loop(now) {
+      var dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+      last = now;
+      if (anim) {
+        var r = Math.min(1, (now - anim.t0) / anim.ms), e = ease(r);
+        S.yaw = anim.y0 + anim.dy * e;
+        S.pitch = anim.p0 + (anim.p1 - anim.p0) * e;
+        S.hfov = anim.f0 + (anim.f1 - anim.f0) * e;
+        S.stereo = anim.s0 + (anim.s1 - anim.s0) * e;
+        if (r >= 1) { S.yaw = clampYaw(S.yaw); anim = null; }
+      } else if (!dragging) {
+        if (S.rotate && !gyro.on) {
+          if (full) S.yaw = wrap(S.yaw + dt * 8);
+          else { rotDir = (S.yaw >= haov / 2 - 2) ? -1 : (S.yaw <= -haov / 2 + 2 ? 1 : rotDir); S.yaw = clampYaw(S.yaw + dt * 8 * rotDir); }
+        }
+        if (Math.abs(S.vy) > 0.01 || Math.abs(S.vp) > 0.01) {
+          S.yaw = clampYaw(S.yaw + S.vy * dt);
+          S.pitch = clampPitch(S.pitch + S.vp * dt);
+          var damp = Math.exp(-6 * dt); S.vy *= damp; S.vp *= damp;
+        }
+      }
+      if (S.ready) draw();
+      requestAnimationFrame(loop);
+    }
+    var rotDir = 1;
+
+    // ---- Pointer input: drag, pinch, wheel ----
+    var pointers = {}, pinchDist = 0, pinchHfov = 0, lastX = 0, lastY = 0, lastT = 0;
+    function firstInteraction() {
+      if (interacted) return;
+      interacted = true;
+      setRotate(false);
+      hintEl.classList.remove('show');
+    }
+    function pts() { return Object.keys(pointers).map(function (k) { return pointers[k]; }); }
+    canvas.addEventListener('pointerdown', function (e) {
+      canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
+      pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+      anim = null; firstInteraction();
+      var p = pts();
+      if (p.length === 1) { dragging = true; lastX = e.clientX; lastY = e.clientY; lastT = performance.now(); S.vy = S.vp = 0; }
+      else if (p.length === 2) { dragging = false; pinchDist = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y); pinchHfov = S.hfov; }
+    });
+    canvas.addEventListener('pointermove', function (e) {
+      if (!pointers[e.pointerId]) return;
+      pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+      var p = pts();
+      if (p.length >= 2) {
+        var d = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+        if (pinchDist > 8) S.hfov = clampHfov(pinchHfov * pinchDist / Math.max(8, d));
+        return;
+      }
+      if (!dragging) return;
+      var now = performance.now(), dt = Math.max(0.004, (now - lastT) / 1000);
+      var sens = (S.planet ? 115 : S.hfov) / Math.max(320, canvas.clientWidth);
+      var dYaw = -(e.clientX - lastX) * sens, dPitch = (e.clientY - lastY) * sens * (S.planet ? 0.55 : 1);
+      lastX = e.clientX; lastY = e.clientY; lastT = now;
+      if (gyro.on) gyro.yawOffset += dYaw; else S.yaw = clampYaw(S.yaw + dYaw);
+      if (!gyro.on) S.pitch = clampPitch(S.pitch + dPitch);
+      S.vy = gyro.on ? 0 : dYaw / dt; S.vp = gyro.on ? 0 : dPitch / dt;
+    });
+    function endPointer(e) {
+      delete pointers[e.pointerId];
+      var p = pts();
+      if (p.length === 1) { dragging = true; lastX = p[0].x; lastY = p[0].y; lastT = performance.now(); }
+      else if (p.length === 0) dragging = false;
+    }
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+    canvas.addEventListener('wheel', function (e) { e.preventDefault(); firstInteraction(); S.hfov = clampHfov(S.hfov + e.deltaY * 0.06); }, { passive: false });
+    canvas.addEventListener('dblclick', function () { firstInteraction(); animateTo(S.pitch, S.hfov > 70 ? 55 : initialHfov, S.stereo, 400); });
+
+    // ---- Gyro look-around (absolute device orientation -> view yaw/pitch) ----
+    var gyro = { on: false, yawOffset: 0, base: null };
+    function qMul(a, b) {
+      return [a[3]*b[0] + a[0]*b[3] + a[1]*b[2] - a[2]*b[1], a[3]*b[1] - a[0]*b[2] + a[1]*b[3] + a[2]*b[0],
+              a[3]*b[2] + a[0]*b[1] - a[1]*b[0] + a[2]*b[3], a[3]*b[3] - a[0]*b[0] - a[1]*b[1] - a[2]*b[2]];
+    }
+    function deviceForward(alpha, beta, gamma, orient) {
+      // Same composition as three.js DeviceOrientationControls (Euler YXZ, camera looks out of the back of the phone).
+      var x = beta * DEG / 2, y = alpha * DEG / 2, z = -gamma * DEG / 2;
+      var c1 = Math.cos(x), c2 = Math.cos(y), c3 = Math.cos(z), s1 = Math.sin(x), s2 = Math.sin(y), s3 = Math.sin(z);
+      var q = [s1*c2*c3 + c1*s2*s3, c1*s2*c3 - s1*c2*s3, c1*c2*s3 - s1*s2*c3, c1*c2*c3 + s1*s2*s3];
+      q = qMul(q, [-Math.SQRT1_2, 0, 0, Math.SQRT1_2]);
+      var o = -orient * DEG / 2;
+      q = qMul(q, [0, 0, Math.sin(o), Math.cos(o)]);
+      // rotate (0,0,-1) by q
+      var vx = 0, vy = 0, vz = -1, qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+      var tx = 2 * (qy*vz - qz*vy), ty = 2 * (qz*vx - qx*vz), tz = 2 * (qx*vy - qy*vx);
+      return [vx + qw*tx + (qy*tz - qz*ty), vy + qw*ty + (qz*tx - qx*tz), vz + qw*tz + (qx*ty - qy*tx)];
+    }
+    function screenAngle() {
+      if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
+      return typeof window.orientation === 'number' ? window.orientation : 0;
+    }
+    function onOrientation(e) {
+      if (!gyro.on || e.alpha === null || e.beta === null) return;
+      var f = deviceForward(e.alpha, e.beta, e.gamma || 0, screenAngle());
+      var devYaw = Math.atan2(f[0], -f[2]) / DEG;
+      var devPitch = Math.asin(Math.max(-1, Math.min(1, f[1]))) / DEG;
+      if (gyro.base === null) { gyro.base = devYaw; gyro.yawOffset = S.yaw; }
+      anim = null;
+      S.yaw = clampYaw(gyro.yawOffset + wrap(devYaw - gyro.base));
+      if (!S.planet) S.pitch = clampPitch(devPitch);
+    }
+    function setGyro(on) {
+      var btn = document.getElementById('btnGyro');
+      if (!on) {
+        gyro.on = false; window.removeEventListener('deviceorientation', onOrientation);
+        btn.setAttribute('aria-pressed', 'false'); return;
+      }
+      var start = function () {
+        gyro.on = true; gyro.base = null; S.vy = S.vp = 0;
+        window.addEventListener('deviceorientation', onOrientation);
+        btn.setAttribute('aria-pressed', 'true');
+        setTimeout(function () {
+          if (gyro.on && gyro.base === null) { setGyro(false); showHint('Motion sensors are not available on this device.'); }
+        }, 1500);
+      };
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        DeviceOrientationEvent.requestPermission().then(function (r) {
+          if (r === 'granted') start(); else showHint('Motion access was not allowed.');
+        }).catch(function () { showHint('Motion access was not allowed.'); });
+      } else if ('DeviceOrientationEvent' in window) {
+        start();
+      } else {
+        showHint('Motion sensors are not available on this device.');
+      }
+    }
+
+    function showHint(text) {
+      hintEl.textContent = text;
+      hintEl.classList.add('show');
+      clearTimeout(showHint.t);
+      showHint.t = setTimeout(function () { hintEl.classList.remove('show'); }, 2600);
+    }
+
+    // ---- Buttons ----
+    function setRotate(on) { S.rotate = on; document.getElementById('btnRotate').setAttribute('aria-pressed', on ? 'true' : 'false'); }
+    document.getElementById('btnRotate').addEventListener('click', function () { interacted = true; hintEl.classList.remove('show'); setRotate(!S.rotate); });
+    document.getElementById('btnGyro').addEventListener('click', function () { firstInteraction(); setGyro(!gyro.on); });
+    var btnPlanet = document.getElementById('btnPlanet');
+    if (!full) btnPlanet.classList.add('hidden');
+    btnPlanet.addEventListener('click', function () {
+      firstInteraction();
+      S.planet = !S.planet;
+      btnPlanet.setAttribute('aria-pressed', S.planet ? 'true' : 'false');
+      if (S.planet) animateTo(-90, 275, 1, 720); else animateTo(0, initialHfov, 0, 720);
+    });
+    var btnFull = document.getElementById('btnFull');
+    var root = document.documentElement;
+    var reqFs = root.requestFullscreen || root.webkitRequestFullscreen;
+    if (!reqFs) btnFull.classList.add('hidden');
+    btnFull.addEventListener('click', function () {
+      var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (fsEl) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      else {
+        var p = reqFs.call(root, { navigationUI: 'hide' });
+        if (p && p.then) p.then(function () {
+          try { screen.orientation && screen.orientation.lock && screen.orientation.lock('landscape').catch(function () {}); } catch (e) {}
+        }).catch(function () {});
+      }
+    });
+    document.addEventListener('fullscreenchange', function () { btnFull.setAttribute('aria-pressed', document.fullscreenElement ? 'true' : 'false'); });
+
+    // ---- Texture loading with progress ----
+    function isPow2(n) { return n > 0 && (n & (n - 1)) === 0; }
+    // Width: round 2560 up to 4096 (keeps detail) unless that exceeds 4096 / MAX_TEXTURE_SIZE.
+    function pow2Width(n, maxTex) {
+      var cap = Math.min(4096, maxTex), p = 1;
+      while (p < n) p *= 2;
+      while (p > cap) p /= 2;
+      return p;
+    }
+    // Height: the power of two closest (in ratio) to the aspect-correct height.
+    function pow2Height(target, maxTex) {
+      var p = 1;
+      while (p * 2 <= target) p *= 2;
+      if (target / p > Math.SQRT2 && p * 2 <= maxTex) p *= 2;
+      return p;
+    }
+
+    function upload(img) {
+      var srcW = img.naturalWidth || img.width, srcH = img.naturalHeight || img.height;
+      var maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048;
+      var w = srcW, h = srcH;
+      if (w > maxTex || h > maxTex) { var r = Math.min(maxTex / w, maxTex / h); w = Math.floor(w * r); h = Math.floor(h * r); }
+      // WebGL1: REPEAT (needed across the 360° seam) is only legal on power-of-two textures; an
+      // NPOT texture such as 2560x1280 would sample black. Resample to the nearest POT that fits.
+      if (!isGL2 && full && (!isPow2(w) || !isPow2(h))) {
+        var nw = pow2Width(srcW, maxTex);
+        h = pow2Height(nw * srcH / srcW, maxTex);
+        w = nw;
+      }
+      var src = img;
+      if (w !== srcW || h !== srcH) {
+        var c = document.createElement('canvas'); c.width = w; c.height = h;
+        var ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, w, h);
+        src = c;
+      }
+      while (gl.getError() !== gl.NO_ERROR) {}
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, full ? gl.REPEAT : gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      var err = gl.getError();
+      if (err !== gl.NO_ERROR) throw new Error('GL error ' + err);
+      window.__viewerInfo = { webgl2: isGL2, textureWidth: w, textureHeight: h, sourceWidth: srcW, sourceHeight: srcH, maxTextureSize: maxTex };
+    }
+
+    var objectUrl = null;
+    function load() {
+      statusEl.classList.remove('hidden');
+      statusTitle.textContent = 'Loading 360° view…';
+      statusMsg.textContent = '';
+      retryBtn.classList.add('hidden');
+      progressEl.parentNode.classList.remove('hidden');
+      progressEl.style.width = '4%';
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', CFG.imageUrl, true);
+      xhr.responseType = 'blob';
+      xhr.timeout = 90000;
+      xhr.onprogress = function (e) { if (e.lengthComputable) progressEl.style.width = Math.max(4, Math.round(e.loaded / e.total * 100)) + '%'; };
+      xhr.onerror = xhr.ontimeout = function () { fail('Could not load the panorama', 'Check your connection and try again.'); };
+      xhr.onload = function () {
+        if (xhr.status === 404 || xhr.status === 410) { fail('This 360° link is no longer available', 'It may have expired or been switched off by the person who shared it.'); return; }
+        if (xhr.status !== 200) { fail('Could not load the panorama', 'The server answered ' + xhr.status + '. Try again in a moment.'); return; }
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        objectUrl = URL.createObjectURL(xhr.response);
+        var img = new Image();
+        img.onload = function () {
+          try { upload(img); } catch (e) { fail('3D view unavailable', 'Your device could not display this panorama.'); return; }
+          S.ready = true;
+          statusEl.classList.add('hidden');
+          if (!interacted) { hintEl.classList.add('show'); setTimeout(function () { hintEl.classList.remove('show'); }, 3200); }
+        };
+        img.onerror = function () { fail('Could not open the panorama', 'The image could not be decoded.'); };
+        img.src = objectUrl;
+      };
+      xhr.send();
+    }
+    retryBtn.addEventListener('click', load);
+
+    canvas.addEventListener('webglcontextlost', function (e) { e.preventDefault(); S.ready = false; fail('3D view interrupted', 'Tap “Try again” to reload the panorama.'); }, false);
+    canvas.addEventListener('webglcontextrestored', function () { location.reload(); }, false);
+
+    requestAnimationFrame(loop);
+    load();
+  })();
+  </script>
+{% endif %}
+</body>
+</html>
