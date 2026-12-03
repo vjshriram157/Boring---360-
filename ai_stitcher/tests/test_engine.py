@@ -109,8 +109,35 @@ def main() -> int:
         run_case(tex, roll_unknown=False, dist=(0.08, 0.03), hfov_reported=60.0)
     finally:
         align.REFINE_DISTORTION = False
+    print("\n-- case D: focal runaway guard (app says 25 deg HFOV for a 65 deg lens -> holes -> must refuse)")
+    check_coverage_guard(tex)
     print("\nai_stitcher geometry test passed")
     return 0
+
+
+def check_coverage_guard(tex: np.ndarray) -> None:
+    """Production job 56b8b0ff4994 shipped a 95.7%-covered sphere. With the focal scale bounded,
+    a badly wrong HFOV can no longer be fully absorbed, frames come out too small, and the engine
+    must raise (app.py then falls back to Hugin) rather than write a panorama with holes."""
+    w, h, hfov = 600, 800, 65.0
+    K = poses.K_matrix(poses.focal_from_hfov(w, hfov), w, h)
+    truth = layout()
+    with tempfile.TemporaryDirectory() as td:
+        paths = []
+        for k, prior in enumerate(truth):
+            p = Path(td) / f"img_{k:03d}.jpg"
+            cv2.imwrite(str(p), render_view(tex, K, poses.prior_to_R(prior), w, h), [cv2.IMWRITE_JPEG_QUALITY, 92])
+            paths.append(p)
+        out = Path(td) / "pano.jpg"
+        stats: dict = {}
+        try:
+            engine.stitch(paths, [25.0] * len(paths), truth, out, out_w=1024, matcher="sift", stats=stats)
+        except RuntimeError as exc:
+            assert "coverage" in str(exc), exc
+            assert not out.exists(), "a refused panorama must not be written"
+            print(f"refused as expected: {exc}")
+            return
+    raise AssertionError(f"engine shipped a sphere at {stats['output']['coverage_pct']}% coverage")
 
 
 def run_case(tex: np.ndarray, roll_unknown: bool, dist: tuple[float, float] = (0.0, 0.0),

@@ -41,6 +41,11 @@ PAIR_REJECT_DEG = 1.0        # pair median error against the current solution
 # Recovers synthetic distortion exactly (tests case C), so enable it for wide/ultrawide lenses.
 REFINE_DISTORTION = os.environ.get("BORING360_AI_REFINE_DISTORTION", "0") == "1"
 SIGMA_K = 0.25
+# Hard bounds on the shared focal scale (solved focal / focal from the app's HFOV). Real captures
+# so far: 0.998 (357f) and 1.22 (7e10, app over-reports HFOV ~65 vs ~55 deg). Production job
+# 56b8b0ff4994 ran away to 1.47 on weak matches, shrinking every frame and leaving 4.3% holes.
+FOCAL_SCALE_MIN = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MIN", "0.8"))
+FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.25"))
 
 
 def priors_have_roll(priors: list) -> bool:
@@ -160,6 +165,10 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
         ang = np.degrees(np.arccos(np.clip(np.sum(wi * wj, axis=1), -1, 1)))
         return float(np.median(ang)), float(np.sqrt(np.mean(ang ** 2))), float(np.mean(ang < 0.25))
 
+    lb, ub = np.full(n_par, -np.inf), np.full(n_par, np.inf)
+    if refine_focal:
+        lb[i_fs], ub[i_fs] = math.log(FOCAL_SCALE_MIN), math.log(FOCAL_SCALE_MAX)
+        x0[i_fs] = min(max(x0[i_fs], lb[i_fs] + 1e-9), ub[i_fs] - 1e-9)  # start strictly inside
     med0, rms0, _ = angle_stats(x0)
     # IRLS with a Huber weight on match residuals (scipy's `loss` would also robustify the gyro
     # priors, letting bad matches outvote the gyro and rotate the rig or flip a frame).
@@ -184,7 +193,7 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
         w = np.where(r <= c, 1.0, c / np.maximum(r, 1e-12)) * pair_ok[PID]
         sqrt_w[:] = np.repeat(np.sqrt(w), 3)
         sol = least_squares(residuals, x, jac_sparsity=sp, loss="linear", x_scale="jac",
-                            max_nfev=60, method="trf")
+                            max_nfev=60, method="trf", bounds=(lb, ub))
         x, nfev = sol.x, nfev + sol.nfev
     sol.x = x
     sol.nfev = nfev
@@ -206,6 +215,7 @@ def _bundle_adjust(R0, f0, sizes, matches, R_prior, sigma_roll: float | None, re
         "inlier_frac_below_0p25deg": round(frac, 3),
         "pairs_rejected": int((~pair_ok[np.unique(PID)]).sum()),
         "focal_scale": round(fs, 4),
+        "focal_scale_at_bound": bool(refine_focal and (fs <= FOCAL_SCALE_MIN * 1.001 or fs >= FOCAL_SCALE_MAX * 0.999)),
         "nfev": int(sol.nfev),
     }
 

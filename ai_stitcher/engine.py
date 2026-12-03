@@ -31,6 +31,9 @@ COMPOSE_OVERSAMPLE = 1.3  # source pixels per canvas pixel kept for warping
 # of resampling full-res sources. Final sharpening is NOT done here: production already runs
 # app.apply_luminance_detail_pass (CLAHE + luma unsharp) on this engine's output (native_output).
 COMPOSE_INTERP = cv2.INTER_CUBIC
+# Minimum filled fraction of the sphere. Good captures reach 99.9-100%; job 56b8b0ff4994 shipped
+# at 95.7% with black holes. Below this the engine raises so the job falls back to Hugin.
+MIN_COVERAGE = float(os.environ.get("BORING360_AI_MIN_COVERAGE", "0.995"))
 
 # Optional remote matcher (e.g. the Modal T4 GpuWorker): fn(list[bytes], pairs) -> MatchReport
 _REMOTE_MATCHER: Callable[..., matching.MatchReport] | None = None
@@ -140,14 +143,19 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
         valid = np.roll(valid, shift, axis=1)
         pano[~valid] = 0
 
+    coverage = float(valid.mean())
+    stats["output"] = {"width": W, "height": H, "coverage_pct": round(100 * coverage, 2),
+                       "warped_items": len(items), "wrap_copies": len(items) - n, "wrap_cut_yaw_deg": round(math.degrees(cut_yaw), 1)}
+    if coverage < MIN_COVERAGE:
+        # Never ship a sphere with holes: app._run_stitch_job catches this and runs Hugin instead.
+        raise RuntimeError(f"ai_stitcher coverage {100 * coverage:.2f}% < {100 * MIN_COVERAGE:.1f}% "
+                           f"(focal_scale {ba.get('focal_scale')}, pairs_rejected {ba.get('pairs_rejected')})")
+
     with timer.stage("ai_encode"):
         output_path = Path(output_path)
         if not cv2.imwrite(str(output_path), pano, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]):
             raise RuntimeError("failed to write panorama")
 
-    coverage = float(valid.mean())
-    stats["output"] = {"width": W, "height": H, "coverage_pct": round(100 * coverage, 2),
-                       "warped_items": len(items), "wrap_copies": len(items) - n, "wrap_cut_yaw_deg": round(math.degrees(cut_yaw), 1)}
     stats["engine"] = "ai_stitcher"
     healing = {"regions_healed": 0, "repaired_area_pct": 0.0, "void_px": int((~valid).sum()), "seam_px": 0, "smudge_px": 0}
     return W, H, 360.0, 180.0, True, healing
