@@ -58,7 +58,7 @@ image = (
 )
 
 
-def _run(capture: str, engines: list[str], gpu: bool) -> list[dict]:
+def _run(capture: str, engines: list[str], gpu: bool, out_w: int = 2560) -> list[dict]:
     import os
     sys.path.insert(0, "/app")
     os.chdir("/app")
@@ -80,7 +80,7 @@ def _run(capture: str, engines: list[str], gpu: bool) -> list[dict]:
     for eng in engines:
         tag = f"{eng}_{'gpu' if gpu else 'cpu'}"
         path = Path(f"/tmp/{capture}_{tag}.jpg")
-        rec = bench.run_engine(eng, cap_dir, path, matcher="deep", device=dev)
+        rec = bench.run_engine(eng, cap_dir, path, matcher="deep", device=dev, out_w=out_w)
         wall = rec.get("stitch_wall_s", 0.0)
         rec.update(capture=capture, tag=tag, container=("T4 + " if gpu else "") + f"{CPU_CORES:g} vCPU / {MEM_MB // 1024} GiB",
                    model_load_s=round(load_s, 1), usd=round(wall * rate, 5), inr=round(wall * rate * bench.USD_TO_INR, 3))
@@ -92,18 +92,18 @@ def _run(capture: str, engines: list[str], gpu: bool) -> list[dict]:
 
 
 @app.function(image=image, cpu=CPU_CORES, memory=MEM_MB, timeout=3600)
-def bench_cpu(capture: str, engines: list[str]) -> list[dict]:
-    return _run(capture, engines, gpu=False)
+def bench_cpu(capture: str, engines: list[str], out_w: int = 2560) -> list[dict]:
+    return _run(capture, engines, gpu=False, out_w=out_w)
 
 
 @app.function(image=image, gpu="T4", cpu=CPU_CORES, memory=MEM_MB, timeout=3600)
-def bench_gpu(capture: str, engines: list[str]) -> list[dict]:
-    return _run(capture, engines, gpu=True)
+def bench_gpu(capture: str, engines: list[str], out_w: int = 2560) -> list[dict]:
+    return _run(capture, engines, gpu=True, out_w=out_w)
 
 
 @app.local_entrypoint()
 def main(captures: str = "", cpu_engines: str = "legacy,current,ai", gpu_engines: str = "current,ai",
-         out: str = "modal") -> None:
+         out: str = "modal", out_w: int = 2560) -> None:
     """e.g. quick re-check on T4 only:
         modal run ai_stitcher/modal_bench.py "--cpu-engines=," --out modal_polish
     (Windows PowerShell 5.1 drops empty "" arguments, hence "=,")"""
@@ -114,9 +114,9 @@ def main(captures: str = "", cpu_engines: str = "legacy,current,ai", gpu_engines
     calls = []
     for c in names:
         if cpu_list:
-            calls.append(bench_cpu.spawn(c, cpu_list))
+            calls.append(bench_cpu.spawn(c, cpu_list, out_w))
         if gpu_list:
-            calls.append(bench_gpu.spawn(c, gpu_list))
+            calls.append(bench_gpu.spawn(c, gpu_list, out_w))
     results = [r for call in calls for r in call.get()]
     out_root = HERE / "bench_results" / out
     for r in results:

@@ -211,6 +211,40 @@ This pass made four changes:
 - **Timing is noisy from run to run on Modal.** Matching alone ranged 12.1–16.1 s for the office
   capture with the same code. Even so, AI stayed faster and cheaper than Current in every run.
 
+### Native 4K (T4, 2026-12-03)
+
+`BORING360_NATIVE_4K=1` is the production default. With it, a 4K job passes `out_w=4096` to this
+engine, which renders the sphere directly at 4096×2048 from the source pixels. There is no
+RealESRGAN upscale, and the production detail pass is applied afterwards.
+
+Command:
+
+```powershell
+modal run ai_stitcher/modal_bench.py "--cpu-engines=," --gpu-engines current,ai --out-w 4096 --out modal_4k
+```
+
+| Capture | Engine | Wall | Cost | Wrap | Sharpness raw → final |
+|---|---|---:|---:|---:|---:|
+| 7e1017023e34 (1536×2048 frames) | **AI** | **36.1 s** | **$0.0085 (₹0.74)** | 1.49 | 1221 → 2387 |
+| | Current (Hugin) | 74.7 s | $0.0175 (₹1.54) | 1.59 | 4026 → 7359* |
+| 357f18231505 (600×800 frames) | **AI** | **36.9 s** | **$0.0086 (₹0.76)** | 1.31 | 142 → 262 |
+| | Current | 96.9 s | $0.0227 (₹2.00) | 2.16 | 152 → 293 |
+
+\* As before, this is mostly resampling grain.
+
+- **Speed and cost.** At 4K the AI engine is 2–2.6× faster and about half the cost of Current.
+  - Current's seam blending and object-ownership stages grow sharply with canvas size.
+  - The AI engine's 4K run costs only about 6 s more than its 2.5K run; the extra time is in warping.
+- **Detail.** In the comparison `bench_results/compare_4k_7e10.jpg`, native 4K resolves the wall
+  text "Enhances Human Capabilities", which the 2.5K render upscaled to 4K smears.
+  - Current at 4K still ghosts the chair and breaks the desk edge.
+- **Source resolution.** Native 4K only adds real detail when the frames carry it. The 1536×2048
+  frames hold about 1205 px per radian, against 652 px per radian needed for 4K, so there is real
+  headroom.
+  - The 600×800 bedroom frames hold about 470 px per radian, so their 4K output is effectively
+    upscaled (low sharpness for both engines).
+  - Capture at least 1536 px on the short edge for 4K.
+
 **Still to do**
 
 - **Speed.** Alignment takes 10–16 s and is the slowest stage. It could be cut with fewer IRLS rounds

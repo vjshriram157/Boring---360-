@@ -85,7 +85,7 @@ def _app():
 
 
 def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str = "deep", device: str = "auto",
-               finish: bool = True) -> dict:
+               finish: bool = True, out_w: int = OUT_W) -> dict:
     """Stitch one capture with one engine. `stitch_wall_s` is the stitch alone; with `finish`, the
     deep engines then get production's 2.5K detail pass (timed separately) so the reported
     image metrics are what a user receives; `metrics_raw` keeps the pre-finish numbers."""
@@ -97,7 +97,7 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
             from ai_stitcher import engine as ai
             timer = ai._Timer()
             stats: dict = {}
-            w, h, haov, vaov, full, _ = ai.stitch(paths, hfovs, priors, out_path, out_w=OUT_W,
+            w, h, haov, vaov, full, _ = ai.stitch(paths, hfovs, priors, out_path, out_w=out_w,
                                                  matcher=matcher, device=device, timer=timer, stats=stats)
             rec.update(stages_ms=timer.stages_ms, details=stats)
         elif engine == "legacy":
@@ -118,7 +118,7 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
                     names.append(p.name)
                 w, h, haov, vaov, full, _ = app.stitch_with_hugin(
                     names, hfovs, priors, job, out_path, timer=timer, pipeline_stats=stats,
-                    canvas_cap_w=OUT_W, native_canvas=True)
+                    canvas_cap_w=out_w, native_canvas=True)
             rec.update(stages_ms=dict(timer.stages_ms), gpu_seconds=round(timer.gpu_seconds, 2),
                        details={k: v for k, v in stats.items() if isinstance(v, (int, float, str, dict, list))})
         else:
@@ -134,7 +134,7 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
             try:
                 t1 = time.perf_counter()
                 w, h, _, meta = _app().apply_post_stitch_enhancement(
-                    out_path, is_full_360=full, width=w, height=h, resolution="2.5k", native_output=True)
+                    out_path, is_full_360=full, width=w, height=h, resolution=_res_key(out_w), native_output=True)
                 rec["finish"] = {"model": meta.get("ai_model"), "ms": int((time.perf_counter() - t1) * 1000)}
             except Exception as exc:
                 rec["finish"] = f"skipped: {type(exc).__name__}: {exc}"
@@ -145,6 +145,10 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
         rec.update(status="error", error=f"{type(exc).__name__}: {exc}", trace=traceback.format_exc()[-2000:],
                    stitch_wall_s=round(time.perf_counter() - t0, 2))
     return rec
+
+
+def _res_key(out_w: int) -> str:
+    return {2048: "2k", 2560: "2.5k", 4096: "4k"}.get(out_w, "2.5k")
 
 
 def _app_gpano(path: Path, w: int, h: int, haov: float, vaov: float, full: bool) -> dict | str:
@@ -162,6 +166,7 @@ def main() -> None:
     ap.add_argument("--engines", default="legacy,ai")
     ap.add_argument("--matcher", default="deep", choices=["deep", "sift"])
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--out-w", type=int, default=OUT_W, help="2560 (2.5K) or 4096 (4K)")
     ap.add_argument("--out", default=str(ROOT / "ai_stitcher" / "bench_results" / "local"))
     args = ap.parse_args()
     out_root = Path(args.out)
@@ -171,7 +176,7 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
         for eng in args.engines.split(","):
             tag = f"{eng}_{args.matcher}" if eng == "ai" else eng
-            rec = run_engine(eng, cap, d / f"{tag}.jpg", matcher=args.matcher, device=args.device)
+            rec = run_engine(eng, cap, d / f"{tag}.jpg", matcher=args.matcher, device=args.device, out_w=args.out_w)
             rec.update(capture=cap.name, tag=tag, container="local")
             print(json.dumps({k: rec.get(k) for k in ("capture", "tag", "status", "stitch_wall_s", "stages_ms", "metrics", "error")}, default=str))
             results.append(rec)
