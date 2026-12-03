@@ -2228,6 +2228,9 @@ HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
 # 2.5K renders natively on CPU (no GPU super-resolution). Set to "0" to use RealESRGAN for 2.5K.
 NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
 SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
+# Stitch engine: "hugin" (default, current production pipeline) or "ai" (ai_stitcher/: ALIKED +
+# LightGlue, LoFTR fallback, pure cv2.detail composition). Per-job override: options["engine"].
+STITCH_ENGINE_DEFAULT = os.environ.get("BORING360_STITCH_ENGINE", "hugin")
 # Width the graph-cut seam finder works at. 0 = full canvas resolution (2560 for 2.5K, 2048 for
 # the 4K pre-upscale canvas), so seams are routed around ring lights / monitor edges at the
 # resolution they're rendered at; the old 1280px shortcut let seams cut through thin objects.
@@ -3930,6 +3933,8 @@ def _run_stitch_job(
 
         engine = "hugin"
         hugin_error = None
+        ai_error = None
+        requested_engine = str(options.get("engine") or STITCH_ENGINE_DEFAULT).strip().lower()
         res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
         # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
         # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
@@ -3939,44 +3944,67 @@ def _run_stitch_job(
         )
         canvas_cap_w = OUTPUT_RESOLUTION_PRESETS[res_key][0] if native_output else MAX_OUTPUT_CANVAS_WIDTH
 
-        try:
-            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
-                saved_names,
-                estimated_hfovs,
-                frame_priors,
-                job_dir,
-                output_path,
-                on_stage_update=lambda lbl, pct: _update_stitch_job(
+        # In-house engine (ai_stitcher/): ALIKED+LightGlue, LoFTR fallback, pure cv2.detail
+        # composition, no YOLO / person detection. Opt-in; any failure falls through to Hugin.
+        if requested_engine == "ai":
+            _update_stitch_job(job_id, status="stitching", progress=28, stage_label="Matching features across frames...")
+            try:
+                import ai_stitcher
+
+                width, height, haov, vaov, is_full_360, ai_healing_stats = ai_stitcher.stitch(
+                    saved_paths,
+                    estimated_hfovs,
+                    frame_priors,
+                    output_path,
+                    out_w=canvas_cap_w,
+                    timer=timer,
+                    stats=pipeline_stats.setdefault("ai_stitcher", {}),
+                )
+                engine = "ai"
+            except Exception as exc:
+                ai_error = str(exc)
+                logger.warning("Job %s ai_stitcher failed (%s). Falling back to Hugin.", job_id, ai_error)
+                output_path.unlink(missing_ok=True)
+
+        if engine != "ai":
+            try:
+                width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
+                    saved_names,
+                    estimated_hfovs,
+                    frame_priors,
+                    job_dir,
+                    output_path,
+                    on_stage_update=lambda lbl, pct: _update_stitch_job(
+                        job_id,
+                        status="stitching",
+                        progress=pct,
+                        stage_label=lbl,
+                    ),
+                    timer=timer,
+                    pipeline_stats=pipeline_stats,
+                    canvas_cap_w=canvas_cap_w,
+                    native_canvas=native_output,
+                    seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
+                    seam_work_width=options.get("seam_work_width"),
+                    blender=str(options.get("blender") or "opencv"),
+                    nona_interp=options.get("nona_interp"),
+                )
+            except Exception as exc:
+                hugin_error = str(exc)
+                logger.warning("Job %s Hugin pipeline failed (%s). Falling back to OpenCV.", job_id, hugin_error)
+                if output_path.exists():
+                    output_path.unlink(missing_ok=True)
+                engine = "opencv"
+                _update_stitch_job(
                     job_id,
                     status="stitching",
-                    progress=pct,
-                    stage_label=lbl,
-                ),
-                timer=timer,
-                pipeline_stats=pipeline_stats,
-                canvas_cap_w=canvas_cap_w,
-                native_canvas=native_output,
-                seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
-                seam_work_width=options.get("seam_work_width"),
-                blender=str(options.get("blender") or "opencv"),
-                nona_interp=options.get("nona_interp"),
-            )
-        except Exception as exc:
-            hugin_error = str(exc)
-            logger.warning("Job %s Hugin pipeline failed (%s). Falling back to OpenCV.", job_id, hugin_error)
-            if output_path.exists():
-                output_path.unlink(missing_ok=True)
-            engine = "opencv"
-            _update_stitch_job(
-                job_id,
-                status="stitching",
-                progress=45,
-                stage_label="Aligning floor & furniture edges...",
-            )
-            with timer.stage("opencv_fallback_stitch"):
-                width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(
-                    saved_paths, output_path
+                    progress=45,
+                    stage_label="Aligning floor & furniture edges...",
                 )
+                with timer.stage("opencv_fallback_stitch"):
+                    width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(
+                        saved_paths, output_path
+                    )
 
         width, height, haov, vaov = pad_equirectangular_canvas(
             output_path,
@@ -4000,7 +4028,7 @@ def _run_stitch_job(
                 ai_quality=ai_quality,
                 resolution=res_key,
                 timer=timer,
-                native_output=native_output and engine == "hugin",
+                native_output=native_output and engine in ("hugin", "ai"),
             )
 
         with timer.stage("gpano_xmp"):
@@ -4049,6 +4077,8 @@ def _run_stitch_job(
         }
         if hugin_error:
             result_payload["fallback_reason"] = hugin_error
+        if ai_error:
+            result_payload["ai_engine_fallback_reason"] = ai_error
         result_payload["telemetry"] = {
             "stages_ms": dict(timer.stages_ms),
             "total_ms": timer.total_ms(),
@@ -4548,6 +4578,8 @@ def replay_job(source_job_id: str):
         options["nona_interp"] = int(body["nona_interp"])
     if isinstance(body.get("native_4k"), bool):
         options["native_4k"] = body["native_4k"]
+    if body.get("engine") in {"hugin", "ai"}:
+        options["engine"] = body["engine"]
 
     job_id = uuid.uuid4().hex[:12]
     job_dir = UPLOAD_ROOT / job_id

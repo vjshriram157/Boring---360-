@@ -12,3 +12,4 @@ onnxscript>=0.2.0
 onnxruntime-directml>=1.20.0; sys_platform == "win32"
 onnxruntime>=1.20.0; sys_platform != "win32"
 tqdm>=4.66.0
+scipy>=1.14  # ai_stitcher bundle adjustment

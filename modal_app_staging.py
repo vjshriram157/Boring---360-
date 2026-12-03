@@ -67,6 +67,7 @@ image = (
         "onnxruntime>=1.19.0",
         "google-genai>=1.0.0",
         "kornia>=0.7.0",
+        "scipy>=1.14",
     )
     .run_commands(
         "pip install --no-deps simple-lama-inpainting fire",
@@ -83,6 +84,11 @@ image = (
         # Bake SuperPoint + LightGlue weights into the image so cold starts never download them
         "TORCH_HOME=/app/weights/torch python -c \"from lightglue import SuperPoint, LightGlue; "
         "SuperPoint(max_num_keypoints=2048); LightGlue(features='superpoint')\"",
+        # ai_stitcher engine weights: ALIKED (BSD-3) + LightGlue-aliked (Apache-2.0) + LoFTR
+        # indoor_new (see LICENSES/THIRD_PARTY_NOTICES.md for the ScanNet caveat)
+        "TORCH_HOME=/app/weights/torch python -c \"from lightglue import ALIKED, LightGlue; "
+        "ALIKED(max_num_keypoints=2048); LightGlue(features='aliked'); "
+        "from kornia.feature import LoFTR; LoFTR(pretrained='indoor_new')\"",
     )
     .env(
         {
@@ -105,6 +111,8 @@ image = (
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
     .add_local_file(ROOT_DIR / "ai_enhancer.py", "/app/ai_enhancer.py")
     .add_local_file(ROOT_DIR / "deep_matcher.py", "/app/deep_matcher.py")
+    .add_local_dir(ROOT_DIR / "ai_stitcher", "/app/ai_stitcher",
+                   ignore=["bench_data", "bench_results", "**/__pycache__"])
     .add_local_dir(ROOT_DIR / "templates", "/app/templates")
 )
 
@@ -135,8 +143,10 @@ class GpuWorker:
             sys.path.insert(0, "/app")
         import ai_enhancer
         import deep_matcher
+        from ai_stitcher import matching as ai_matching
 
         deep_matcher.load_models(device="cpu")
+        ai_matching.load_models(device="cpu")
         self.enhancer = ai_enhancer.RealESRGANEnhancer(Path("/app"))
         if not self.enhancer.load_cpu():
             raise RuntimeError("RealESRGAN weights failed to load.")
@@ -144,8 +154,10 @@ class GpuWorker:
     @modal.enter(snap=False)
     def to_gpu(self) -> None:
         import deep_matcher
+        from ai_stitcher import matching as ai_matching
 
         deep_matcher.move_models("cuda")
+        ai_matching.move_models("cuda")
         if not self.enhancer.move_to_cuda():
             raise RuntimeError("RealESRGAN could not be moved to CUDA.")
 
@@ -154,6 +166,16 @@ class GpuWorker:
         import deep_matcher
 
         return deep_matcher.match_frames(images, [tuple(p) for p in pairs])
+
+    @modal.method()
+    def match_frames_ai(self, images: list[bytes], pairs: list[tuple[int, int]]):
+        """ai_stitcher engine: ALIKED+LightGlue with LoFTR fallback (returns a MatchReport)."""
+        import cv2
+        import numpy as np
+        from ai_stitcher import matching as ai_matching
+
+        decoded = [cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR) for b in images]
+        return ai_matching.match_deep(decoded, [tuple(p) for p in pairs], device="cuda")
 
     @modal.method()
     def enhance(self, png_bytes: bytes, is_full_360: bool, target_width: int, quality_mode: str):
@@ -206,7 +228,11 @@ class StitchWorker:
     def connect(self) -> None:
         _use_shared_storage_env()
         self.app_module.configure_modal_persistence(jobs_dict=jobs_dict, storage_volume=outputs_volume)
-        self.app_module.configure_gpu_worker(GpuWorker())
+        gpu = GpuWorker()
+        self.app_module.configure_gpu_worker(gpu)
+        import ai_stitcher
+
+        ai_stitcher.configure_remote_matcher(lambda images, pairs: gpu.match_frames_ai.remote(images, pairs))
 
     @modal.method()
     def run(self, job_args: list) -> None:

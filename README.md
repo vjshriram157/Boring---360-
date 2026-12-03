@@ -28,6 +28,21 @@ Full-stack **360° equirectangular panorama capture, AI-assisted stitching, and 
 - **WebGL Viewer:** Supports **Tiny Planet** / **Normal 360°** smooth transitions, touch pan with inertia, pinch-to-zoom, `Motion` (gyroscope look-around), `Auto-Rotate`, `Reset View`, gallery export, and native share.
 - Also includes a Flask-served darkroom web workbench (`templates/index.html`) powered by Pannellum.
 
+### 4. In-house AI Stitching Engine and Commercial Licence Upgrade (`ai_stitcher/`)
+Turn it on with `BORING360_STITCH_ENGINE=ai`. The default engine is still Hugin.
+
+- **Matching:** ALIKED + LightGlue, with Kornia LoFTR as a fallback for pairs with fewer than 35 inliers.
+- **Alignment:** rotation-only bundle adjustment, seeded with gyro priors.
+- **Composition:** OpenCV `cv2.detail` spherical warp, block gain compensation, graph-cut seams and multi-band blending.
+- **People:** no person or face detection and no blurring. People stay intact, and graph-cut seams route around them.
+
+**Licence upgrade:**
+- The current engine uses **SuperPoint** weights, which are non-commercial.
+- The ai engine uses **ALIKED** (BSD-3-Clause), **LightGlue** (Apache-2.0) and **Kornia/LoFTR** (Apache-2.0) instead.
+- One caveat: the LoFTR `indoor_new` *weights* were trained on ScanNet, whose terms are non-commercial. Set `BORING360_LOFTR_WEIGHTS=off` until counsel clears them.
+
+See [`LICENSES/THIRD_PARTY_NOTICES.md`](LICENSES/THIRD_PARTY_NOTICES.md) and the [`ai_stitcher/README.md`](ai_stitcher/README.md) benchmark.
+
 ---
 
 ## Project Structure
@@ -37,6 +52,8 @@ Boring360/
 ├── app.py                        # Flask stitching API, Hugin CLI + YOLOv8n-seg + LaMa + OpenCV fallback
 ├── ai_enhancer.py                # RealESRGAN_x2plus 2K/4K tiled upscaler (CUDA / DirectML / CPU)
 ├── modal_app.py                  # Modal serverless deployment image & WSGI app
+├── ai_stitcher/                  # In-house engine: ALIKED+LightGlue (LoFTR fallback) + cv2.detail compose
+├── LICENSES/                     # Third-party notices (ALIKED BSD-3, LightGlue/Kornia/LoFTR Apache-2.0)
 ├── Boring360_Colab_Studio.ipynb  # Self-contained Google Colab T4 GPU notebook
 ├── templates/index.html          # Browser-based Optical Darkroom 360° Workbench
 ├── Dockerfile                    # Container build for Docker / Hugging Face / Render

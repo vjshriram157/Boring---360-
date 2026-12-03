@@ -1,0 +1,179 @@
+"""Ground-truth test for the ai_stitcher geometry (runs without torch, using the SIFT test matcher).
+
+Renders perspective "phone frames" from a known equirectangular texture at the 30-frame
+capture layout (10 horizon / 9 upper / zenith / 9 lower / nadir, 65 deg portrait HFOV), feeds
+the engine noisy gyro priors written in Hugin's yaw/pitch/roll fields, and checks that:
+  * the output is exactly W x W/2,
+  * the stitched sphere lines up with the source texture (low photometric error, no yaw shift),
+  * bundle adjustment beats the noisy gyro priors,
+  * the 0/360 wrap is continuous (180-deg np.roll seam ratio, as in Task 01).
+
+    python -m ai_stitcher.tests.test_engine
+"""
+from __future__ import annotations
+
+import math
+import sys
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from ai_stitcher import engine, poses
+
+ROOT = Path(__file__).resolve().parents[2]
+TEXTURE = ROOT / "outputs" / "pano_a1d1b286ade4.jpg"
+
+
+def render_view(equi: np.ndarray, K: np.ndarray, R: np.ndarray, w: int, h: int,
+                dist: tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
+    H, W = equi.shape[:2]
+    xs, ys = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    xu, yu = poses.undistort_norm((xs - K[0, 2]) / K[0, 0], (ys - K[1, 2]) / K[1, 1], dist)
+    rays = np.stack([xu, yu, np.ones_like(xs)], -1) @ R.T
+    x, y, z = rays[..., 0], rays[..., 1], rays[..., 2]
+    r = np.linalg.norm(rays, axis=-1)
+    lon = np.arctan2(x, z)
+    colat = np.arccos(np.clip(y / r, -1, 1))
+    mapx = ((lon / (2 * math.pi)) * W + W / 2).astype(np.float32) % W
+    mapy = ((math.pi - colat) / math.pi * H).astype(np.float32)
+    return cv2.remap(equi, mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+
+
+def layout() -> list[tuple[float, float, float]]:
+    out = [(k * 36.0, 0.0, 0.0) for k in range(10)]
+    out += [(k * 40.0 + 2, 45.0, 0.0) for k in range(9)]
+    out += [(0.0, 88.0, 30.0)]
+    out += [(k * 40.0 + 20, -45.0, 0.0) for k in range(9)]
+    out += [(180.0, -88.0, -20.0)]
+    return out
+
+
+def wrap_ratio(pano: np.ndarray) -> float:
+    W = pano.shape[1]
+    rolled = np.roll(pano, W // 2, axis=1).astype(np.float32)
+    band = rolled[int(0.25 * pano.shape[0]):int(0.75 * pano.shape[0])]
+    d = lambda c: float(np.mean(np.abs(band[:, c] - band[:, c - 1])))
+    base = np.median([d(W // 2 + k) for k in range(-12, 13) if abs(k) >= 3])
+    return d(W // 2) / max(base, 1e-6)
+
+
+def check_warp_matches_opencv() -> None:
+    """Our remap must reproduce cv2.PyRotationWarper('spherical') pixel-for-pixel on an ordinary
+    frame (same projection), and must fix its ROI on a zenith frame (must touch the pole row)."""
+    from ai_stitcher import compose
+    rng = np.random.default_rng(1)
+    img = cv2.GaussianBlur(rng.integers(0, 255, (400, 300, 3), dtype=np.uint8), (0, 0), 2)
+    K = poses.K_matrix(poses.focal_from_hfov(300, 65), 300, 400)
+    W, pad = 1024, 128
+    s = W / (2 * math.pi)
+    R = poses.prior_to_R((30.0, 10.0, 3.0))
+    (u0, v0), ref = cv2.PyRotationWarper("spherical", s).warp(img, K.astype(np.float32), R.astype(np.float32),
+                                                             cv2.INTER_LINEAR, cv2.BORDER_CONSTANT)
+    x0 = int(u0 + W / 2) + pad
+    ours, mask = compose.remap_roi(img, K, R, W, pad, (x0, int(v0), x0 + ref.shape[1], int(v0) + ref.shape[0]))
+    m = (mask > 0) & (ref.max(axis=2) > 0)
+    diff = float(np.abs(ours[m].astype(int) - ref[m].astype(int)).mean())
+    assert diff < 1.0, f"remap differs from cv2 SphericalWarper by {diff:.2f}"
+    zen = poses.prior_to_R((0.0, 88.0, 30.0))
+    roi = compose.frame_roi(K, zen, 300, 400, W, pad)
+    assert roi[1] == 0 and roi[0] == 0 and roi[2] == W + 2 * pad, f"zenith ROI wrong: {roi}"
+    print(f"warp == cv2.PyRotationWarper (mean |diff| {diff:.3f}); zenith ROI {roi} reaches the pole")
+    # radial model: distort_norm must invert undistort_norm across the whole frame
+    k = (0.08, 0.03)
+    g = np.linspace(-0.7, 0.7, 41)
+    xd, yd = np.meshgrid(g, g)
+    xu, yu = poses.undistort_norm(xd, yd, k)
+    xb, yb, ok = poses.distort_norm(xu, yu, k, r_max=1.0)
+    inv_err = float(np.max(np.hypot(xb - xd, yb - yd)))
+    assert ok.all() and inv_err < 1e-9, f"distortion inverse off by {inv_err}"
+    print(f"distortion inverse exact (max err {inv_err:.1e})")
+
+
+def main() -> int:
+    check_warp_matches_opencv()
+    tex = cv2.imread(str(TEXTURE))
+    if tex is None:
+        print(f"SKIP: texture {TEXTURE} not found")
+        return 0
+    tex = cv2.resize(tex, (2048, 1024), interpolation=cv2.INTER_AREA)
+    print("\n-- case A: priors with gyro noise (yaw 2, pitch 1, roll 1 deg)")
+    run_case(tex, roll_unknown=False)
+    print("\n-- case B: frames hand-rolled up to +/-25 deg, app reports roll = 0 (capture 357f18231505)")
+    run_case(tex, roll_unknown=True)
+    print("\n-- case C: barrel lens (k1 0.08, k2 0.03) and app HFOV 60 deg for a 65 deg lens")
+    from ai_stitcher import align
+    align.REFINE_DISTORTION = True  # opt-in in production (BORING360_AI_REFINE_DISTORTION=1)
+    try:
+        run_case(tex, roll_unknown=False, dist=(0.08, 0.03), hfov_reported=60.0)
+    finally:
+        align.REFINE_DISTORTION = False
+    print("\nai_stitcher geometry test passed")
+    return 0
+
+
+def run_case(tex: np.ndarray, roll_unknown: bool, dist: tuple[float, float] = (0.0, 0.0),
+             hfov_reported: float | None = None) -> None:
+    rng = np.random.default_rng(7)
+    w, h, hfov = 600, 800, 65.0
+    K = poses.K_matrix(poses.focal_from_hfov(w, hfov), w, h)
+    hfov_reported = hfov_reported or hfov
+    truth = layout()
+    if roll_unknown:
+        truth = [(y, p, r + rng.uniform(-25, 25)) for y, p, r in truth]
+        noisy = [(y + rng.normal(0, 2.0), p + rng.normal(0, 1.0), 0.0) for y, p, _ in truth]
+    else:
+        noisy = [(y + rng.normal(0, 2.0), p + rng.normal(0, 1.0), r + rng.normal(0, 1.0)) for y, p, r in truth]
+
+    with tempfile.TemporaryDirectory() as td:
+        paths = []
+        for k, prior in enumerate(truth):
+            img = render_view(tex, K, poses.prior_to_R(prior), w, h, dist)
+            p = Path(td) / f"img_{k:03d}.jpg"
+            cv2.imwrite(str(p), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            paths.append(p)
+        out = Path(td) / "pano.jpg"
+        stats: dict = {}
+        W_out = 2048
+        res = engine.stitch(paths, [hfov_reported] * len(paths), noisy, out, out_w=W_out, matcher="sift", stats=stats)
+        pano = cv2.imread(str(out))
+
+    al = stats["alignment"]
+    print("stages ms:", "(see stats)")
+    print("convention:", al["convention"], "BA median err deg:", al["median_err_before_deg"], "->", al["median_err_after_deg"])
+    print("matching:", stats["matching"])
+    print("coverage %:", stats["output"]["coverage_pct"], "wrap copies:", stats["output"]["wrap_copies"])
+
+    assert res[:2] == (W_out, W_out // 2) and pano.shape[:2] == (W_out // 2, W_out), "output not exact 2:1"
+    assert al["convention"]["yaw"] == 1 and al["convention"]["pitch"] == 1, al["convention"]
+    assert al["median_err_after_deg"] < al["median_err_before_deg"], "bundle adjustment did not improve on gyro priors"
+    assert al["median_err_after_deg"] < 0.1, f"residual too high: {al['median_err_after_deg']} deg"
+
+    # photometric agreement with the source texture where both are valid (mid-latitudes)
+    src = cv2.resize(tex, (W_out, W_out // 2))
+    band = slice(int(0.2 * pano.shape[0]), int(0.8 * pano.shape[0]))
+    valid = (pano[band].max(axis=2) > 8) & (src[band].max(axis=2) > 8)
+    err = np.abs(pano[band].astype(np.float32) - src[band].astype(np.float32)).mean(axis=2)[valid]
+    mae = float(err.mean())
+    # yaw shift check: best circular shift between pano and source rows
+    g1 = cv2.cvtColor(pano[band], cv2.COLOR_BGR2GRAY).astype(np.float32).mean(axis=0)
+    g2 = cv2.cvtColor(src[band], cv2.COLOR_BGR2GRAY).astype(np.float32).mean(axis=0)
+    shifts = range(-40, 41)
+    best = min(shifts, key=lambda s: float(np.abs(np.roll(g1, s) - g2).mean()))
+    wr = wrap_ratio(pano)
+    print(f"MAE vs source {mae:.2f}, yaw shift {best}px ({best * 360 / W_out:.2f} deg), wrap ratio {wr:.2f}")
+    assert abs(best) <= 3, f"panorama is rotated by {best}px relative to the source"
+    assert mae < 14, f"stitched sphere disagrees with source (MAE {mae:.1f})"
+    assert wr < 1.6, f"visible 0/360 wrap seam (ratio {wr:.2f})"
+    assert al["roll_prior_used"] is (not roll_unknown)
+    # intrinsics: shared focal scale and radial distortion recovered
+    fs_true = poses.focal_from_hfov(w, hfov) / poses.focal_from_hfov(w, hfov_reported)
+    print(f"focal scale {al['focal_scale']} (true {fs_true:.4f}), k1 {al['distortion_k1']} k2 {al['distortion_k2']} (true {dist})")
+    assert abs(al["focal_scale"] / fs_true - 1) < 0.01, "focal scale not recovered"
+    if dist != (0.0, 0.0):
+        assert abs(al["distortion_k1"] - dist[0]) < 0.03 and abs(al["distortion_k2"] - dist[1]) < 0.05, "distortion not recovered"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
