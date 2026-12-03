@@ -106,6 +106,8 @@ image = (
             "AI_ENHANCE_TIMEOUT_SEC": "120",
             # Staging only: archive each capture's frames + poses for POST /replay/<job_id>
             "BORING360_KEEP_INPUTS": "1",
+            # same engine routing as production: 4K -> ai_stitcher, 2.5K -> Hugin
+            "BORING360_STITCH_ENGINE_4K": "ai",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

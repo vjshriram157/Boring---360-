@@ -2231,6 +2231,9 @@ SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
 # Stitch engine: "hugin" (default, current production pipeline) or "ai" (ai_stitcher/: ALIKED +
 # LightGlue, LoFTR fallback, pure cv2.detail composition). Per-job override: options["engine"].
 STITCH_ENGINE_DEFAULT = os.environ.get("BORING360_STITCH_ENGINE", "hugin")
+# Engine for 4K jobs (defaults to the global engine). Production sets "ai": native 4096x2048 from
+# source pixels in ~36s / Rs0.75 on T4 vs 75-97s / Rs1.5-2.0 for Hugin (ai_stitcher/README.md).
+STITCH_ENGINE_4K_DEFAULT = os.environ.get("BORING360_STITCH_ENGINE_4K", STITCH_ENGINE_DEFAULT)
 # Width the graph-cut seam finder works at. 0 = full canvas resolution (2560 for 2.5K, 2048 for
 # the 4K pre-upscale canvas), so seams are routed around ring lights / monitor edges at the
 # resolution they're rendered at; the old 1280px shortcut let seams cut through thin objects.
@@ -3934,8 +3937,9 @@ def _run_stitch_job(
         engine = "hugin"
         hugin_error = None
         ai_error = None
-        requested_engine = str(options.get("engine") or STITCH_ENGINE_DEFAULT).strip().lower()
         res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
+        default_engine = STITCH_ENGINE_4K_DEFAULT if res_key == "4k" else STITCH_ENGINE_DEFAULT
+        requested_engine = str(options.get("engine") or default_engine).strip().lower()
         # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
         # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
         # canvas + FP16 RealESRGAN x2 on the GPU worker.
