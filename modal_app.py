@@ -89,9 +89,10 @@ image = (
             "BORING360_GPU_CPU_CORES": str(GPU_CPU_CORES),
             "BORING360_GPU_MEM_GIB": str(GPU_MEMORY_MB / 1024),
             "AI_ENHANCE_TIMEOUT_SEC": "120",
-            # 4K jobs use the in-house engine (native 4096x2048, no RealESRGAN); 2.5K stays on
-            # Hugin. Any ai_stitcher failure falls back to Hugin inside _run_stitch_job.
-            "BORING360_STITCH_ENGINE_4K": "ai",
+            # ROLLED BACK 2026-12-03: production 4K job 56b8b0ff4994 came out with 4.3% black
+            # holes (runaway focal estimate, no coverage guard). 4K stays on Hugin until the
+            # ai_stitcher fix is verified on staging; then set this back to "ai".
+            "BORING360_STITCH_ENGINE_4K": "hugin",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
