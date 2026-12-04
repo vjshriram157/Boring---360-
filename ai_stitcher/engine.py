@@ -52,16 +52,98 @@ MIN_COVERAGE = float(os.environ.get("BORING360_AI_MIN_COVERAGE", "0.995"))
 # this fraction of the sphere is too big to fill believably, so the job falls back to Hugin.
 MAX_HOLE_FRACTION = float(os.environ.get("BORING360_AI_MAX_HOLE_FRACTION", "0.002"))
 HOLE_PAD_PX = 16
+# Ceiling / floor caps: gaps lying wholly beyond this latitude are plain ceiling or floor (and
+# equirect rows there are stretched, so a pixel fraction overstates their real area). Prod job
+# 497f693dddf2 reached only 99.06% and fell back to Hugin, whose output ghosted desks and lights;
+# filling a cap gap is the better trade. Gaps in the middle band keep the strict limits above.
+CAP_LAT_DEG = float(os.environ.get("BORING360_AI_CAP_LAT_DEG", "50"))
+MAX_CAP_HOLE_FRACTION = float(os.environ.get("BORING360_AI_MAX_CAP_HOLE_FRACTION", "0.015"))
+MIN_COVERAGE_WITH_CAPS = float(os.environ.get("BORING360_AI_MIN_COVERAGE_WITH_CAPS", "0.98"))
+
+
+# Optional learned inpainter (production: LaMa, already loaded in the stitch worker for 2.5K
+# healing): fn(bgr_crop, mask_crop uint8 0/255) -> bgr_crop. Telea smears a large gap into
+# visible streaks on textured floor, so gaps above LEARNED_FILL_MIN_FRACTION use this when set.
+_INPAINTER: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None
+LEARNED_FILL_MIN_FRACTION = float(os.environ.get("BORING360_AI_LEARNED_FILL_MIN_FRACTION", "0.0002"))
+LEARNED_FILL_PAD_PX = 96
+
+
+def configure_inpainter(fn: Callable[[np.ndarray, np.ndarray], np.ndarray] | None) -> None:
+    global _INPAINTER
+    _INPAINTER = fn
+
+
+def _learned_fill(img: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Run _INPAINTER on a crop whose sides are multiples of 8, and composite only the masked
+    pixels back (slightly feathered) so covered pixels never change."""
+    h, w = mask.shape
+    ph, pw = (-h) % 8, (-w) % 8
+    if ph or pw:  # reflect up to the next multiple of 8; the mask is reflected too, so a gap
+        # touching the crop edge (e.g. the nadir row) stays a gap in the padding
+        img_p = cv2.copyMakeBorder(img, 0, ph, 0, pw, cv2.BORDER_REFLECT)
+        mask_p = cv2.copyMakeBorder(mask, 0, ph, 0, pw, cv2.BORDER_REFLECT)
+    else:
+        img_p, mask_p = img, mask
+    out = _INPAINTER(np.ascontiguousarray(img_p), np.ascontiguousarray(mask_p))  # type: ignore[misc]
+    if out.shape[:2] != img_p.shape[:2]:
+        out = cv2.resize(out, (img_p.shape[1], img_p.shape[0]), interpolation=cv2.INTER_LINEAR)
+    out = out[:h, :w]
+    a = cv2.GaussianBlur(cv2.dilate(mask, np.ones((3, 3), np.uint8)).astype(np.float32) / 255.0, (5, 5), 0)
+    a = np.maximum(a, (mask > 0).astype(np.float32))[..., None]
+    return (img.astype(np.float32) * (1 - a) + out.astype(np.float32) * a).clip(0, 255).astype(np.uint8)
+
+
+def _cap_rows(H: int) -> int:
+    return int(round(H * (90.0 - CAP_LAT_DEG) / 180.0))
+
+
+def describe_gaps(valid: np.ndarray, limit: int = 8) -> dict:
+    """Where the uncovered pixels are: per-band totals and the largest gaps (lat/lon centre,
+    % of the canvas), so a refused or filled sphere says which part of the capture was missed."""
+    H, W = valid.shape
+    void = (~valid).astype(np.uint8)
+    cap = _cap_rows(H)
+    out = {"uncovered_pct": round(100 * float(void.mean()), 3),
+           "top_cap_pct": round(100 * float(void[:cap].sum()) / (H * W), 3),
+           "middle_pct": round(100 * float(void[cap:H - cap].sum()) / (H * W), 3),
+           "bottom_cap_pct": round(100 * float(void[H - cap:].sum()) / (H * W), 3), "largest": []}
+    if not void.any():
+        return out
+    ncomp, _, st, cen = cv2.connectedComponentsWithStats(void, connectivity=8)
+    order = sorted(range(1, ncomp), key=lambda c: -st[c][4])[:limit]
+    for c in order:
+        cx, cy = cen[c]
+        out["largest"].append({"pct": round(100 * float(st[c][4]) / (H * W), 3),
+                               "lat_deg": round(90 - 180 * cy / H, 1), "lon_deg": round(360 * cx / W - 180, 1)})
+    return out
+
+
+def coverage_ok(valid: np.ndarray) -> tuple[bool, str]:
+    """MIN_COVERAGE overall; or, if the shortfall is in the ceiling/floor caps only, the middle
+    band still meets MIN_COVERAGE's budget and the whole sphere reaches MIN_COVERAGE_WITH_CAPS."""
+    H, W = valid.shape
+    coverage = float(valid.mean())
+    if coverage >= MIN_COVERAGE:
+        return True, ""
+    cap = _cap_rows(H)
+    middle_void = float((~valid[cap:H - cap]).sum()) / (H * W)
+    if middle_void <= 1 - MIN_COVERAGE and coverage >= MIN_COVERAGE_WITH_CAPS:
+        return True, "cap_gaps"
+    return False, (f"middle band {100 * middle_void:.2f}% uncovered" if middle_void > 1 - MIN_COVERAGE
+                   else f"under {100 * MIN_COVERAGE_WITH_CAPS:.1f}% even counting cap gaps")
 
 
 def fill_small_holes(pano: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, dict]:
     """Inpaint the uncovered pixels of an equirect pano in place (horizontal wrap aware).
-    Raises RuntimeError if any single gap exceeds MAX_HOLE_FRACTION of the sphere."""
+    Raises RuntimeError if a gap exceeds MAX_HOLE_FRACTION of the sphere, or
+    MAX_CAP_HOLE_FRACTION for a gap lying wholly in the ceiling or floor cap."""
     H, W = valid.shape
     void = (~valid).astype(np.uint8)
-    info = {"holes": 0, "filled_px": 0, "largest_hole_pct": 0.0}
+    info = {"holes": 0, "cap_holes": 0, "filled_px": 0, "largest_hole_pct": 0.0}
     if not void.any():
         return pano, info
+    cap = _cap_rows(H)
     p = min(W // 4, 256)  # wrap pad so a gap crossing the 0/360 seam is one component
     vpad = np.concatenate([void[:, -p:], void, void[:, :p]], axis=1)
     ipad = np.concatenate([pano[:, -p:], pano, pano[:, :p]], axis=1)
@@ -72,14 +154,29 @@ def fill_small_holes(pano: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, d
         if x + w <= p or x >= p + W:
             continue  # lies only in the wrap pad: its twin inside the canvas is handled
         largest = max(largest, area)
-        if area > MAX_HOLE_FRACTION * H * W:
-            raise RuntimeError(f"ai_stitcher gap of {100 * area / (H * W):.2f}% of the sphere "
-                               f"> {100 * MAX_HOLE_FRACTION:.2f}%")
-        x0, y0 = max(0, x - HOLE_PAD_PX), max(0, y - HOLE_PAD_PX)
-        x1, y1 = min(vpad.shape[1], x + w + HOLE_PAD_PX), min(H, y + h + HOLE_PAD_PX)
+        in_cap = y + h <= cap or y >= H - cap
+        limit = MAX_CAP_HOLE_FRACTION if in_cap else MAX_HOLE_FRACTION
+        if area > limit * H * W:
+            where = "cap " if in_cap else ""
+            raise RuntimeError(f"ai_stitcher {where}gap of {100 * area / (H * W):.2f}% of the sphere "
+                               f"> {100 * limit:.2f}% (lat {90 - 180 * (y + h / 2) / H:.0f} deg)")
+        learned = _INPAINTER is not None and area >= LEARNED_FILL_MIN_FRACTION * H * W
+        pad = LEARNED_FILL_PAD_PX if learned else HOLE_PAD_PX
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(vpad.shape[1], x + w + pad), min(H, y + h + pad)
         m = (labels[y0:y1, x0:x1] == c).astype(np.uint8) * 255
-        ipad[y0:y1, x0:x1] = cv2.inpaint(np.ascontiguousarray(ipad[y0:y1, x0:x1]), m, 5, cv2.INPAINT_TELEA)
+        roi = np.ascontiguousarray(ipad[y0:y1, x0:x1])
+        filled = None
+        if learned:
+            try:
+                filled = _learned_fill(roi, m)
+                info["learned_fills"] = info.get("learned_fills", 0) + 1
+            except Exception as exc:  # never lose the sphere over the inpainter
+                logger.warning("learned inpaint failed (%s); using Telea", exc)
+                info["learned_fill_error"] = str(exc)[:200]
+        ipad[y0:y1, x0:x1] = filled if filled is not None else cv2.inpaint(roi, m, 5, cv2.INPAINT_TELEA)
         info["holes"] += 1
+        info["cap_holes"] += int(in_cap)
     out = np.ascontiguousarray(ipad[:, p:p + W])
     info["filled_px"] = int(void.sum())
     info["largest_hole_pct"] = round(100 * largest / (H * W), 4)
@@ -197,10 +294,15 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
     coverage = float(valid.mean())
     stats["output"] = {"width": W, "height": H, "coverage_pct": round(100 * coverage, 2),
                        "warped_items": len(items), "wrap_copies": len(items) - n, "wrap_cut_yaw_deg": round(math.degrees(cut_yaw), 1)}
-    if coverage < MIN_COVERAGE:
+    stats["output"]["gaps"] = describe_gaps(valid)
+    ok, why = coverage_ok(valid)
+    stats["output"]["coverage_rule"] = why or "min_coverage"
+    if not ok:
         # Never ship a sphere with holes: app._run_stitch_job catches this and runs Hugin instead.
-        raise RuntimeError(f"ai_stitcher coverage {100 * coverage:.2f}% < {100 * MIN_COVERAGE:.1f}% "
-                           f"(focal_scale {ba.get('focal_scale')}, pairs_rejected {ba.get('pairs_rejected')})")
+        g = stats["output"]["gaps"]
+        raise RuntimeError(f"ai_stitcher coverage {100 * coverage:.2f}% < {100 * MIN_COVERAGE:.1f}% ({why}; "
+                           f"top cap {g['top_cap_pct']}%, middle {g['middle_pct']}%, bottom cap {g['bottom_cap_pct']}%; "
+                           f"focal_scale {ba.get('focal_scale')}, pairs_rejected {ba.get('pairs_rejected')})")
     with timer.stage("ai_fill"):
         pano, stats["holes"] = fill_small_holes(pano, valid)
 

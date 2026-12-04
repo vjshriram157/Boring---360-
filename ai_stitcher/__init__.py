@@ -2,6 +2,6 @@
 
 Select it in the app with BORING360_STITCH_ENGINE=ai (or job option {"engine": "ai"}).
 """
-from .engine import configure_remote_matcher, stitch
+from .engine import configure_inpainter, configure_remote_matcher, stitch
 
-__all__ = ["stitch", "configure_remote_matcher"]
+__all__ = ["stitch", "configure_remote_matcher", "configure_inpainter"]

@@ -2,8 +2,10 @@
 Boring360 PRODUCTION deployment (`boring360`).
 
 Same architecture as the staging app in `modal_app_staging.py` (web + durable StitchWorker + T4
-GpuWorker); only the app name, volume and job dict differ, and capture inputs are NOT archived
-(no BORING360_KEEP_INPUTS, so /replay is disabled here). Validate changes on staging first.
+GpuWorker); only the app name, volume and job dict differ. The last 20 captures' inputs are
+archived (BORING360_KEEP_INPUTS) but /replay is off here (BORING360_REPLAY=0): to re-run a
+production capture, copy inputs/<job_id> to the staging volume and replay it there.
+Validate changes on staging first.
 
 Deploy:  python -m modal deploy modal_app.py
 """
@@ -95,6 +97,11 @@ image = (
             # is now bounded and any sphere under 99.5% coverage (or any other ai_stitcher
             # failure) falls back to Hugin inside _run_stitch_job.
             "BORING360_STITCH_ENGINE_4K": "ai",
+            # keep the last 20 captures' frames + poses (job 497f693dddf2 fell back to Hugin and
+            # could not be re-run); the public /replay route stays off in production
+            "BORING360_KEEP_INPUTS": "1",
+            "BORING360_KEEP_INPUTS_MAX": "20",
+            "BORING360_REPLAY": "0",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

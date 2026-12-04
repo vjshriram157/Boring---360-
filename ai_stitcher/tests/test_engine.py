@@ -115,8 +115,44 @@ def main() -> int:
     check_hole_fill()
     print("\n-- case F: a blurred frame loses the overlap to a sharp one; coverage unchanged")
     check_prefer_sharp(tex)
+    print("\n-- case G: ceiling/floor cap gaps up to 1.5% are filled; middle-band gaps still refuse")
+    check_cap_gaps()
     print("\nai_stitcher geometry test passed")
     return 0
+
+
+def check_cap_gaps() -> None:
+    """Prod job 497f693dddf2 reached 99.06% and fell back to Hugin (ghosted desks). A shortfall
+    that lies only in the floor/ceiling caps is filled; the same amount in the middle band is not."""
+    W, H = 2048, 1024
+    yy, xx = np.mgrid[0:H, 0:W]
+    pano = np.dstack([(xx * 255 // W), (yy * 255 // H), np.full((H, W), 128)]).astype(np.uint8)
+
+    floor = np.ones((H, W), bool)
+    floor[H - 40:H - 10, 600:1300] = False          # ~1.0% of the canvas, below -50 deg
+    ok, why = engine.coverage_ok(floor)
+    gaps = engine.describe_gaps(floor)
+    print(f"floor gap: coverage {100 * floor.mean():.2f}% ok={ok} ({why}) gaps {gaps['bottom_cap_pct']}% "
+          f"bottom, largest at lat {gaps['largest'][0]['lat_deg']}")
+    assert ok and why == "cap_gaps" and gaps["bottom_cap_pct"] > 0.9 and gaps["middle_pct"] == 0
+    out, info = engine.fill_small_holes(np.where(floor[..., None], pano, 0).astype(np.uint8), floor)
+    assert info["cap_holes"] == 1 and (out[~floor] > 0).all(), info
+
+    middle = np.ones((H, W), bool)
+    middle[500:530, 600:1300] = False               # same size at the horizon
+    ok, why = engine.coverage_ok(middle)
+    print(f"middle gap: ok={ok} ({why})")
+    assert not ok and "middle band" in why
+    try:
+        engine.fill_small_holes(pano.copy(), middle)
+    except RuntimeError as exc:
+        print(f"refused as expected: {exc}")
+    else:
+        raise AssertionError("1% horizon gap was filled")
+
+    huge = np.ones((H, W), bool)
+    huge[H - 60:, :] = False                        # 5.9% floor: under MIN_COVERAGE_WITH_CAPS
+    assert not engine.coverage_ok(huge)[0], "a missing floor was accepted"
 
 
 def check_prefer_sharp(tex: np.ndarray) -> None:

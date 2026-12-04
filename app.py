@@ -951,6 +951,19 @@ def _get_lama_model() -> Any | None:
             return None
 
 
+def _lama_inpaint_crop(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """ai_stitcher gap filler: LaMa on one BGR crop (mask 255 = fill). Raises if LaMa is
+    unavailable so the engine falls back to Telea."""
+    lama = _get_lama_model()
+    if lama is None:
+        raise RuntimeError("LaMa unavailable")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    out = np.array(lama(Image.fromarray(rgb), Image.fromarray(mask).convert("L")).convert("RGB"), dtype=np.uint8)
+    if out.shape[:2] != bgr.shape[:2]:
+        out = cv2.resize(out, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
+
+
 def _read_remapped_tiff_with_offset(tif_path: Path) -> tuple[np.ndarray, int, int, dict[int, Any]]:
     """
     Load a `nona -m TIFF_m` warped RGBA TIFF together with its full-canvas `(offset_x, offset_y)`
@@ -2254,10 +2267,14 @@ SEAM_WORK_WIDTH = int(os.environ.get("BORING360_SEAM_WORK_WIDTH", "1280"))
 # Below this pitch the floor is owned by one frame at a time (no slicing of feet/chair base).
 # Set to -90 to disable.
 NADIR_OWNER_PITCH = float(os.environ.get("BORING360_NADIR_OWNER_PITCH", "-60"))
-# Staging: keep each job's input frames + gyro poses so captures can be replayed through
-# pipeline changes without re-shooting (POST /replay/<job_id>). Oldest archives are pruned.
+# Keep each job's input frames + gyro poses so captures can be replayed through pipeline
+# changes without re-shooting. Oldest archives are pruned. On in staging and production.
 KEEP_JOB_INPUTS = os.environ.get("BORING360_KEEP_INPUTS") == "1"
 KEEP_JOB_INPUTS_MAX = int(os.environ.get("BORING360_KEEP_INPUTS_MAX", "20"))
+# POST /replay/<job_id> is unauthenticated and spends a stitch, so it is a separate switch:
+# on in staging (defaults to KEEP_INPUTS), off in production, whose archives are replayed by
+# copying them to the staging volume.
+REPLAY_ENABLED = os.environ.get("BORING360_REPLAY", "1" if KEEP_JOB_INPUTS else "0") == "1"
 
 
 # nona interpolator (PTO `m` line `i`): 0 poly3/bicubic (Hugin default), 1 spline16, 2 spline36,
@@ -3968,6 +3985,7 @@ def _run_stitch_job(
             try:
                 import ai_stitcher
 
+                ai_stitcher.configure_inpainter(_lama_inpaint_crop)
                 width, height, haov, vaov, is_full_360, ai_healing_stats = ai_stitcher.stitch(
                     saved_paths,
                     estimated_hfovs,
@@ -4586,10 +4604,10 @@ def session_start_stitch(session_id: str):
 @app.route("/replay/<source_job_id>", methods=["POST"])
 def replay_job(source_job_id: str):
     """
-    Staging only (BORING360_KEEP_INPUTS=1): re-run an archived capture through the current
-    pipeline. JSON body may override `resolution`, `ai_quality` and `seam_cost`.
+    Staging only (BORING360_KEEP_INPUTS=1, BORING360_REPLAY on): re-run an archived capture
+    through the current pipeline. JSON body may override `resolution`, `ai_quality` and `seam_cost`.
     """
-    if not KEEP_JOB_INPUTS:
+    if not (KEEP_JOB_INPUTS and REPLAY_ENABLED):
         return jsonify({"error": "Replay is disabled on this deployment."}), 404
     if not _JOB_ID_RE.fullmatch(source_job_id or ""):
         return jsonify({"error": "Invalid job ID."}), 400
