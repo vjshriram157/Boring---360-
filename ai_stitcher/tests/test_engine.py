@@ -119,6 +119,10 @@ def main() -> int:
     check_cap_gaps()
     print("\n-- case H: a brightness step between frames on a plain ceiling fades out, no hard patch")
     check_seam_tone()
+    print("\n-- case I: a frame placed by gyro alone only fills what matched frames don't see")
+    check_unverified_yields()
+    print("\n-- case J: nadir logo is a round, upright sticker under the camera")
+    check_nadir_logo()
     print("\nai_stitcher geometry test passed")
     return 0
 
@@ -201,6 +205,60 @@ def check_seam_tone() -> None:
     print(f"20-level step: {new_bands} bands -> spread over {new_w:.0f} px; old {old_bands} bands -> {old_w:.0f} px")
     assert new_w >= 60, f"seam brightness step is a hard edge ({new_w:.0f} px wide)"
     assert old_w < new_w / 3, "test no longer distinguishes the old (patchy) blend"
+
+
+def check_unverified_yields() -> None:
+    """Prod job c717e4b0f110: zenith frame 33 had no feature links (plain ceiling), sat a few
+    degrees off, and won the graph cut over a ring light: half the ring vanished. A gyro-only frame
+    must keep only what no matched frame covers (plus the shared edge band); coverage unchanged."""
+    from ai_stitcher import compose
+    rng = np.random.default_rng(3)
+    a = rng.integers(60, 200, (300, 800, 3), dtype=np.uint8)        # matched frame, x 0..800
+    b = np.roll(a, 9, axis=1)[:, 300:].copy()                         # gyro-only, 9 px off, x 300..800+
+    b = np.hstack([b, rng.integers(60, 200, (300, 300, 3), dtype=np.uint8)])  # x 300..1100
+    full_a, full_b = np.full((300, 800), 255, np.uint8), np.full((300, 800), 255, np.uint8)
+    kept = {}
+    for unverified in (set(), {1}):
+        items = [compose.Warped(0, 0, 0, a.copy(), full_a.copy()), compose.Warped(1, 300, 0, b.copy(), full_b.copy())]
+        info = compose.find_seams(items, 1100, 1100, canvas_h=300, unverified=unverified)
+        union = np.zeros((300, 1100), bool)
+        for w in items:
+            union[w.y:w.y + w.mask.shape[0], w.x:w.x + w.mask.shape[1]] |= w.mask > 0
+        assert union.all(), "seam masks lost coverage"
+        kept[bool(unverified)] = float((items[1].mask[:, :500] > 0).mean())  # gyro frame's share of the overlap
+        print(f"unverified={sorted(unverified)}: gyro-only frame keeps {100 * kept[bool(unverified)]:.1f}% of the overlap "
+              f"{ {k: v for k, v in info.items() if 'unverified' in k} }")
+    assert kept[True] < 0.2, f"gyro-only frame still owns {100 * kept[True]:.0f}% of the overlap"
+    assert (items[1].mask[:, 520:] > 0).all(), "gyro-only frame lost the area only it covers"
+
+
+def check_nadir_logo() -> None:
+    """The logo must land round (not a stretched band), upright when facing the pano centre,
+    and only in the bottom radius_deg of the sphere."""
+    from ai_stitcher import nadir
+    W, H = 2048, 1024
+    pano = np.full((H, W, 3), 128, np.uint8)
+    marker = np.zeros((200, 200, 4), np.uint8)           # opaque disc, red top half, blue bottom half
+    yy, xx = np.mgrid[0:200, 0:200]
+    disc = np.hypot(xx - 99.5, yy - 99.5) < 100
+    marker[disc & (yy < 100)] = (0, 0, 255, 255)
+    marker[disc & (yy >= 100)] = (255, 0, 0, 255)
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "m.png"
+        cv2.imwrite(str(p), marker)
+        info = nadir.apply_nadir_logo(pano, radius_deg=25, logo_path=p)
+    print(info)
+    touched = (pano != 128).any(2)
+    rows = np.nonzero(touched.any(1))[0]
+    top_lat = 90 - 180 * (rows.min() + 0.5) / H
+    assert -66 < top_lat < -64, f"logo reaches lat {top_lat:.1f}, expected -65 (radius 25)"
+    assert touched[H - 5:].all(), "logo does not cover the nadir"
+    # facing the centre (lon 0) the top of the logo (red) is ahead of the viewer: lon 0 is red,
+    # lon 180 (behind) is blue; lon +90 / -90 split in between
+    r = H - int(H * 15 / 180)                            # 15 deg from nadir
+    ahead, behind = pano[r, W // 2], pano[r, 2]
+    assert ahead[2] > 200 and ahead[0] < 50, f"lon 0 should show the logo's top (red), got {ahead}"
+    assert behind[0] > 200 and behind[2] < 50, f"lon 180 should show the logo's bottom (blue), got {behind}"
 
 
 def check_prefer_sharp(tex: np.ndarray) -> None:

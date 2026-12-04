@@ -3249,6 +3249,25 @@ def blend_remapped_with_seams(
     return canvas, stats
 
 
+NADIR_LOGO_ENABLED = os.environ.get("BORING360_NADIR_LOGO_ENABLED", "1") == "1"
+
+
+def apply_nadir_patch(jpeg_path: Path, is_full_360: bool, vaov: float) -> dict:
+    """Cover the floor under the photographer (feet/chair smear) with the round Boring360 logo.
+    Runs after enhancement so the sharpening/CLAHE pass never touches the logo's colours."""
+    if not is_full_360 or vaov < 179.0:
+        return {"applied": False, "reason": "not a full sphere"}
+    from ai_stitcher import nadir
+
+    img = cv2.imread(str(jpeg_path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"cannot read {jpeg_path}")
+    info = nadir.apply_nadir_logo(img)
+    if info.get("applied") and not cv2.imwrite(str(jpeg_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 94]):
+        raise RuntimeError("failed to write panorama with nadir logo")
+    return info
+
+
 def inject_gpano_xmp(
     jpeg_path: Path,
     width: int,
@@ -4065,6 +4084,14 @@ def _run_stitch_job(
                 timer=timer,
                 native_output=native_output and engine in ("hugin", "ai"),
             )
+
+        if NADIR_LOGO_ENABLED and options.get("nadir_logo", True):
+            with timer.stage("nadir_logo"):
+                try:
+                    pipeline_stats["nadir_logo"] = apply_nadir_patch(output_path, is_full_360, vaov)
+                except Exception as exc:
+                    logger.warning("Job %s nadir logo failed (%s).", job_id, exc)
+                    pipeline_stats["nadir_logo"] = {"error": str(exc)}
 
         with timer.stage("gpano_xmp"):
             try:

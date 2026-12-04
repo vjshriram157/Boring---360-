@@ -306,7 +306,8 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
         stats["exposure"] = compose.compensate_exposure(items, cw, work_width=EXPOSURE_WORK_WIDTH, mode=EXPOSURE_MODE)
     with timer.stage("ai_seams"):
         stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST, canvas_h=ch,
-                                            sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN)
+                                            sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN,
+                                            unverified=set(range(n)) - reach)
     with timer.stage("ai_blend"):
         ext, ext_mask, binfo = compose.blend(items, cw, ch, blend_strength=BLEND_STRENGTH,
                                              low_band_frac=BLEND_LOW_BAND_FRAC)

@@ -296,8 +296,62 @@ def prefer_sharp(items: list[Warped], masks: list[np.ndarray], corners: list[tup
                  "sharp_trimmed_pct": round(100.0 * dropped / max(1, total), 2)}
 
 
+def yield_unverified(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
+                     canvas_w: int, canvas_h: int, s: float, unverified: set[int],
+                     edge_margin: float = 0.12) -> tuple[list[np.ndarray], dict]:
+    """Frames with no feature links (placed by gyro alone, typically the plain-ceiling/floor
+    shots) can be a few degrees off. Prod job c717e4b0f110: zenith frame 33 won the graph cut over
+    a ring light and drew its copy of the lamp in the wrong place, leaving half a ring. Such a
+    frame gives up the interior of every matched neighbour, so it only fills what no matched frame
+    sees (plus the shared band along the neighbour's edge, for a soft seam). Coverage unchanged."""
+    out = [m.copy() for m in masks]
+    if not unverified:
+        return out, {"unverified_frames": []}
+    for i, wi in enumerate(items):
+        if wi.src not in unverified:
+            continue
+        hi, wi_w = masks[i].shape
+        xi, yi = corners[i]
+        for j, wj in enumerate(items):
+            if wj.src in unverified:
+                continue
+            hj, wj_w = masks[j].shape
+            xj, yj = corners[j]
+            x0, y0 = max(xi, xj), max(yi, yj)
+            x1, y1 = min(xi + wi_w, xj + wj_w), min(yi + hi, yj + hj)
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                continue
+            k = max(3, int(edge_margin * min(hj, wj_w)) | 1)
+            inner_j = cv2.erode(masks[j], np.ones((k, k), np.uint8))
+            out[i][y0 - yi:y1 - yi, x0 - xi:x1 - xi][inner_j[y0 - yj:y1 - yj, x0 - xj:x1 - xj] > 0] = 0
+    _restore_lost(masks, out, corners, canvas_w, canvas_h, s)
+    kept = {}
+    for w, m, t in zip(items, masks, out):
+        if w.src in unverified:
+            a, b = kept.get(w.src, (0, 0))
+            kept[w.src] = (a + int((t > 0).sum()), b + int((m > 0).sum()))
+    return out, {"unverified_frames": sorted(unverified),
+                 "unverified_kept_pct": {int(k): round(100.0 * a / max(1, b), 1) for k, (a, b) in kept.items()}}
+
+
+def _restore_lost(masks: list[np.ndarray], out: list[np.ndarray], corners: list[tuple[int, int]],
+                  canvas_w: int, canvas_h: int, s: float) -> None:
+    """A pixel no frame kept goes back to every frame that covered it (in place on `out`)."""
+    cw, ch = int(round(canvas_w * s)) + 2, int(round(canvas_h * s)) + 2
+    orig_u = np.zeros((ch, cw), bool)
+    kept_u = np.zeros((ch, cw), bool)
+    for m, t, (cx, cy) in zip(masks, out, corners):
+        orig_u[cy:cy + m.shape[0], cx:cx + m.shape[1]] |= m[:ch - cy, :cw - cx] > 0
+        kept_u[cy:cy + t.shape[0], cx:cx + t.shape[1]] |= t[:ch - cy, :cw - cx] > 0
+    lost = orig_u & ~kept_u
+    for m, t, (cx, cy) in zip(masks, out, corners):
+        view = lost[cy:cy + m.shape[0], cx:cx + m.shape[1]]
+        t[:view.shape[0], :view.shape[1]][view & (m[:view.shape[0], :view.shape[1]] > 0)] = 255
+
+
 def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = "COST_COLOR_GRAD",
-               canvas_h: int | None = None, sharp_ratio: float = 0.0, sharp_abs_min: float = 0.0) -> dict:
+               canvas_h: int | None = None, sharp_ratio: float = 0.0, sharp_abs_min: float = 0.0,
+               unverified: set[int] | None = None) -> dict:
     """GraphCutSeamFinder at `work_width` canvas resolution; masks are upsampled, dilated and
     re-intersected with the full-res valid masks (same recipe as OpenCV's stitching_detailed).
     With sharp_ratio > 0, overlap pixels where a neighbour is clearly sharper are taken away
@@ -313,6 +367,9 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
     if sharp_ratio > 0:
         masks, info = prefer_sharp(items, masks, corners, canvas_w, canvas_h or canvas_w // 2,
                                    s, sharp_ratio, sharp_abs_min)
+    if unverified:
+        masks, uinfo = yield_unverified(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, unverified)
+        info.update(uinfo)
     finder = cv2.detail_GraphCutSeamFinder(cost)
     seam_masks = finder.find(imgs, corners, masks)
     kernel = np.ones((3, 3), np.uint8)
