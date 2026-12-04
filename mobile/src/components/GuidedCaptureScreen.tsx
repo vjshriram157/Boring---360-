@@ -575,7 +575,11 @@ function GuidedCaptureScreenInner({
             sharpness = null;
           }
 
-          if (sharpness && !sharpness.isSharp) {
+          // Ceiling/floor shots (|pitch| >= 70) are mostly plain paint or a glaring lamp: the blur
+          // score is meaningless there and rejected every straight-up shot twice before the third
+          // was kept (prod captures e139b9ff2ccb, c717e4b0f110, 3f4fa16eb57c). The server already
+          // picks the sharper frame wherever frames overlap, so poles skip the retake.
+          if (sharpness && !sharpness.isSharp && !isPolar) {
             const retries = (consecutiveBlurRetriesRef.current[targetKey] ?? 0) + 1;
             consecutiveBlurRetriesRef.current[targetKey] = retries;
             if (retries <= 2) {

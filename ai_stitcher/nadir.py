@@ -18,9 +18,9 @@ import cv2
 import numpy as np
 
 LOGO_PATH = Path(os.environ.get("BORING360_NADIR_LOGO", str(Path(__file__).parent / "assets" / "nadir_logo.png")))
-# Angular radius of the sticker, measured from straight down. 28 deg covers the region where the
-# photographer's feet/chair show up in a handheld capture (lat -62 deg and below).
-NADIR_RADIUS_DEG = float(os.environ.get("BORING360_NADIR_RADIUS_DEG", "28"))
+# Angular radius of the sticker, measured from straight down. 28 deg hid all of the photographer's
+# feet/chair smear but looked far too big in the viewer; 14 deg reads as a floor sticker.
+NADIR_RADIUS_DEG = float(os.environ.get("BORING360_NADIR_RADIUS_DEG", "14"))
 
 _logo_cache: dict[str, np.ndarray] = {}
 
