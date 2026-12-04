@@ -62,6 +62,9 @@ import {
   type TargetAlignmentState,
   type Vec3,
   wrapAngleDeg,
+  wrapAngleRad,
+  verticalYawRateRad,
+  withWorldYaw,
 } from '../utils/sphereMath';
 
 interface GuidedCaptureScreenProps {
@@ -268,6 +271,15 @@ function GuidedCaptureScreenInner({
   const alignmentStateRef = useRef<TargetAlignmentState | null>(null);
   const prevForwardRef = useRef<Vec3 | null>(null);
   const prevMotionTsRef = useRef<number | null>(null);
+  // Gyro-integrated heading. Android's fused rotation vector mixes in the magnetometer, which
+  // steel desks / PCs bend by up to ~25 deg indoors (prod job a4ab303fc569: horizon frames ended
+  // up 20-45 deg apart instead of 36, leaving a gap). Tilt still comes from the fused attitude
+  // (gravity-referenced); only the heading is replaced.
+  const gyroYawRef = useRef<number | null>(null);
+  const gyroTsRef = useRef<number | null>(null);
+  const prevFusedYawRef = useRef<number | null>(null);
+  const yawSignRef = useRef<number>(1);
+  const yawSignVoteRef = useRef<number>(0);
   const angularVelRef = useRef<number>(0);
   const linearShakeRef = useRef<number>(0);
   const activeTargetIndexRef = useRef<number>(0);
@@ -683,15 +695,53 @@ function GuidedCaptureScreenInner({
         }
 
         DeviceMotion.setUpdateInterval(16);
+        gyroYawRef.current = null;
+        gyroTsRef.current = null;
+        prevFusedYawRef.current = null;
+        yawSignVoteRef.current = 0;
         subscription = DeviceMotion.addListener((data: DeviceMotionMeasurement) => {
           try {
           if (!data.rotation) return;
-          // Anchor directly to Android hardware-fused TYPE_ROTATION_VECTOR attitude (alpha, beta, gamma)
-          const basis = getCameraBasis(
+          // Tilt from Android's fused TYPE_ROTATION_VECTOR attitude; heading from the gyroscope.
+          const fused = getCameraBasis(
             data.rotation.alpha,
             data.rotation.beta,
             data.rotation.gamma
           );
+          const rate = data.rotationRate;
+          const rateTs = rate && typeof rate.timestamp === 'number' ? rate.timestamp : null;
+          if (gyroYawRef.current === null || !rate || rateTs === null) {
+            // start (or no gyro): follow the fused heading
+            gyroYawRef.current = gyroYawRef.current ?? fused.worldYawRad;
+          } else if (gyroTsRef.current !== null && rateTs > gyroTsRef.current) {
+            const dt = rateTs - gyroTsRef.current;
+            if (dt >= 0.25 && prevFusedYawRef.current !== null) {
+              // JS stalled (e.g. while a photo is taken): one gyro sample can't stand for the
+              // whole gap, so carry the fused heading's change over it instead
+              gyroYawRef.current = wrapAngleRad(
+                gyroYawRef.current + wrapAngleRad(fused.worldYawRad - prevFusedYawRef.current)
+              );
+            } else if (dt < 0.25) {
+              const yawRate = verticalYawRateRad(fused, rate);
+              // Self-check of the axis/sign convention: over short steps the fused heading moves
+              // with the gyro (magnetometer correction is slow), so their signs must agree.
+              if (prevFusedYawRef.current !== null && Math.abs(yawRate) > 0.35) {
+                const fusedStep = wrapAngleRad(fused.worldYawRad - prevFusedYawRef.current);
+                if (Math.abs(fusedStep) > 0.003) {
+                  const agree = Math.sign(fusedStep) === Math.sign(yawRate * yawSignRef.current);
+                  yawSignVoteRef.current = Math.max(-20, Math.min(20, yawSignVoteRef.current + (agree ? 1 : -1)));
+                  if (yawSignVoteRef.current <= -10) {
+                    yawSignRef.current = -yawSignRef.current;
+                    yawSignVoteRef.current = 0;
+                  }
+                }
+              }
+              gyroYawRef.current = wrapAngleRad(gyroYawRef.current + yawSignRef.current * yawRate * dt);
+            }
+          }
+          if (rateTs !== null) gyroTsRef.current = rateTs;
+          prevFusedYawRef.current = fused.worldYawRad;
+          const basis = withWorldYaw(fused, gyroYawRef.current);
           const now = Date.now();
           if (prevForwardRef.current && prevMotionTsRef.current !== null) {
             const dtSec = Math.max(0.008, (now - prevMotionTsRef.current) / 1000);
