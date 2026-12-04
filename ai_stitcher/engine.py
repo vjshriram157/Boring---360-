@@ -24,6 +24,19 @@ logger = logging.getLogger("boring360.ai_stitcher")
 
 SEAM_WORK_WIDTH = int(os.environ.get("BORING360_AI_SEAM_WORK_WIDTH", "1280"))
 SEAM_COST = os.environ.get("BORING360_AI_SEAM_COST", "COST_COLOR_GRAD")
+# Per-channel block gains: prod job db13c0008942 kept a warm/dark ceiling patch that a
+# brightness-only gain could not remove. "gain" restores the old brightness-only compensator.
+EXPOSURE_MODE = os.environ.get("BORING360_AI_EXPOSURE", "channels")
+# Per-channel gains cost ~3x the brightness-only solve (~+20 s on 4 CPU cores at 4K). 768 was
+# cheaper but its coarser blocks left a dark cloud on a bench ceiling, so keep 1024.
+EXPOSURE_WORK_WIDTH = int(os.environ.get("BORING360_AI_EXPOSURE_WORK_WIDTH", "1024"))
+# Before the graph cut, hand overlap pixels to a clearly sharper frame (db13c0008942: a blurred
+# floor frame won the seam, leaving a hazy patch and a table leg fading into it). 0 disables.
+SHARP_RATIO = float(os.environ.get("BORING360_AI_SHARP_RATIO", "0.5"))
+SHARP_ABS_MIN = float(os.environ.get("BORING360_AI_SHARP_ABS_MIN", "2.0"))
+# Multi-band blend width as % of a frame's size. 5 (OpenCV's default) blended misaligned detail
+# over a wide band, leaving see-through ghosts at the glass wall in db13c0008942.
+BLEND_STRENGTH = float(os.environ.get("BORING360_AI_BLEND_STRENGTH", "2.5"))
 MIN_LINK_INLIERS = 15
 WRAP_PAD_FRACTION = 0.125
 COMPOSE_OVERSAMPLE = 1.3  # source pixels per canvas pixel kept for warping
@@ -165,11 +178,12 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
     del images
 
     with timer.stage("ai_exposure"):
-        stats["exposure"] = compose.compensate_exposure(items, cw)
+        stats["exposure"] = compose.compensate_exposure(items, cw, work_width=EXPOSURE_WORK_WIDTH, mode=EXPOSURE_MODE)
     with timer.stage("ai_seams"):
-        stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST)
+        stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST, canvas_h=ch,
+                                            sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN)
     with timer.stage("ai_blend"):
-        ext, ext_mask, binfo = compose.blend(items, cw, ch)
+        ext, ext_mask, binfo = compose.blend(items, cw, ch, blend_strength=BLEND_STRENGTH)
         stats["blend"] = binfo
         pano = ext[:, pad:pad + W]
         valid = ext_mask[:, pad:pad + W] > 0

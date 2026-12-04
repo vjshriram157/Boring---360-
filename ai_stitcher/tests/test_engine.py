@@ -113,8 +113,35 @@ def main() -> int:
     check_coverage_guard(tex)
     print("\n-- case E: small gaps are filled (incl. one across the 0/360 seam), big gaps refuse")
     check_hole_fill()
+    print("\n-- case F: a blurred frame loses the overlap to a sharp one; coverage unchanged")
+    check_prefer_sharp(tex)
     print("\nai_stitcher geometry test passed")
     return 0
+
+
+def check_prefer_sharp(tex: np.ndarray) -> None:
+    """Prod job db13c0008942: a motion-blurred floor frame won the graph cut and left a hazy patch.
+    Two frames show the same textured strip with a wide overlap; one is blurred. After find_seams
+    the sharp frame must own (nearly) all of the overlap, and the union of the masks must not shrink."""
+    from ai_stitcher import compose
+    strip = cv2.resize(tex, (1200, 300), interpolation=cv2.INTER_AREA)
+    a = strip[:, :800].copy()                                   # x 0..800
+    b = cv2.GaussianBlur(strip[:, 400:].copy(), (0, 0), 4.0)    # x 400..1200, blurred
+    full = np.full((300, 800), 255, np.uint8)
+    kept = {}
+    for sharp_ratio in (0.0, 0.6):
+        items = [compose.Warped(0, 0, 0, a.copy(), full.copy()), compose.Warped(1, 400, 0, b.copy(), full.copy())]
+        info = compose.find_seams(items, 1200, 1200, canvas_h=300, sharp_ratio=sharp_ratio, sharp_abs_min=2.0)
+        union = np.zeros((300, 1200), bool)
+        for w in items:
+            union[w.y:w.y + w.mask.shape[0], w.x:w.x + w.mask.shape[1]] |= w.mask > 0
+        overlap_b = float((items[1].mask[:, :400] > 0).mean())  # share of the overlap the blurred frame keeps
+        print(f"sharp_ratio {sharp_ratio}: blurred frame keeps {100 * overlap_b:.1f}% of the overlap, "
+              f"coverage {100 * union.mean():.1f}% {info}")
+        assert union.all(), "seam masks lost coverage"
+        kept[sharp_ratio] = overlap_b
+    # the blurred frame may keep only the seam band along the sharp frame's edge (edge_margin)
+    assert kept[0.6] < 0.15 and kept[0.6] < 0.5 * kept[0.0], f"blurred frame still owns {kept}"
 
 
 def check_hole_fill() -> None:

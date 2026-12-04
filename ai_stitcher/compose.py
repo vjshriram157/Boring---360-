@@ -1,4 +1,5 @@
-"""Spherical warp -> BlocksGainCompensator -> GraphCutSeamFinder -> MultiBandBlender, wrap-aware.
+"""Spherical warp -> BlocksChannelsCompensator -> sharpness-aware GraphCutSeamFinder ->
+MultiBandBlender, wrap-aware.
 
 Canvas: cv2.PyRotationWarper("spherical", s) with s = W / (2*pi) maps longitude to
 u in [-pi*s, pi*s] and colatitude to v in [0, pi*s], i.e. exactly one W x W/2 equirectangular
@@ -162,13 +163,22 @@ def warp_all(images: list[np.ndarray], Ks: list[np.ndarray], Rs: list[np.ndarray
     return out, cw, H
 
 
-def compensate_exposure(items: list[Warped], canvas_w: int, work_width: int = 1024) -> dict:
-    """BlocksGainCompensator over the extended set (so overlaps across the wrap count), estimated
-    at `work_width` canvas resolution like OpenCV's stitching_detailed (block count, and so cost,
-    grows with the square of resolution); apply() resizes each block-gain map to full size.
+EXPOSURE_COMPENSATORS = {
+    # one gain per block: fixes brightness only
+    "gain": ("BlocksGainCompensator", lambda: cv2.detail_BlocksGainCompensator()),
+    # one gain per block and per B/G/R channel: also evens out white-balance (warm/cool) patches
+    "channels": ("BlocksChannelsCompensator", lambda: cv2.detail_BlocksChannelsCompensator()),
+}
+
+
+def compensate_exposure(items: list[Warped], canvas_w: int, work_width: int = 1024, mode: str = "channels") -> dict:
+    """Blocks{Gain,Channels}Compensator over the extended set (so overlaps across the wrap count),
+    estimated at `work_width` canvas resolution like OpenCV's stitching_detailed (block count, and
+    so cost, grows with the square of resolution); apply() resizes each block-gain map to full size.
     Every copy is corrected with its *source* frame's gain map so copies stay pixel-identical."""
     s = min(1.0, work_width / canvas_w)
-    comp = cv2.detail_BlocksGainCompensator()
+    name, make = EXPOSURE_COMPENSATORS[mode]
+    comp = make()
     corners, imgs, masks = [], [], []
     for w in items:
         sz = (max(1, int(round(w.img.shape[1] * s))), max(1, int(round(w.img.shape[0] * s))))
@@ -183,12 +193,115 @@ def compensate_exposure(items: list[Warped], canvas_w: int, work_width: int = 10
         out = comp.apply(first_of[w.src], (w.x, w.y), w.img, w.mask)
         if out is not None:
             w.img = out.get() if hasattr(out, "get") else out
-    return {"compensator": "BlocksGainCompensator", "exposure_work_scale": round(s, 3)}
+    return {"compensator": name, "exposure_work_scale": round(s, 3)}
 
 
-def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = "COST_COLOR_GRAD") -> dict:
+def _local_sharpness(w: Warped, s: float, window_frac: float) -> np.ndarray:
+    """Mean |Laplacian| of the warped frame over a local window, measured at full canvas
+    resolution (a few pixels of motion blur vanish at seam work scale) and returned at work scale.
+    Pixels near the frame border are left at 0 so remap edge effects never look 'sharp'."""
+    gray = cv2.cvtColor(w.img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+    inner = cv2.erode(w.mask, np.ones((5, 5), np.uint8)) > 0
+    lap[~inner] = 0
+    k = max(3, int(round(window_frac * max(w.img.shape[:2]))) | 1)
+    num = cv2.blur(lap, (k, k))
+    den = cv2.blur(inner.astype(np.float32), (k, k))
+    sharp = np.where(den > 0.25, num / np.maximum(den, 1e-6), 0.0).astype(np.float32)
+    sz = (max(1, int(round(w.img.shape[1] * s))), max(1, int(round(w.img.shape[0] * s))))
+    return cv2.resize(sharp, sz, interpolation=cv2.INTER_AREA)
+
+
+def prefer_sharp(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
+                 canvas_w: int, canvas_h: int, s: float, ratio: float, abs_min: float,
+                 window_frac: float = 0.02, edge_margin: float = 0.12) -> tuple[list[np.ndarray], dict]:
+    """Give up overlaps to a neighbour that is sharper *as a frame* before the graph cut.
+
+    Blur from hand shake or focus hunting affects a whole frame, but per-pixel sharpness also
+    changes with content: under parallax a vent sits at different spots in two frames, and a
+    per-pixel winner duplicates it. So each pair of overlapping frames is compared over their
+    whole common area: if frame i's mean |Laplacian| there is below `ratio` x frame j's (and the
+    overlap is textured, mean > `abs_min` grey levels), i drops that overlap and the graph cut
+    can only give it to j. Pixels every frame dropped are given back, so coverage is unchanged."""
+    cw, ch = int(round(canvas_w * s)) + 2, int(round(canvas_h * s)) + 2
+    maps = []
+    for w, m in zip(items, masks):
+        sm = _local_sharpness(w, s, window_frac)[:m.shape[0], :m.shape[1]]
+        sm[m[:sm.shape[0], :sm.shape[1]] == 0] = 0
+        maps.append(sm)
+    out = [m.copy() for m in masks]
+    min_overlap = 0.02  # of the smaller frame, so thin border slivers don't decide anything
+    # pass 1: per-pair sharpness ratio over each textured overlap
+    pair_ratio: dict[tuple[int, int], float] = {}
+    pair_box: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    for i in range(len(items)):
+        hi, wi = masks[i].shape
+        xi, yi = corners[i]
+        for j in range(len(items)):
+            if items[i].src == items[j].src:
+                continue
+            hj, wj = masks[j].shape
+            xj, yj = corners[j]
+            x0, y0 = max(xi, xj), max(yi, yj)
+            x1, y1 = min(xi + wi, xj + wj), min(yi + hi, yj + hj)
+            if x1 - x0 < 4 or y1 - y0 < 4:
+                continue
+            si = maps[i][y0 - yi:y1 - yi, x0 - xi:x1 - xi]
+            sj = maps[j][y0 - yj:y1 - yj, x0 - xj:x1 - xj]
+            both = (si > 0) & (sj > 0)
+            if both.sum() < min_overlap * min((masks[i] > 0).sum(), (masks[j] > 0).sum()):
+                continue
+            mi, mj = float(si[both].mean()), float(sj[both].mean())
+            if max(mi, mj) <= abs_min:
+                continue  # flat overlap (plain wall/ceiling): says nothing about blur
+            pair_ratio[(i, j)] = mi / max(mj, 1e-6) if mj - mi > abs_min or mi >= mj else 1.0
+            pair_box[(i, j)] = (x0, y0, x1, y1)
+    # pass 2: a frame is blurred only if it is clearly softer than most of its neighbours. Under
+    # parallax single pairs disagree for content reasons; a truly shaken frame loses to nearly all.
+    per_src: dict[int, list[float]] = {}
+    for (i, j), r in pair_ratio.items():
+        per_src.setdefault(items[i].src, []).append(r)
+    blurred = sorted(src for src, rs in per_src.items()
+                     if sum(r < ratio for r in rs) > len(rs) / 2)
+    blurred_pairs = []
+    for (i, j), r in pair_ratio.items():
+        if items[i].src not in blurred or items[j].src in blurred or r >= ratio:
+            continue
+        x0, y0, x1, y1 = pair_box[(i, j)]
+        xi, yi = corners[i]
+        xj, yj = corners[j]
+        hj, wj = masks[j].shape
+        # drop only j's interior: the band along j's edge stays shared, so the graph cut still
+        # has room to hide the seam instead of a hard cut on j's straight border
+        k = max(3, int(edge_margin * min(hj, wj)) | 1)
+        inner_j = cv2.erode(masks[j], np.ones((k, k), np.uint8))
+        mj_mask = inner_j[y0 - yj:y1 - yj, x0 - xj:x1 - xj] > 0
+        out[i][y0 - yi:y1 - yi, x0 - xi:x1 - xi][mj_mask] = 0
+        blurred_pairs.append((items[i].src, items[j].src, round(r, 2)))
+    # coverage guard: a pixel no frame kept goes back to every frame that covered it
+    orig_u = np.zeros((ch, cw), bool)
+    kept_u = np.zeros((ch, cw), bool)
+    for m, t, (cx, cy) in zip(masks, out, corners):
+        orig_u[cy:cy + m.shape[0], cx:cx + m.shape[1]] |= m[:ch - cy, :cw - cx] > 0
+        kept_u[cy:cy + t.shape[0], cx:cx + t.shape[1]] |= t[:ch - cy, :cw - cx] > 0
+    lost = orig_u & ~kept_u
+    dropped = total = 0
+    for m, t, (cx, cy) in zip(masks, out, corners):
+        view = lost[cy:cy + m.shape[0], cx:cx + m.shape[1]]
+        t[:view.shape[0], :view.shape[1]][view & (m[:view.shape[0], :view.shape[1]] > 0)] = 255
+        dropped += int(((m > 0) & (t == 0)).sum())
+        total += int((m > 0).sum())
+    return out, {"sharp_ratio": ratio, "sharp_abs_min": abs_min, "blurred_frames": blurred,
+                 "blurred_pairs": blurred_pairs[:40],
+                 "sharp_trimmed_pct": round(100.0 * dropped / max(1, total), 2)}
+
+
+def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = "COST_COLOR_GRAD",
+               canvas_h: int | None = None, sharp_ratio: float = 0.0, sharp_abs_min: float = 0.0) -> dict:
     """GraphCutSeamFinder at `work_width` canvas resolution; masks are upsampled, dilated and
-    re-intersected with the full-res valid masks (same recipe as OpenCV's stitching_detailed)."""
+    re-intersected with the full-res valid masks (same recipe as OpenCV's stitching_detailed).
+    With sharp_ratio > 0, overlap pixels where a neighbour is clearly sharper are taken away
+    first (prefer_sharp), so a blurred frame can't win the seam on low-detail floor or walls."""
     s = min(1.0, work_width / canvas_w)
     imgs, masks, corners = [], [], []
     for w in items:
@@ -196,6 +309,10 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
         imgs.append(cv2.resize(w.img, sz, interpolation=cv2.INTER_AREA).astype(np.float32))
         masks.append(cv2.resize(w.mask, sz, interpolation=cv2.INTER_NEAREST))
         corners.append((int(round(w.x * s)), int(round(w.y * s))))
+    info: dict = {}
+    if sharp_ratio > 0:
+        masks, info = prefer_sharp(items, masks, corners, canvas_w, canvas_h or canvas_w // 2,
+                                   s, sharp_ratio, sharp_abs_min)
     finder = cv2.detail_GraphCutSeamFinder(cost)
     seam_masks = finder.find(imgs, corners, masks)
     kernel = np.ones((3, 3), np.uint8)
@@ -203,7 +320,7 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
         sm = sm.get() if hasattr(sm, "get") else sm
         up = cv2.resize(cv2.dilate(sm, kernel), (w.img.shape[1], w.img.shape[0]), interpolation=cv2.INTER_LINEAR)
         w.mask = cv2.bitwise_and(up, w.mask)
-    return {"seam_finder": f"GraphCutSeamFinder({cost})", "seam_work_scale": round(s, 3)}
+    return {"seam_finder": f"GraphCutSeamFinder({cost})", "seam_work_scale": round(s, 3), **info}
 
 
 def blend(items: list[Warped], canvas_w: int, canvas_h: int, blend_strength: float = 5.0) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -216,4 +333,4 @@ def blend(items: list[Warped], canvas_w: int, canvas_h: int, blend_strength: flo
         blender.feed(w.img.astype(np.int16), w.mask, (w.x, w.y))
     result, result_mask = blender.blend(None, None)
     result = np.clip(result, 0, 255).astype(np.uint8)
-    return result, result_mask, {"blender": "MultiBandBlender", "bands": bands}
+    return result, result_mask, {"blender": "MultiBandBlender", "bands": bands, "blend_strength": blend_strength}
