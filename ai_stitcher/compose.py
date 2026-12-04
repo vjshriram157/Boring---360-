@@ -323,14 +323,27 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
     return {"seam_finder": f"GraphCutSeamFinder({cost})", "seam_work_scale": round(s, 3), **info}
 
 
-def blend(items: list[Warped], canvas_w: int, canvas_h: int, blend_strength: float = 5.0) -> tuple[np.ndarray, np.ndarray, dict]:
-    area = canvas_w * canvas_h / max(1, len({w.src for w in items}))
+def blend_bands(canvas_w: int, canvas_h: int, n_frames: int, blend_strength: float,
+                low_band_frac: float = 0.0) -> int:
+    """MultiBandBlender band count. `blend_strength` (OpenCV's recipe, % of a frame's size) sets
+    the minimum; `low_band_frac` raises it until the coarsest band spans that fraction of the
+    canvas width, so exposure steps between frames fade out instead of showing as patches."""
+    area = canvas_w * canvas_h / max(1, n_frames)
     blend_width = math.sqrt(area) * blend_strength / 100.0
     bands = max(1, int(math.ceil(math.log2(max(2.0, blend_width)) - 1)))
+    if low_band_frac > 0:
+        bands = max(bands, int(math.ceil(math.log2(max(2.0, low_band_frac * canvas_w)))))
+    return min(bands, 10)
+
+
+def blend(items: list[Warped], canvas_w: int, canvas_h: int, blend_strength: float = 5.0,
+          low_band_frac: float = 0.0) -> tuple[np.ndarray, np.ndarray, dict]:
+    bands = blend_bands(canvas_w, canvas_h, len({w.src for w in items}), blend_strength, low_band_frac)
     blender = cv2.detail_MultiBandBlender(0, bands)
     blender.prepare((0, 0, canvas_w, canvas_h))
     for w in items:
         blender.feed(w.img.astype(np.int16), w.mask, (w.x, w.y))
     result, result_mask = blender.blend(None, None)
     result = np.clip(result, 0, 255).astype(np.uint8)
-    return result, result_mask, {"blender": "MultiBandBlender", "bands": bands, "blend_strength": blend_strength}
+    return result, result_mask, {"blender": "MultiBandBlender", "bands": bands, "blend_strength": blend_strength,
+                                 "low_band_frac": low_band_frac}

@@ -37,6 +37,11 @@ SHARP_ABS_MIN = float(os.environ.get("BORING360_AI_SHARP_ABS_MIN", "2.0"))
 # Multi-band blend width as % of a frame's size. 5 (OpenCV's default) blended misaligned detail
 # over a wide band, leaving see-through ghosts at the glass wall in db13c0008942.
 BLEND_STRENGTH = float(os.environ.get("BORING360_AI_BLEND_STRENGTH", "2.5"))
+# The coarsest blend band must be wide, whatever BLEND_STRENGTH says: strength alone gave only 3
+# bands at 4K, so brightness steps between frames were blended over ~8 px and showed as hard
+# patches along every seam on the plain ceiling and floor (prod job e139b9ff2ccb). Fine detail
+# still switches at the seam (band 0 is always cut sharp); only coarse tone is spread out.
+BLEND_LOW_BAND_FRAC = float(os.environ.get("BORING360_AI_BLEND_LOW_BAND_FRAC", "0.03"))
 MIN_LINK_INLIERS = 15
 WRAP_PAD_FRACTION = 0.125
 COMPOSE_OVERSAMPLE = 1.3  # source pixels per canvas pixel kept for warping
@@ -59,6 +64,16 @@ HOLE_PAD_PX = 16
 CAP_LAT_DEG = float(os.environ.get("BORING360_AI_CAP_LAT_DEG", "50"))
 MAX_CAP_HOLE_FRACTION = float(os.environ.get("BORING360_AI_MAX_CAP_HOLE_FRACTION", "0.015"))
 MIN_COVERAGE_WITH_CAPS = float(os.environ.get("BORING360_AI_MIN_COVERAGE_WITH_CAPS", "0.98"))
+# Thin slivers between two neighbouring frames (prod job a4ab303fc569: a 0.5% lens-shaped gap,
+# at most ~60 px wide at 4K, at the horizon) are a seam to paint over, not a missing frame. A
+# middle-band gap is accepted whatever its area if it is at most this wide (fraction of W).
+MAX_THIN_GAP_WIDTH_FRAC = float(os.environ.get("BORING360_AI_MAX_THIN_GAP_WIDTH_FRAC", "0.02"))
+
+
+def _gap_width_px(component_mask: np.ndarray) -> float:
+    """Width of a gap: twice its largest inscribed radius (distance transform)."""
+    m = cv2.copyMakeBorder(component_mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    return 2.0 * float(cv2.distanceTransform(m, cv2.DIST_L2, 5).max())
 
 
 # Optional learned inpainter (production: LaMa, already loaded in the stitch worker for 2.5K
@@ -120,18 +135,28 @@ def describe_gaps(valid: np.ndarray, limit: int = 8) -> dict:
 
 
 def coverage_ok(valid: np.ndarray) -> tuple[bool, str]:
-    """MIN_COVERAGE overall; or, if the shortfall is in the ceiling/floor caps only, the middle
-    band still meets MIN_COVERAGE's budget and the whole sphere reaches MIN_COVERAGE_WITH_CAPS."""
+    """MIN_COVERAGE overall; or at least MIN_COVERAGE_WITH_CAPS with every middle-band gap either
+    small (MAX_HOLE_FRACTION) or thin (a sliver between frames, MAX_THIN_GAP_WIDTH_FRAC wide):
+    the rest is in the ceiling/floor caps, which fill_small_holes paints over."""
     H, W = valid.shape
     coverage = float(valid.mean())
     if coverage >= MIN_COVERAGE:
         return True, ""
+    if coverage < MIN_COVERAGE_WITH_CAPS:
+        return False, f"under {100 * MIN_COVERAGE_WITH_CAPS:.1f}% even counting cap gaps"
     cap = _cap_rows(H)
-    middle_void = float((~valid[cap:H - cap]).sum()) / (H * W)
-    if middle_void <= 1 - MIN_COVERAGE and coverage >= MIN_COVERAGE_WITH_CAPS:
-        return True, "cap_gaps"
-    return False, (f"middle band {100 * middle_void:.2f}% uncovered" if middle_void > 1 - MIN_COVERAGE
-                   else f"under {100 * MIN_COVERAGE_WITH_CAPS:.1f}% even counting cap gaps")
+    void = (~valid).astype(np.uint8)
+    ncomp, labels, st, _ = cv2.connectedComponentsWithStats(void, connectivity=8)
+    thin_px = MAX_THIN_GAP_WIDTH_FRAC * W
+    for c in range(1, ncomp):
+        x, y, w, h, area = (int(v) for v in st[c])
+        if y + h <= cap or y >= H - cap or area <= MAX_HOLE_FRACTION * H * W:
+            continue
+        width = _gap_width_px((labels[y:y + h, x:x + w] == c).astype(np.uint8))
+        if width > thin_px:
+            return False, (f"middle band gap {100 * area / (H * W):.2f}% and {width:.0f} px wide "
+                           f"(lat {90 - 180 * (y + h / 2) / H:.0f} deg)")
+    return True, "cap_or_thin_gaps"
 
 
 def fill_small_holes(pano: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -155,9 +180,12 @@ def fill_small_holes(pano: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, d
             continue  # lies only in the wrap pad: its twin inside the canvas is handled
         largest = max(largest, area)
         in_cap = y + h <= cap or y >= H - cap
-        limit = MAX_CAP_HOLE_FRACTION if in_cap else MAX_HOLE_FRACTION
+        thin = (not in_cap and area > MAX_HOLE_FRACTION * H * W and
+                _gap_width_px((labels[y:y + h, x:x + w] == c).astype(np.uint8)) <= MAX_THIN_GAP_WIDTH_FRAC * W)
+        limit = MAX_CAP_HOLE_FRACTION if (in_cap or thin) else MAX_HOLE_FRACTION
+        info["thin_gaps"] = info.get("thin_gaps", 0) + int(thin)
         if area > limit * H * W:
-            where = "cap " if in_cap else ""
+            where = "cap " if in_cap else ("thin " if thin else "")
             raise RuntimeError(f"ai_stitcher {where}gap of {100 * area / (H * W):.2f}% of the sphere "
                                f"> {100 * limit:.2f}% (lat {90 - 180 * (y + h / 2) / H:.0f} deg)")
         learned = _INPAINTER is not None and area >= LEARNED_FILL_MIN_FRACTION * H * W
@@ -280,7 +308,8 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
         stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST, canvas_h=ch,
                                             sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN)
     with timer.stage("ai_blend"):
-        ext, ext_mask, binfo = compose.blend(items, cw, ch, blend_strength=BLEND_STRENGTH)
+        ext, ext_mask, binfo = compose.blend(items, cw, ch, blend_strength=BLEND_STRENGTH,
+                                             low_band_frac=BLEND_LOW_BAND_FRAC)
         stats["blend"] = binfo
         pano = ext[:, pad:pad + W]
         valid = ext_mask[:, pad:pad + W] > 0

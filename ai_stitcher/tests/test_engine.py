@@ -117,6 +117,8 @@ def main() -> int:
     check_prefer_sharp(tex)
     print("\n-- case G: ceiling/floor cap gaps up to 1.5% are filled; middle-band gaps still refuse")
     check_cap_gaps()
+    print("\n-- case H: a brightness step between frames on a plain ceiling fades out, no hard patch")
+    check_seam_tone()
     print("\nai_stitcher geometry test passed")
     return 0
 
@@ -134,25 +136,71 @@ def check_cap_gaps() -> None:
     gaps = engine.describe_gaps(floor)
     print(f"floor gap: coverage {100 * floor.mean():.2f}% ok={ok} ({why}) gaps {gaps['bottom_cap_pct']}% "
           f"bottom, largest at lat {gaps['largest'][0]['lat_deg']}")
-    assert ok and why == "cap_gaps" and gaps["bottom_cap_pct"] > 0.9 and gaps["middle_pct"] == 0
+    assert ok and why == "cap_or_thin_gaps" and gaps["bottom_cap_pct"] > 0.9 and gaps["middle_pct"] == 0
     out, info = engine.fill_small_holes(np.where(floor[..., None], pano, 0).astype(np.uint8), floor)
     assert info["cap_holes"] == 1 and (out[~floor] > 0).all(), info
 
     middle = np.ones((H, W), bool)
-    middle[500:530, 600:1300] = False               # same size at the horizon
+    middle[440:590, 900:1040] = False               # ~1% wide blob at the horizon: a missed frame
     ok, why = engine.coverage_ok(middle)
-    print(f"middle gap: ok={ok} ({why})")
+    print(f"middle blob: ok={ok} ({why})")
     assert not ok and "middle band" in why
     try:
         engine.fill_small_holes(pano.copy(), middle)
     except RuntimeError as exc:
         print(f"refused as expected: {exc}")
     else:
-        raise AssertionError("1% horizon gap was filled")
+        raise AssertionError("1% horizon blob was filled")
+
+    sliver = np.ones((H, W), bool)                  # prod a4ab303fc569: lens-shaped sliver between
+    sliver[((xx - 1000) / 15.0) ** 2 + ((yy - 520) / 230.0) ** 2 < 1] = False  # two frames, 30 px wide
+    ok, why = engine.coverage_ok(sliver)
+    out, info = engine.fill_small_holes(np.where(sliver[..., None], pano, 0).astype(np.uint8), sliver)
+    print(f"thin sliver {100 * (~sliver).mean():.2f}%: ok={ok} ({why}) thin_gaps={info.get('thin_gaps')}")
+    assert ok and info.get("thin_gaps") == 1 and (out[~sliver] > 0).all()
 
     huge = np.ones((H, W), bool)
     huge[H - 60:, :] = False                        # 5.9% floor: under MIN_COVERAGE_WITH_CAPS
     assert not engine.coverage_ok(huge)[0], "a missing floor was accepted"
+
+
+def check_seam_tone() -> None:
+    """Prod job e139b9ff2ccb: with only 3 blend bands at 4K, the few-percent brightness difference
+    left after exposure compensation showed as hard-edged patches along every seam on the plain
+    ceiling and floor. Two flat frames 12% apart in brightness meet at a seam; with production
+    settings the step must spread out (no column-to-column jump a viewer can see), and the old
+    3-band setting must fail the same check so this test catches a regression."""
+    from ai_stitcher import compose
+    for out_w, n in ((4096, 34), (2560, 34)):           # 4K and 2.5K jobs, 34-shot capture
+        cw, ch = out_w + 2 * int(out_w * engine.WRAP_PAD_FRACTION), out_w // 2
+        b = compose.blend_bands(cw, ch, n, engine.BLEND_STRENGTH, engine.BLEND_LOW_BAND_FRAC)
+        print(f"{out_w}: {b} bands")
+        assert b >= 7, f"{out_w} canvas blends with only {b} bands: tone steps will show as patches"
+
+    cw, ch = 2400, 400
+    half = np.full((ch, cw // 2 + 200), 255, np.uint8)
+    ceiling = np.full((ch, cw // 2 + 200, 3), 170, np.uint8)
+    seam_x = cw // 2
+
+    def ramp_width(low_band_frac: float, strength: float) -> tuple[float, int]:
+        """Pixels the brightness takes to go from 10% to 90% of the step: a hard patch edge is a
+        few px, a seam nobody notices on a plain ceiling is spread over 100+ px."""
+        m0, m1 = half.copy(), half.copy()
+        m0[:, seam_x:] = 0                                # frame 0 owns x < seam
+        m1[:, :seam_x - (cw // 2 - 200)] = 0              # frame 1 owns x >= seam
+        items = [compose.Warped(0, 0, 0, ceiling.copy(), m0),
+                 compose.Warped(1, cw // 2 - 200, 0, (ceiling * 1.12).astype(np.uint8), m1)]
+        out, _, info = compose.blend(items, cw, ch, blend_strength=strength, low_band_frac=low_band_frac)
+        row = out[ch // 2, 200:cw - 200].astype(np.float32).mean(1)
+        lo, hi = row[:50].mean(), row[-50:].mean()
+        t = (row - lo) / max(hi - lo, 1e-6)
+        return float(np.argmax(t >= 0.9) - np.argmax(t >= 0.1)), info["bands"]
+
+    new_w, new_bands = ramp_width(engine.BLEND_LOW_BAND_FRAC, engine.BLEND_STRENGTH)
+    old_w, old_bands = ramp_width(0.0, 2.5)
+    print(f"20-level step: {new_bands} bands -> spread over {new_w:.0f} px; old {old_bands} bands -> {old_w:.0f} px")
+    assert new_w >= 60, f"seam brightness step is a hard edge ({new_w:.0f} px wide)"
+    assert old_w < new_w / 3, "test no longer distinguishes the old (patchy) blend"
 
 
 def check_prefer_sharp(tex: np.ndarray) -> None:
