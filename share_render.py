@@ -327,7 +327,7 @@ def render_pan_video(
         assert proc.stdin is not None
         for frame in iter_pan_frames(pano, haov, vaov, (out_w, out_h), seconds, fps, style):
             proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-        proc.stdin.close()
+        # communicate() flushes and closes stdin itself (closing it first raises "flush of closed file").
         _, err = proc.communicate(timeout=timeout_sec)
     except Exception:
         proc.kill()
