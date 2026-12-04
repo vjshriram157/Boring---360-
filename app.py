@@ -1,10 +1,13 @@
 import glob
+import hashlib
+import hmac
 import importlib.util
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -27,6 +30,7 @@ from ai_enhancer import (
     RealESRGANEnhancer,
 )
 from ai_enhancer import _apply_luminance_detail_and_clahe as apply_luminance_detail_pass
+import share_render
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_ROOT = Path(os.environ.get("BORING360_STORAGE_ROOT", str(BASE_DIR)))
@@ -4697,6 +4701,394 @@ def stitch_status(job_id: str):
             _update_stitch_job(job_id, expires_at=new_expiry)
             snapshot["expires_at"] = new_expiry
     return jsonify(snapshot), 200
+
+
+# =============================================================================================
+# Shared 360° links: POST /share/<job_id> -> GET /v/<share_id> (viewer page with Open Graph tags)
+#
+# Messengers (WhatsApp first) recompress shared photos and strip the GPano XMP, so recipients see
+# a flat image. A link instead opens a WebGL sphere in the phone browser, and its og:image gives a
+# rich preview card. Each share lives in `<storage>/shares/<share_id>/` on the shared volume:
+#   share.json  metadata (expiry, sha256 of the owner's revoke token, title, angles of view)
+#   pano.jpg    a copy of the panorama, so a share outlives the job's output file
+#   og.jpg      1200x630 preview card (< 300 KB)
+#   pan_*.mp4   optional pan / tiny-planet videos rendered on request
+# Ids are 128-bit random; links expire (default 30 days) and the owner can revoke them, which
+# deletes the files and leaves a tombstone in the jobs Dict so stale replicas stop serving it.
+# =============================================================================================
+
+SHARE_DEFAULT_DAYS = 30
+SHARE_MAX_DAYS = 365
+SHARE_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+_SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_SHARE_ASSET_RE = re.compile(r"^(pano\.jpg|og\.jpg|pan_(portrait|landscape|square)_(pan|planet)\.mp4)$")
+_SHARE_TOMBSTONE_PREFIX = "share-revoked:"
+_SHARE_RENDER_LOCK = threading.Lock()
+SHARE_DEFAULT_TITLE = "360° Room"
+SHARE_DEFAULT_DESCRIPTION = "Tap to look around in 360°. Drag, pinch or move your phone to explore."
+
+
+def _share_root() -> Path:
+    return STORAGE_ROOT / "shares"
+
+
+def _share_dir(share_id: str) -> Path:
+    return _share_root() / share_id
+
+
+def _hash_share_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _public_base_url() -> str:
+    """Absolute origin for og:image / og:url (crawlers need absolute https URLs)."""
+    configured = os.environ.get("BORING360_PUBLIC_BASE_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    host = (request.headers.get("X-Forwarded-Host") or request.host).split(",")[0].strip()
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme).split(",")[0].strip()
+    hostname = host.split(":")[0].lower()
+    is_local = (
+        hostname in {"localhost", "127.0.0.1", "[::1]"}
+        or hostname.startswith(("10.", "192.168.", "172."))
+        or hostname.endswith((".local", ".localhost", ".test"))
+    )
+    if not is_local:
+        proto = "https"  # Modal terminates TLS in front of the container
+    return f"{proto}://{host}"
+
+
+def _share_is_tombstoned(share_id: str) -> bool:
+    if _MODAL_JOBS_DICT is None:
+        return False
+    try:
+        return bool(_MODAL_JOBS_DICT.get(_SHARE_TOMBSTONE_PREFIX + share_id))
+    except Exception:
+        return False
+
+
+def _delete_share_files(share_id: str) -> None:
+    shutil.rmtree(_share_dir(share_id), ignore_errors=True)
+    _commit_modal_storage()
+
+
+def _read_share_meta(share_id: str) -> dict[str, Any] | None:
+    meta_path = _share_dir(share_id) / "share.json"
+    if not meta_path.is_file():
+        _reload_modal_storage()
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _load_active_share(share_id: str) -> dict[str, Any] | None:
+    """The share's metadata, or None if unknown, revoked or expired (expired files are removed)."""
+    if not _SHARE_ID_RE.fullmatch(share_id or "") or _share_is_tombstoned(share_id):
+        return None
+    meta = _read_share_meta(share_id)
+    if meta is None or meta.get("revoked"):
+        return None
+    if time.time() >= float(meta.get("expires_at") or 0):
+        _delete_share_files(share_id)
+        return None
+    return meta
+
+
+def _write_share_meta(share_id: str, meta: dict[str, Any]) -> None:
+    path = _share_dir(share_id) / "share.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, indent=2), "utf-8")
+    tmp.replace(path)
+
+
+def _prune_expired_shares(now: float, limit: int = 300) -> None:
+    root = _share_root()
+    if not root.is_dir():
+        return
+    removed = False
+    for idx, entry in enumerate(root.iterdir()):
+        if idx >= limit or not entry.is_dir():
+            continue
+        try:
+            if entry.name.startswith(".tmp-"):
+                expired = now - entry.stat().st_mtime > 3600
+            else:
+                meta = json.loads((entry / "share.json").read_text("utf-8"))
+                expired = now >= float(meta.get("expires_at") or 0) or bool(meta.get("revoked"))
+        except (OSError, ValueError):
+            expired = now - entry.stat().st_mtime > 3600
+        if expired:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed = True
+    if removed:
+        _commit_modal_storage()
+
+
+def _share_owner_ok(meta: dict[str, Any]) -> bool:
+    token = request.headers.get("X-Share-Token") or ""
+    if not token:
+        body = request.get_json(silent=True) or {}
+        token = str(body.get("revoke_token") or body.get("token") or "")
+    expected = str(meta.get("token_sha256") or "")
+    return bool(token and expected) and hmac.compare_digest(_hash_share_token(token), expected)
+
+
+def _find_job_output(job_id: str) -> tuple[Path | None, dict[str, Any]]:
+    job = _load_job_snapshot(job_id) or {}
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    filename = f"pano_{job_id}.jpg"
+    for candidate in (result.get("filename"), job.get("filename")):
+        if isinstance(candidate, str) and candidate.strip():
+            filename = Path(candidate).name
+            break
+    path = OUTPUT_ROOT / filename
+    if not path.is_file():
+        _reload_modal_storage()
+    return (path if path.is_file() else None), result
+
+
+def _parse_float_field(raw: Any) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _share_urls(share_id: str, base: str) -> dict[str, str]:
+    return {
+        "url": f"{base}/v/{share_id}",
+        "og_image_url": f"{base}/v/{share_id}/og.jpg",
+        "image_url": f"{base}/v/{share_id}/pano.jpg",
+    }
+
+
+@app.route("/share/<job_id>", methods=["POST"])
+def create_share(job_id: str):
+    """
+    Create an unguessable share link for a finished panorama.
+
+    Body (JSON or form, all optional): expires_in_days (1-365, default 30), title, og_style
+    ("wide" | "planet"), haov / vaov. If the job's output is no longer on the server, the client can
+    attach the JPEG as multipart `file` (the 404 reply carries code "upload_required").
+    The reply's `revoke_token` is shown only once; DELETE /share/<share_id> needs it.
+    """
+    if not _JOB_ID_RE.fullmatch(job_id or ""):
+        return jsonify({"error": "Invalid job ID."}), 400
+    payload: dict[str, Any] = dict(request.get_json(silent=True) or {}) or request.form.to_dict()
+
+    try:
+        days = int(float(payload.get("expires_in_days", SHARE_DEFAULT_DAYS)))
+    except (TypeError, ValueError):
+        days = SHARE_DEFAULT_DAYS
+    days = max(1, min(SHARE_MAX_DAYS, days))
+    title = re.sub(r"\s+", " ", str(payload.get("title") or "")).strip()[:80] or SHARE_DEFAULT_TITLE
+    og_style = "planet" if payload.get("og_style") == "planet" else "wide"
+
+    src_path, result = _find_job_output(job_id)
+    upload = request.files.get("file")
+    if src_path is None and (upload is None or not upload.filename):
+        return jsonify({
+            "error": "This panorama is no longer on the server. Upload it as 'file' to share it.",
+            "code": "upload_required",
+            "job_id": job_id,
+        }), 404
+
+    now = time.time()
+    _prune_expired_shares(now)
+    share_id = secrets.token_urlsafe(16)
+    revoke_token = secrets.token_urlsafe(24)
+    root = _share_root()
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = root / f".tmp-{share_id}"
+    tmp_dir.mkdir(parents=True, exist_ok=False)
+    pano_path = tmp_dir / "pano.jpg"
+    try:
+        if src_path is not None:
+            shutil.copyfile(src_path, pano_path)
+        else:
+            assert upload is not None
+            upload.save(str(pano_path))
+            if pano_path.stat().st_size > SHARE_MAX_UPLOAD_BYTES:
+                raise ValueError("The uploaded panorama is too large.")
+        try:
+            with Image.open(pano_path) as probe:
+                fmt, (width, height) = probe.format, probe.size
+        except Exception:
+            raise ValueError("The panorama is not a readable image.")
+        if fmt != "JPEG":
+            raise ValueError("Only JPEG panoramas can be shared.")
+        if not (256 <= width <= 16384 and 128 <= height <= 8192):
+            raise ValueError("The panorama has an unsupported size.")
+
+        haov, vaov = share_render.infer_fov(
+            width,
+            height,
+            _parse_float_field(payload.get("haov")) or _parse_float_field(result.get("haov")),
+            _parse_float_field(payload.get("vaov")) or _parse_float_field(result.get("vaov")),
+        )
+        pano = share_render.load_equirect(pano_path)
+        (tmp_dir / "og.jpg").write_bytes(share_render.render_og_image(pano, haov, vaov, style=og_style))
+
+        meta = {
+            "share_id": share_id,
+            "job_id": job_id,
+            "created_at": now,
+            "expires_at": now + days * 86400,
+            "token_sha256": _hash_share_token(revoke_token),
+            "title": title,
+            "width": width,
+            "height": height,
+            "haov": haov,
+            "vaov": vaov,
+            "og_style": og_style,
+            "videos": {},
+        }
+        (tmp_dir / "share.json").write_text(json.dumps(meta, indent=2), "utf-8")
+        tmp_dir.rename(_share_dir(share_id))
+    except ValueError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return jsonify({"error": str(exc)}), 415
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.exception("Share creation failed for job %s", job_id)
+        return jsonify({"error": f"Could not create the share link: {exc}"}), 500
+    _commit_modal_storage()
+
+    logger.info("Share %s… created for job %s (%d days)", share_id[:6], job_id, days)
+    return jsonify({
+        "share_id": share_id,
+        "job_id": job_id,
+        **_share_urls(share_id, _public_base_url()),
+        "title": title,
+        "expires_at": meta["expires_at"],
+        "revoke_token": revoke_token,
+    }), 201
+
+
+@app.route("/share/<share_id>", methods=["DELETE"])
+def revoke_share(share_id: str):
+    """Revoke a link (owner only, `X-Share-Token` header): its files are deleted at once."""
+    if not _SHARE_ID_RE.fullmatch(share_id or ""):
+        return jsonify({"error": "Invalid share ID."}), 400
+    if _share_is_tombstoned(share_id):
+        return jsonify({"share_id": share_id, "revoked": True}), 200
+    meta = _read_share_meta(share_id)
+    if meta is None:
+        return jsonify({"error": "Share link not found or already expired.", "share_id": share_id}), 404
+    if not _share_owner_ok(meta):
+        return jsonify({"error": "Not allowed to revoke this link."}), 403
+    if _MODAL_JOBS_DICT is not None:
+        try:
+            _MODAL_JOBS_DICT[_SHARE_TOMBSTONE_PREFIX + share_id] = {"revoked_at": time.time()}
+        except Exception as exc:
+            logger.warning("Could not record share tombstone: %s", exc)
+    _delete_share_files(share_id)
+    logger.info("Share %s… revoked", share_id[:6])
+    return jsonify({"share_id": share_id, "revoked": True}), 200
+
+
+@app.route("/share/<share_id>/video", methods=["POST"])
+def render_share_video(share_id: str):
+    """
+    Render (once, then cached) a 6-10 s H.264 MP4 of the shared panorama for WhatsApp Status,
+    Instagram and chats. Owner only. Body: aspect portrait|landscape|square, style pan|planet,
+    seconds 6-10.
+    """
+    meta = _load_active_share(share_id)
+    if meta is None:
+        return jsonify({"error": "Share link not found or expired."}), 404
+    if not _share_owner_ok(meta):
+        return jsonify({"error": "Not allowed to render a video for this link."}), 403
+    body = request.get_json(silent=True) or {}
+    aspect = body.get("aspect") if body.get("aspect") in share_render.VIDEO_SIZES else "portrait"
+    style = "planet" if body.get("style") == "planet" else "pan"
+    try:
+        seconds = float(body.get("seconds", 8))
+    except (TypeError, ValueError):
+        seconds = 8.0
+    name = f"pan_{aspect}_{style}.mp4"
+    out_path = _share_dir(share_id) / name
+    base = _public_base_url()
+
+    with _SHARE_RENDER_LOCK:
+        if not out_path.is_file():
+            if not share_render.h264_encoder_available():
+                return jsonify({"error": "Video rendering is not available on this server (ffmpeg missing)."}), 503
+            started = time.time()
+            try:
+                pano = share_render.load_equirect(_share_dir(share_id) / "pano.jpg")
+                info = share_render.render_pan_video(
+                    pano, out_path, float(meta.get("haov") or 360), float(meta.get("vaov") or 180),
+                    aspect=aspect, seconds=seconds, style=style,
+                )
+            except Exception as exc:
+                logger.exception("Share video render failed")
+                return jsonify({"error": f"Could not render the video: {exc}"}), 500
+            meta = _read_share_meta(share_id) or meta
+            meta.setdefault("videos", {})[name] = {**info, "render_sec": round(time.time() - started, 2)}
+            _write_share_meta(share_id, meta)
+            _commit_modal_storage()
+    video = (meta.get("videos") or {}).get(name, {})
+    return jsonify({"share_id": share_id, "video_url": f"{base}/v/{share_id}/{name}", **video}), 200
+
+
+def _share_page_headers(resp: Any, cache: str = "private, max-age=300") -> Any:
+    resp.headers["Cache-Control"] = cache
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@app.route("/v/<share_id>", methods=["GET"])
+def share_viewer(share_id: str):
+    meta = _load_active_share(share_id)
+    if meta is None:
+        html = render_template("share_viewer.html", unavailable=True, cfg=None, meta=None, og=None)
+        return _share_page_headers(app.response_class(html, status=404, mimetype="text/html"), "no-store")
+    base = _public_base_url()
+    urls = _share_urls(share_id, base)
+    cfg = {
+        "imageUrl": f"/v/{share_id}/pano.jpg",
+        "width": meta.get("width"),
+        "height": meta.get("height"),
+        "haov": meta.get("haov") or 360,
+        "vaov": meta.get("vaov") or 180,
+    }
+    og = {
+        "title": meta.get("title") or SHARE_DEFAULT_TITLE,
+        "description": SHARE_DEFAULT_DESCRIPTION,
+        "url": urls["url"],
+        "image": urls["og_image_url"],
+        "image_width": share_render.OG_WIDTH,
+        "image_height": share_render.OG_HEIGHT,
+        "expires": time.strftime("%d %b %Y", time.gmtime(float(meta.get("expires_at") or 0))),
+    }
+    html = render_template("share_viewer.html", unavailable=False, cfg=cfg, meta=meta, og=og)
+    return _share_page_headers(app.response_class(html, status=200, mimetype="text/html"))
+
+
+@app.route("/v/<share_id>/<asset>", methods=["GET"])
+def share_asset(share_id: str, asset: str):
+    if not _SHARE_ASSET_RE.fullmatch(asset or ""):
+        return jsonify({"error": "Not found."}), 404
+    meta = _load_active_share(share_id)
+    if meta is None:
+        return _share_page_headers(jsonify({"error": "Share link not found or expired."}), "no-store"), 404
+    directory = _share_dir(share_id)
+    if not (directory / asset).is_file():
+        _reload_modal_storage()
+    if not (directory / asset).is_file():
+        return jsonify({"error": "Not found."}), 404
+    mimetype = "video/mp4" if asset.endswith(".mp4") else "image/jpeg"
+    resp = send_from_directory(str(directory), asset, mimetype=mimetype, conditional=True)
+    # Crawlers (WhatsApp, Facebook, X) fetch og.jpg from their own caches; keep it cacheable.
+    return _share_page_headers(resp, "public, max-age=86400" if asset == "og.jpg" else "private, max-age=3600")
 
 
 if __name__ == "__main__":

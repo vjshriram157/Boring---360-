@@ -1268,3 +1268,152 @@ export function pollStitchJobUntilDone(
     },
   };
 }
+
+// ---------------------------------------------------------------------------------------------
+// Shared 360° links (POST /share/<job_id>, DELETE /share/<share_id>, POST /share/<id>/video)
+// ---------------------------------------------------------------------------------------------
+
+const SHARE_REQUEST_TIMEOUT_MS = 60000;
+const SHARE_UPLOAD_TIMEOUT_MS = 120000;
+const SHARE_VIDEO_TIMEOUT_MS = 180000;
+
+export interface ShareLinkResponse {
+  share_id: string;
+  job_id: string;
+  url: string;
+  og_image_url: string;
+  image_url: string;
+  title: string;
+  /** Unix seconds. */
+  expires_at: number;
+  /** Shown once; needed to revoke the link or render its video. */
+  revoke_token: string;
+}
+
+export interface CreateShareLinkOptions {
+  title?: string;
+  expiresInDays?: number;
+  haov?: number;
+  vaov?: number;
+  /** On-device JPEG, uploaded only if the server no longer has this job's output. */
+  localFileUri?: () => Promise<string>;
+  serverUrl?: string;
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { ...init, signal: controller.signal });
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await resp.json()) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    return { status: resp.status, body };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('The studio server took too long to answer. Please try again.');
+    }
+    throw new Error('Could not reach the studio server. Check your connection and try again.');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function shareErrorMessage(body: Record<string, unknown>, status: number, fallback: string): string {
+  const msg = typeof body.error === 'string' ? body.error : '';
+  return msg || `${fallback} (HTTP ${status}).`;
+}
+
+/** Create an expiring, unguessable 360° viewer link for a finished panorama. */
+export async function createShareLink(jobId: string, options: CreateShareLinkOptions = {}): Promise<ShareLinkResponse> {
+  if (!serverUrlLoaded) await loadServerUrl();
+  const base = (options.serverUrl || activeServerUrl).replace(/\/+$/, '');
+  const url = `${base}/share/${encodeURIComponent(jobId)}`;
+  const fields: Record<string, string> = {
+    expires_in_days: String(options.expiresInDays ?? 30),
+  };
+  if (options.title) fields.title = options.title;
+  if (typeof options.haov === 'number') fields.haov = String(options.haov);
+  if (typeof options.vaov === 'number') fields.vaov = String(options.vaov);
+
+  const first = await fetchJsonWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(fields),
+    },
+    SHARE_REQUEST_TIMEOUT_MS
+  );
+  if (first.status === 201 || first.status === 200) return first.body as unknown as ShareLinkResponse;
+  if (!(first.status === 404 && first.body.code === 'upload_required' && options.localFileUri)) {
+    throw new Error(shareErrorMessage(first.body, first.status, 'Could not create the share link'));
+  }
+
+  // The server no longer keeps this panorama (old capture or another server): upload our copy.
+  const fileUri = await options.localFileUri();
+  const form = new FormData();
+  Object.entries(fields).forEach(([k, v]) => form.append(k, v));
+  form.append('file', { uri: fileUri, name: `${jobId}.jpg`, type: 'image/jpeg' } as unknown as Blob);
+  const controller = new AbortController();
+  try {
+    const body = await xhrMultipartPost(url, form, SHARE_UPLOAD_TIMEOUT_MS, controller.signal, 'Share upload failed');
+    if (typeof body.share_id !== 'string') throw new Error('The server did not return a share link.');
+    return body as unknown as ShareLinkResponse;
+  } catch (err) {
+    if (err instanceof UploadRequestError && err.retryable) {
+      throw new Error('Uploading the panorama for sharing failed. Check your connection and try again.');
+    }
+    throw err instanceof Error ? err : new Error('Could not create the share link.');
+  }
+}
+
+/** Revoke a share link. Resolves true when it is gone (also if it had already expired). */
+export async function revokeShareLink(shareId: string, revokeToken: string, serverUrl?: string): Promise<boolean> {
+  if (!serverUrlLoaded) await loadServerUrl();
+  const base = (serverUrl || activeServerUrl).replace(/\/+$/, '');
+  const { status, body } = await fetchJsonWithTimeout(
+    `${base}/share/${encodeURIComponent(shareId)}`,
+    { method: 'DELETE', headers: { Accept: 'application/json', 'X-Share-Token': revokeToken } },
+    SHARE_REQUEST_TIMEOUT_MS
+  );
+  if (status === 200 || status === 404 || status === 410) return true;
+  throw new Error(shareErrorMessage(body, status, 'Could not stop sharing'));
+}
+
+export interface ShareVideoResponse {
+  video_url: string;
+  width?: number;
+  height?: number;
+  seconds?: number;
+  bytes?: number;
+}
+
+/** Render (or fetch the cached) H.264 pan video for a share link. */
+export async function requestShareVideo(
+  shareId: string,
+  revokeToken: string,
+  opts: { aspect?: 'portrait' | 'landscape' | 'square'; style?: 'pan' | 'planet'; serverUrl?: string } = {}
+): Promise<ShareVideoResponse> {
+  if (!serverUrlLoaded) await loadServerUrl();
+  const base = (opts.serverUrl || activeServerUrl).replace(/\/+$/, '');
+  const { status, body } = await fetchJsonWithTimeout(
+    `${base}/share/${encodeURIComponent(shareId)}/video`,
+    {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Share-Token': revokeToken },
+      body: JSON.stringify({ aspect: opts.aspect ?? 'portrait', style: opts.style ?? 'pan', seconds: 8 }),
+    },
+    SHARE_VIDEO_TIMEOUT_MS
+  );
+  if (status === 200 && typeof body.video_url === 'string') return body as unknown as ShareVideoResponse;
+  if (status === 404) throw new Error('This share link has expired. Create a new link and try again.');
+  throw new Error(shareErrorMessage(body, status, 'Could not make the video'));
+}

@@ -43,6 +43,22 @@ Turn it on with `BORING360_STITCH_ENGINE=ai`. The default engine is still Hugin.
 
 See [`LICENSES/THIRD_PARTY_NOTICES.md`](LICENSES/THIRD_PARTY_NOTICES.md) and the [`ai_stitcher/README.md`](ai_stitcher/README.md) benchmark.
 
+### 5. Shared 360° Links (`app.py`, `share_render.py`, `templates/share_viewer.html`, `ShareSheetModal.tsx`)
+WhatsApp and most messengers recompress shared photos and strip the GPano XMP, so a shared JPEG arrives flat. The app's share sheet therefore offers:
+
+- **Share 360° link (recommended):** `POST /share/<job_id>` creates a link `/v/<share_id>`. The page is a WebGL sphere with drag, pinch, gyro, tiny planet and full screen. Its Open Graph and Twitter tags point at a 1200×630 preview card (under 300 KB), so WhatsApp shows a rich preview.
+- **Share video:** `POST /share/<share_id>/video` renders an 8 s H.264 pan or tiny-planet MP4 (720×1280 by default) for Status, Reels and chats. It needs `ffmpeg`, which the Modal images install.
+- **Share 360° file:** the original JPEG with XMP, for Facebook and Google Photos.
+- **Stop sharing:** `DELETE /share/<share_id>` with the `X-Share-Token` returned at creation. It deletes the files and leaves a tombstone in the jobs Dict.
+
+Privacy:
+- Share ids are 128-bit random, and the pages are `noindex` and `no-referrer`.
+- Links expire after 30 days by default (`expires_in_days`, 1–365).
+- Each share keeps its own copy under `<storage>/shares/<share_id>/` and is pruned once it expires.
+- If a job's output is gone, the app uploads its on-device JPEG as `file`.
+- Set `BORING360_PUBLIC_BASE_URL` if links should use a custom domain.
+- WebGL1 browsers get the texture resampled to a power of two, because 2560×1280 would render black. Add `?gl=1` to a link to test that path.
+
 ---
 
 ## Project Structure
