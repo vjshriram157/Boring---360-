@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
-import { Canvas, PaintStyle, Picture, Skia, type SkImage } from '@shopify/react-native-skia';
+import { Canvas, ClipOp, PaintStyle, Picture, Skia, type SkImage } from '@shopify/react-native-skia';
 import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { renderAndRelease } from '../utils/imageManip';
@@ -82,6 +82,11 @@ interface CaptureMosaicProps {
   /** Vertical (long-side) field of view of a portrait photo, which is also the live preview's. */
   photoVfovDeg: number;
   opacity?: number;
+  /**
+   * Dark-reveal mode: everything is black except a live-camera window (this circle); captured
+   * photos fill in the black as they are taken.
+   */
+  reveal?: { cx: number; cy: number; r: number } | null;
 }
 
 /** Portrait photo's vertical field of view from the EXIF 35mm-equivalent focal length (4:3 sensor). */
@@ -100,8 +105,16 @@ export function CaptureMosaic({
   width,
   height,
   photoVfovDeg,
-  opacity = 0.82,
+  opacity: opacityProp,
+  reveal = null,
 }: CaptureMosaicProps) {
+  // Over the live camera tiles stay see-through; on the black reveal canvas they are the image.
+  const opacity = opacityProp ?? (reveal ? 1 : 0.82);
+  const blackPaint = useMemo(() => {
+    const p = Skia.Paint();
+    p.setColor(Skia.Color('#000000'));
+    return p;
+  }, []);
   const recorder = useMemo(() => Skia.PictureRecorder(), []);
   const paint = useMemo(() => {
     const p = Skia.Paint();
@@ -120,6 +133,13 @@ export function CaptureMosaic({
   const picture = useMemo(() => {
     const canvas = recorder.beginRecording(Skia.XYWHRect(0, 0, width, height));
     paint.setAlphaf(opacity);
+    if (reveal) {
+      // Everything outside the live circle: black, then the captured photos on top.
+      const hole = Skia.PathBuilder.Make().addCircle(reveal.cx, reveal.cy, reveal.r).detach();
+      canvas.save();
+      canvas.clipPath(hole, ClipOp.Difference, true);
+      canvas.drawRect(Skia.XYWHRect(0, 0, width, height), blackPaint);
+    }
     const cx = width * 0.5;
     const cy = height * 0.5;
     const tanV = Math.tan((photoVfovDeg * Math.PI) / 360);
@@ -181,12 +201,13 @@ export function CaptureMosaic({
       }
       canvas.restore();
     }
+    if (reveal) canvas.restore();
     return recorder.finishRecordingAsPicture();
-  }, [basis, borderPaint, height, opacity, paint, photoVfovDeg, recorder, tiles, width]);
+  }, [basis, blackPaint, borderPaint, height, opacity, paint, photoVfovDeg, recorder, reveal, tiles, width]);
 
   // Pictures are left to the JS garbage collector: disposing one the renderer may still be drawing
   // would be a native use-after-free.
-  if (width <= 0 || height <= 0 || tiles.length === 0) return null;
+  if (width <= 0 || height <= 0 || (tiles.length === 0 && !reveal)) return null;
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
       <Canvas style={StyleSheet.absoluteFill}>

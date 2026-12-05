@@ -1,10 +1,11 @@
+import { colors } from '../theme';
 /**
- * Self-contained WebGL 360° viewer page for the panorama viewer WebView. Kept free of React Native
+ * Self-contained WebGL 360Â° viewer page for the panorama viewer WebView. Kept free of React Native
  * imports so the generated HTML can be exercised in a plain browser.
  */
 
 /**
- * Build a self-contained WebGL 360° viewer supporting smooth transitions between
+ * Build a self-contained WebGL 360Â° viewer supporting smooth transitions between
  * Normal Equirectangular Sphere navigation (rectilinear, k=0) and Stereographic
  * Nadir-facing Wide-FOV "Tiny Planet" projection (k=1).
  */
@@ -65,7 +66,7 @@ export function buildViewerHtml(
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #0A1F15;
+      background: ${colors.canvas};
       touch-action: none;
       -webkit-user-select: none;
       user-select: none;
@@ -80,7 +81,7 @@ export function buildViewerHtml(
       justify-content: center;
       gap: 14px;
       padding: 28px;
-      background: #0A1F15;
+      background: ${colors.canvas};
       color: #F6FAF1;
       font: 14px/1.45 -apple-system, Roboto, sans-serif;
       text-align: center;
@@ -89,8 +90,8 @@ export function buildViewerHtml(
       padding: 10px 20px;
       border: 0;
       border-radius: 10px;
-      background: #A0EA3D;
-      color: #0A1F15;
+      background: ${colors.accent};
+      color: ${colors.accentInk};
       font-weight: 700;
       font-size: 14px;
     }
@@ -560,7 +561,7 @@ export function buildViewerHtml(
           texW = Math.max(2, Math.floor(texW * ratio));
           texH = Math.max(2, Math.floor(texH * ratio));
         }
-        // WebGL1 only allows REPEAT wrapping (needed across the 360° seam) on power-of-two
+        // WebGL1 only allows REPEAT wrapping (needed across the 360Â° seam) on power-of-two
         // textures. An NPOT texture such as 2560x1280 with REPEAT is "incomplete": it samples
         // pure black and raises no GL error. Resample full spheres to a power-of-two size.
         if (wrapAround && (!isPow2(texW) || !isPow2(texH))) {

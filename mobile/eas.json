@@ -24,6 +24,7 @@
       "environment": "preview",
       "env": {
         "APP_VARIANT": "lab",
+        "EXPO_PUBLIC_APP_VARIANT": "lab",
         "EXPO_PUBLIC_SERVER_URL": "https://vijay-shriram157--boring360-v2-test-web.us-east.modal.run"
       },
       "android": {

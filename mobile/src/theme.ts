@@ -1,8 +1,9 @@
 import { Platform } from 'react-native';
+import { IS_LAB } from './config/variant';
 
-// Palette derived from the Boring360 "b" mark: deep forest-green canvas,
+// Main app palette, derived from the Boring360 "b" mark: deep forest-green canvas,
 // bright lime/chartreuse accent (sampled from assets/new-logo-source.jpg).
-export const colors = {
+const brandColors = {
   canvas: '#0A1F15',
   panel: '#11291C',
   elevated: '#173420',
@@ -19,6 +20,8 @@ export const colors = {
   accentInk: '#0A1F15',
   accentTint: 'rgba(160, 234, 61, 0.14)',
   accentBorder: 'rgba(160, 234, 61, 0.50)',
+  /** Capture target dot / direction arrow. */
+  highlight: '#A0EA3D',
   ok: '#A0EA3D',
   okTint: 'rgba(160, 234, 61, 0.14)',
   okBorder: 'rgba(160, 234, 61, 0.50)',
@@ -29,7 +32,46 @@ export const colors = {
   dangerTint: 'rgba(242, 69, 92, 0.14)',
   dangerBorder: 'rgba(242, 69, 92, 0.42)',
   overlay: 'rgba(10, 31, 21, 0.92)',
-} as const;
+};
+
+// Boring360 Lab: pure black + white, one orange highlight for the capture target.
+const labColors: typeof brandColors = {
+  canvas: '#000000',
+  panel: '#121212',
+  elevated: '#1C1C1C',
+  interactive: '#262626',
+  hudGlass: 'rgba(0, 0, 0, 0.72)',
+  hudGlassStrong: 'rgba(0, 0, 0, 0.92)',
+  borderSubtle: 'rgba(255, 255, 255, 0.10)',
+  borderStrong: 'rgba(255, 255, 255, 0.32)',
+  textPrimary: '#FFFFFF',
+  textSecondary: '#A3A3A3',
+  textMuted: '#6B6B6B',
+  accent: '#FFFFFF',
+  accentPressed: '#D4D4D4',
+  accentInk: '#000000',
+  accentTint: 'rgba(255, 255, 255, 0.10)',
+  accentBorder: 'rgba(255, 255, 255, 0.45)',
+  highlight: '#FF6A1A',
+  ok: '#FFFFFF',
+  okTint: 'rgba(255, 255, 255, 0.10)',
+  okBorder: 'rgba(255, 255, 255, 0.45)',
+  warn: '#F2B705',
+  warnTint: 'rgba(242, 183, 5, 0.14)',
+  warnBorder: 'rgba(242, 183, 5, 0.42)',
+  danger: '#F2455C',
+  dangerTint: 'rgba(242, 69, 92, 0.14)',
+  dangerBorder: 'rgba(242, 69, 92, 0.42)',
+  overlay: 'rgba(0, 0, 0, 0.92)',
+};
+
+export const colors = IS_LAB ? labColors : brandColors;
+
+/** RGB of the accent, for translucent accent fills: `accentAlpha(0.14)`. */
+const ACCENT_RGB = IS_LAB ? '255, 255, 255' : '160, 234, 61';
+export function accentAlpha(alpha: number): string {
+  return `rgba(${ACCENT_RGB}, ${alpha})`;
+}
 
 export const radii = {
   sm: 10,

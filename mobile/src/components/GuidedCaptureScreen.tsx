@@ -24,6 +24,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Line, Polygon } from 'react-native-svg';
 import { renderAndRelease } from '../utils/imageManip';
+import { IS_LAB } from '../config/variant';
 import { CircularProgressRing } from './CircularProgressRing';
 import {
   CaptureMosaic,
@@ -33,7 +34,7 @@ import {
 } from './CaptureMosaic';
 import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
-import { colors, monoFont, radii } from '../theme';
+import { accentAlpha, colors, monoFont, radii } from '../theme';
 import type {
   FrameLens,
   SelectedFrame,
@@ -117,6 +118,11 @@ function exifNumber(value: unknown): number | undefined {
  * Lens data from the capture's EXIF. Upload re-encodes each frame (ImageManipulator), which drops
  * EXIF, so without this the server always assumed a 65° lens.
  */
+/** Lab dark-reveal: radius of the live-camera circle in the middle of the screen. */
+function labCircleRadius(width: number, height: number): number {
+  return Math.round(Math.min(width, height) * 0.17);
+}
+
 function readExifLens(exif: unknown): FrameLens | undefined {
   if (!exif || typeof exif !== 'object') return undefined;
   const tags = exif as Record<string, unknown>;
@@ -1121,19 +1127,21 @@ function GuidedCaptureScreenInner({
     const cx = viewport.width * 0.5;
     const cy = viewport.height * 0.5;
 
+    // Lab: the arrow runs from the edge of the live circle all the way to the orange dot.
+    const labR = labCircleRadius(viewport.width, viewport.height);
     let angle = nearestUncaptured.edgeAngleRad;
-    let targetDist = 118;
+    let targetDist = IS_LAB ? labR + 80 : 118;
     if (nearestUncaptured.isInFront) {
       const dx = nearestUncaptured.screenX - cx;
       const dy = nearestUncaptured.screenY - cy;
       const dist = Math.hypot(dx, dy);
       if (dist > 1) {
         angle = Math.atan2(dy, dx);
-        targetDist = Math.min(Math.max(60, dist - 22), 124);
+        targetDist = IS_LAB ? dist - 20 : Math.min(Math.max(60, dist - 22), 124);
       }
     }
 
-    const startR = 44;
+    const startR = IS_LAB ? labR + 6 : 44;
     if (targetDist <= startR + 10) return null;
 
     const cos = Math.cos(angle);
@@ -1184,6 +1192,19 @@ function GuidedCaptureScreenInner({
       deg: (nearestUncaptured.edgeAngleRad * 180) / Math.PI,
     };
   }, [insets.bottom, insets.top, nearestUncaptured, viewport.height, viewport.width]);
+
+  // Lab dark-reveal window (stable object so the mosaic picture is not re-keyed every render).
+  const labReveal = useMemo(
+    () =>
+      IS_LAB && viewport.width > 0
+        ? {
+            cx: viewport.width * 0.5,
+            cy: viewport.height * 0.5,
+            r: labCircleRadius(viewport.width, viewport.height),
+          }
+        : null,
+    [viewport.height, viewport.width]
+  );
 
   if (!isActive || stitchProgress !== null) {
     return <View style={styles.container} />;
@@ -1252,6 +1273,7 @@ function GuidedCaptureScreenInner({
           width={viewport.width}
           height={viewport.height}
           photoVfovDeg={mosaicVfovDeg}
+          reveal={labReveal}
         />
       ) : null}
 
@@ -1289,7 +1311,7 @@ function GuidedCaptureScreenInner({
       {/* 3D Spherical Target & Vector Guidance Overlay */}
       <View style={StyleSheet.absoluteFill} pointerEvents="none">
         {/* Level Horizon Reference Ticks */}
-        {Math.abs(pitchDeg) < 12 ? (
+        {!IS_LAB && Math.abs(pitchDeg) < 12 ? (
           <View style={styles.horizonLineWrap}>
             <View style={styles.horizonTick} />
             <View style={styles.horizonTick} />
@@ -1318,14 +1340,14 @@ function GuidedCaptureScreenInner({
               y1={guidanceVector.y1}
               x2={guidanceVector.bx}
               y2={guidanceVector.by}
-              stroke={colors.accent}
+              stroke={colors.highlight}
               strokeWidth={2.5}
               strokeDasharray="6 5"
               strokeLinecap="round"
             />
             <Polygon
               points={guidanceVector.arrowPoints}
-              fill={colors.accent}
+              fill={colors.highlight}
               stroke={colors.canvas}
               strokeWidth={1.5}
             />
@@ -1333,7 +1355,21 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Projected Spherical Anchor Dots */}
-        {projectedTargets.map((item) => {
+        {/* Lab: only the next target, as one plain orange dot (captured shots show in the mosaic) */}
+        {IS_LAB && nearestUncaptured?.isVisible && !isSphereComplete ? (
+          <View
+            style={[
+              styles.labTargetDot,
+              {
+                left: nearestUncaptured.screenX - 15,
+                top: nearestUncaptured.screenY - 15,
+                transform: [{ scale: isAlignedOnTarget ? 1.2 : 1 }],
+              },
+            ]}
+          />
+        ) : null}
+
+        {!IS_LAB && projectedTargets.map((item) => {
           if (!item.isVisible) return null;
           const isCaptured = capturedTargetIds.has(item.target.id);
           const isNearest = nearestUncaptured?.target.id === item.target.id;
@@ -1396,7 +1432,7 @@ function GuidedCaptureScreenInner({
         })}
 
         {/* Fixed Upright (0° Roll) Outer White Plumb Framing Reference at Center */}
-        {!isSphereComplete ? (
+        {!IS_LAB && !isSphereComplete ? (
           <View style={styles.plumbReferenceLayer}>
             <View style={styles.plumbReferenceFrame}>
               <View style={[styles.plumbCorner, styles.frameCornerTL]} />
@@ -1408,7 +1444,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* 3D-Projected Inner Target Card (0° for poles, live -rollDeg for rings) + Flanking Green Strips */}
-        {nearestUncaptured && nearestUncaptured.isInFront && !isSphereComplete ? (
+        {!IS_LAB && nearestUncaptured && nearestUncaptured.isInFront && !isSphereComplete ? (
           <View
             style={[
               styles.targetFrameBox,
@@ -1476,6 +1512,27 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring (tap to capture immediately when aligned) */}
+        {/* Lab: a clean white ring around the live circle that fills while holding still */}
+        {IS_LAB && labReveal ? (
+          <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
+            <View
+              onTouchEnd={handleReticlePress}
+              accessibilityRole="button"
+              accessibilityLabel="Capture aligned target"
+              style={{ width: labReveal.r * 2 + 10, height: labReveal.r * 2 + 10, alignItems: 'center', justifyContent: 'center' }}
+            >
+              <CircularProgressRing
+                size={labReveal.r * 2 + 10}
+                strokeWidth={4}
+                progress={isHoldingStable ? Math.max(0.08, holdProgress) : holdProgress}
+                color={colors.highlight}
+                trackColor={isAlignedOnTarget ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.55)'}
+              />
+            </View>
+          </View>
+        ) : null}
+
+        {!IS_LAB ? (
         <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
           <View
             onTouchEnd={handleReticlePress}
@@ -1493,7 +1550,7 @@ function GuidedCaptureScreenInner({
               color={reticleColor}
               trackColor={
                 isAlignedOnTarget
-                  ? 'rgba(160, 234, 61, 0.35)'
+                  ? accentAlpha(0.35)
                   : isApproachingTarget
                     ? 'rgba(242, 183, 5, 0.42)'
                     : 'rgba(250, 250, 250, 0.40)'
@@ -1526,9 +1583,29 @@ function GuidedCaptureScreenInner({
             )}
           </View>
         </View>
+        ) : null}
+
+        {/* Lab: one short plain-language instruction under the circle */}
+        {IS_LAB && labReveal ? (
+          <View style={[styles.labHintWrap, { top: labReveal.cy + labReveal.r + 22 }]} pointerEvents="none">
+            <Text style={styles.labHintText}>
+              {motionSensorAvailable === false
+                ? 'Motion sensor not available'
+                : isSphereComplete
+                  ? 'All done — tap Create'
+                  : steadyBanner === 'outside_box'
+                    ? 'Line up with the orange dot'
+                    : steadyBanner || isHoldingStable || isAlignedOnTarget
+                      ? 'Hold still'
+                      : isTiltedWarning
+                        ? 'Keep your phone upright'
+                        : 'Move to the orange dot'}
+            </Text>
+          </View>
+        ) : null}
 
         {/* Floating Steadiness / Refocus / Inside-Box Banner */}
-        {steadyBanner && !isSphereComplete ? (
+        {!IS_LAB && steadyBanner && !isSphereComplete ? (
           <View style={styles.steadyBannerWrap}>
             <View
               style={[
@@ -1572,7 +1649,7 @@ function GuidedCaptureScreenInner({
 
         {/* Center-pivot stability hint: doubled lights / broken edges come from the lens moving
             between shots (parallax), so coach rotating the phone around its camera, not the body. */}
-        {!isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
+        {!IS_LAB && !isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
           <View style={styles.pivotHintWrap} pointerEvents="none">
             <View style={styles.pivotHintPill}>
               <Ionicons name="sync-outline" size={13} color={colors.accent} />
@@ -1582,7 +1659,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Polar Capture Guidance: overhead/floor shots need a different stance than ring shots */}
-        {isPolarTarget && !isSphereComplete ? (
+        {!IS_LAB && isPolarTarget && !isSphereComplete ? (
           <View style={styles.polarTipWrap} pointerEvents="none">
             <View style={styles.polarTipPill}>
               <Text style={styles.polarTipText}>Extend arm & step back slightly from center</Text>
@@ -1591,7 +1668,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Live Yaw / Pitch Delta Guidance Pill */}
-        {guidanceDelta && !isSphereComplete ? (
+        {!IS_LAB && guidanceDelta && !isSphereComplete ? (
           <View style={styles.guidanceWrap}>
             <View
               style={[
@@ -1626,10 +1703,14 @@ function GuidedCaptureScreenInner({
           <Text style={[styles.coverageText, isReadyOptimal && styles.coverageTextReady]}>
             {capturedSphereCount} / {SPHERE_TARGETS.length}
           </Text>
-          <View style={styles.pillDivider} />
-          <Text style={[styles.coveragePct, isReadyOptimal && styles.coverageTextReady]}>
-            {coveragePct}%
-          </Text>
+          {!IS_LAB ? (
+            <>
+              <View style={styles.pillDivider} />
+              <Text style={[styles.coveragePct, isReadyOptimal && styles.coverageTextReady]}>
+                {coveragePct}%
+              </Text>
+            </>
+          ) : null}
         </View>
 
         <View style={styles.topRightCluster}>
@@ -1690,6 +1771,7 @@ function GuidedCaptureScreenInner({
           </View>
         ) : null}
 
+        {!IS_LAB ? (
         <View style={styles.dotMatrixWrapClean} pointerEvents="none">
           {SPHERE_ROW_GROUPS.map((group) => (
             <View key={group.row} style={styles.dotMatrixRow}>
@@ -1710,6 +1792,7 @@ function GuidedCaptureScreenInner({
             </View>
           ))}
         </View>
+        ) : null}
 
         {canStitch ? (
           <Pressable
@@ -1723,7 +1806,7 @@ function GuidedCaptureScreenInner({
           >
             <Ionicons name="sparkles-outline" size={16} color={colors.accentInk} />
             <Text style={styles.createPanoBtnText}>
-              Create 360° Panorama ({frames.length}/{SPHERE_TARGETS.length})
+              {IS_LAB ? 'Create 360°' : `Create 360° Panorama (${frames.length}/${SPHERE_TARGETS.length})`}
             </Text>
           </Pressable>
         ) : null}
@@ -1772,13 +1855,16 @@ function GuidedCaptureScreenInner({
             >
               <Ionicons name="compass-outline" size={19} color={colors.textPrimary} />
               <View style={styles.captureMenuTextCol}>
-                <Text style={styles.captureMenuItemTitle}>Pro Capture Tips</Text>
-                <Text style={styles.captureMenuItemSub}>4-step posture & alignment guide</Text>
+                <Text style={styles.captureMenuItemTitle}>{IS_LAB ? 'How to scan' : 'Pro Capture Tips'}</Text>
+                <Text style={styles.captureMenuItemSub}>
+                  {IS_LAB ? '3 quick steps' : '4-step posture & alignment guide'}
+                </Text>
               </View>
             </Pressable>
 
-            <View style={styles.captureMenuDivider} />
+            {!IS_LAB ? <View style={styles.captureMenuDivider} /> : null}
 
+            {!IS_LAB ? (
             <Pressable
               onPress={() => setOnionSkinEnabled((v) => !v)}
               style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
@@ -1796,7 +1882,9 @@ function GuidedCaptureScreenInner({
                 color={onionSkinEnabled ? colors.accent : colors.textMuted}
               />
             </Pressable>
+            ) : null}
 
+            {!IS_LAB ? (
             <Pressable
               onPress={() => setMosaicEnabled((v) => !v)}
               style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
@@ -1814,6 +1902,7 @@ function GuidedCaptureScreenInner({
                 color={mosaicEnabled ? colors.accent : colors.textMuted}
               />
             </Pressable>
+            ) : null}
           </Pressable>
         </Pressable>
       </Modal>
@@ -1932,7 +2021,7 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 2.5,
     borderColor: colors.accent,
-    backgroundColor: 'rgba(160, 234, 61, 0.16)',
+    backgroundColor: accentAlpha(0.16),
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1943,7 +2032,7 @@ const styles = StyleSheet.create({
   targetDotLockedInner: {
     borderWidth: 3.5,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(160, 234, 61, 0.30)',
+    backgroundColor: accentAlpha(0.30),
   },
   targetDotCaptured: {
     width: 24,
@@ -1970,12 +2059,35 @@ const styles = StyleSheet.create({
   targetPipLocked: {
     backgroundColor: colors.ok,
   },
+  labTargetDot: {
+    position: 'absolute',
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: colors.highlight,
+    borderWidth: 3,
+    borderColor: '#FFFFFF',
+  },
+  labHintWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+  },
+  labHintText: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '600',
+    textShadowColor: 'rgba(0, 0, 0, 0.8)',
+    textShadowRadius: 6,
+    textShadowOffset: { width: 0, height: 1 },
+  },
   edgeArrow: {
     position: 'absolute',
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.highlight,
     borderWidth: 2,
     borderColor: colors.canvas,
     alignItems: 'center',
@@ -2063,7 +2175,7 @@ const styles = StyleSheet.create({
     borderRadius: 15,
     borderWidth: 1,
     borderStyle: 'dashed',
-    borderColor: 'rgba(160, 234, 61, 0.55)',
+    borderColor: accentAlpha(0.55),
   },
   pivotHintWrap: {
     position: 'absolute',
@@ -2093,7 +2205,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     overflow: 'hidden',
     opacity: 0.35,
-    borderColor: 'rgba(160, 234, 61, 0.7)',
+    borderColor: accentAlpha(0.7),
   },
   polarTipWrap: {
     position: 'absolute',
@@ -2479,19 +2591,19 @@ const styles = StyleSheet.create({
   targetFrameBoxAligned: {
     borderWidth: 2,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(160, 234, 61, 0.18)',
+    backgroundColor: accentAlpha(0.18),
   },
   targetFrameBoxHolding: {
     borderWidth: 2.5,
     borderColor: colors.ok,
-    backgroundColor: 'rgba(160, 234, 61, 0.34)',
+    backgroundColor: accentAlpha(0.34),
   },
   edgeOverlapStrip: {
     position: 'absolute',
     top: 0,
     bottom: 0,
     width: 10,
-    backgroundColor: 'rgba(160, 234, 61, 0.45)',
+    backgroundColor: accentAlpha(0.45),
   },
   edgeOverlapLeft: {
     left: 0,
@@ -2543,7 +2655,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7,
     paddingVertical: 2,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(160, 234, 61, 0.94)',
+    backgroundColor: accentAlpha(0.94),
   },
   holdBadgeText: {
     color: colors.accentInk,

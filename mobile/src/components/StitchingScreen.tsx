@@ -11,7 +11,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Path } from 'react-native-svg';
-import { colors, monoFont, radii, spacing } from '../theme';
+import { accentAlpha, colors, monoFont, radii, spacing } from '../theme';
 import type { AiQualityPreset, StitchProgress } from '../types';
 
 const BORING360_LOGO = require('../../assets/icon.png');
@@ -214,7 +214,7 @@ export function StitchingScreen({
               cx={ringSize / 2}
               cy={ringSize / 2}
               r={ringRadius}
-              stroke="#A0EA3D"
+              stroke={colors.accent}
               strokeWidth={ringStroke}
               strokeLinecap="round"
               fill="none"
@@ -262,7 +262,7 @@ export function StitchingScreen({
         {isUploadedToCloud ? (
           <View style={styles.reassuranceCard}>
             <View style={styles.reassuranceHeader}>
-              <Ionicons name="cloud-done-outline" size={18} color="#A0EA3D" />
+              <Ionicons name="cloud-done-outline" size={18} color={colors.accent} />
               <Text style={styles.reassuranceTitle}>Stitching in the Cloud</Text>
             </View>
             <Text style={styles.reassuranceBody}>
@@ -280,7 +280,7 @@ export function StitchingScreen({
             style={({ pressed }) => [styles.backgroundBtn, pressed && styles.pressed]}
             accessibilityLabel="Continue stitching in background"
           >
-            <Ionicons name="notifications-outline" size={18} color="#A0EA3D" />
+            <Ionicons name="notifications-outline" size={18} color={colors.accent} />
             <Text style={styles.backgroundBtnText}>Continue in Background</Text>
           </Pressable>
         ) : null}
@@ -301,7 +301,7 @@ export function StitchingScreen({
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: '#0A1F15',
+    backgroundColor: colors.canvas,
     paddingHorizontal: spacing.xl,
     justifyContent: 'space-between',
   },
@@ -317,15 +317,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(160, 234, 61, 0.14)',
+    backgroundColor: accentAlpha(0.14),
     borderWidth: 1,
-    borderColor: 'rgba(160, 234, 61, 0.45)',
+    borderColor: accentAlpha(0.45),
   },
   yellowDot: {
     width: 7,
     height: 7,
     borderRadius: 3.5,
-    backgroundColor: '#A0EA3D',
+    backgroundColor: colors.accent,
   },
   qualityText: {
     color: '#F2B705',
@@ -356,7 +356,7 @@ const styles = StyleSheet.create({
     width: 158,
     height: 158,
     borderRadius: 79,
-    backgroundColor: 'rgba(160, 234, 61, 0.08)',
+    backgroundColor: accentAlpha(0.08),
     borderWidth: 1,
     borderColor: 'rgba(242, 183, 5, 0.18)',
   },
@@ -372,7 +372,7 @@ const styles = StyleSheet.create({
     width: 114,
     height: 114,
     borderRadius: 57,
-    backgroundColor: '#11291C',
+    backgroundColor: colors.panel,
     borderWidth: 2,
     borderColor: '#1E3F28',
     overflow: 'hidden',
@@ -409,7 +409,7 @@ const styles = StyleSheet.create({
   progressTrack: {
     height: 6,
     borderRadius: 3,
-    backgroundColor: '#11291C',
+    backgroundColor: colors.panel,
     borderWidth: 1,
     borderColor: '#1E3F28',
     overflow: 'hidden',
@@ -417,7 +417,7 @@ const styles = StyleSheet.create({
   progressFill: {
     height: '100%',
     borderRadius: 3,
-    backgroundColor: '#A0EA3D',
+    backgroundColor: colors.accent,
   },
   metaRow: {
     flexDirection: 'row',
@@ -430,7 +430,7 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   metaPct: {
-    color: '#A0EA3D',
+    color: colors.accent,
     fontFamily: monoFont,
     fontSize: 12,
     fontWeight: '700',
@@ -440,9 +440,9 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 340,
     borderRadius: radii.md,
-    backgroundColor: '#11291C',
+    backgroundColor: colors.panel,
     borderWidth: 1,
-    borderColor: 'rgba(160, 234, 61, 0.30)',
+    borderColor: accentAlpha(0.30),
     paddingHorizontal: 16,
     paddingVertical: 14,
     gap: 6,
@@ -474,9 +474,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     height: 46,
     borderRadius: radii.pill,
-    backgroundColor: 'rgba(160, 234, 61, 0.14)',
+    backgroundColor: accentAlpha(0.14),
     borderWidth: 1,
-    borderColor: 'rgba(160, 234, 61, 0.45)',
+    borderColor: accentAlpha(0.45),
   },
   backgroundBtnText: {
     color: '#F2B705',
@@ -491,7 +491,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     height: 44,
     borderRadius: radii.pill,
-    backgroundColor: '#11291C',
+    backgroundColor: colors.panel,
     borderWidth: 1,
     borderColor: '#1E3F28',
   },

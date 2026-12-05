@@ -12,11 +12,21 @@ const IS_LAB = process.env.APP_VARIANT === 'lab';
 module.exports = ({ config }) => {
   if (IS_LAB) {
     const { googleServicesFile: _omit, ...android } = config.android;
+    // Lab theme: pure black splash / window background
+    const plugins = (config.plugins || []).map((p) =>
+      Array.isArray(p) && p[0] === 'expo-splash-screen' ? [p[0], { ...p[1], backgroundColor: '#000000' }] : p
+    );
     return {
       ...config,
       name: 'Boring360 Lab',
       scheme: ['boring360lab'],
-      android: { ...android, package: 'com.vijayshriram.boring360.lab' },
+      backgroundColor: '#000000',
+      plugins,
+      android: {
+        ...android,
+        package: 'com.vijayshriram.boring360.lab',
+        adaptiveIcon: { ...android.adaptiveIcon, backgroundColor: '#000000' },
+      },
       ios: { ...config.ios, bundleIdentifier: 'com.vijayshriram.boring360.lab' },
     };
   }

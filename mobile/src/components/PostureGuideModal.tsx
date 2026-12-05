@@ -13,7 +13,9 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
-import { colors, monoFont, radii, spacing } from '../theme';
+import { accentAlpha, colors, monoFont, radii, spacing } from '../theme';
+import { IS_LAB } from '../config/variant';
+import { SimpleScanGuide } from './SimpleScanGuide';
 
 interface PostureGuideModalProps {
   visible: boolean;
@@ -146,13 +148,18 @@ function SlideIllustration({ index }: { index: number }) {
       <Rect x={89} y={28} width={16} height={6} rx={1.5} fill={accent} />
       <Circle cx={97} cy={31} r={7} fill="none" stroke={accent} strokeWidth={1.6} />
       <Line x1={97} y1={38} x2={97} y2={104} stroke={accent} strokeWidth={1.8} strokeDasharray="3 3" />
-      <Circle cx={97} cy={112} r={6} fill="rgba(160, 234, 61, 0.25)" stroke={accent} strokeWidth={2} />
+      <Circle cx={97} cy={112} r={6} fill={accentAlpha(0.25)} stroke={accent} strokeWidth={2} />
       <Circle cx={97} cy={112} r={2.2} fill={accent} />
     </Svg>
   );
 }
 
-export function PostureGuideModal({ visible, onDismiss }: PostureGuideModalProps) {
+export function PostureGuideModal(props: PostureGuideModalProps) {
+  // IS_LAB is a build-time constant, so this never switches between renders.
+  return IS_LAB ? <SimpleScanGuide {...props} /> : <NodalPostureGuideModal {...props} />;
+}
+
+function NodalPostureGuideModal({ visible, onDismiss }: PostureGuideModalProps) {
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
