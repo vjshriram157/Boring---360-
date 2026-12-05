@@ -12,9 +12,13 @@ const IS_LAB = process.env.APP_VARIANT === 'lab';
 module.exports = ({ config }) => {
   if (IS_LAB) {
     const { googleServicesFile: _omit, ...android } = config.android;
-    // Lab theme: pure black splash / window background
+    // Lab theme: pure black splash / window background. The stock splash logo has a see-through
+    // "B" (it relied on the green background), so the Lab uses a copy with the B filled in brand
+    // dark green, otherwise it would show as a black B on black.
     const plugins = (config.plugins || []).map((p) =>
-      Array.isArray(p) && p[0] === 'expo-splash-screen' ? [p[0], { ...p[1], backgroundColor: '#000000' }] : p
+      Array.isArray(p) && p[0] === 'expo-splash-screen'
+        ? [p[0], { ...p[1], image: './assets/lab-splash-icon.png', backgroundColor: '#000000' }]
+        : p
     );
     return {
       ...config,
@@ -25,7 +29,7 @@ module.exports = ({ config }) => {
       android: {
         ...android,
         package: 'com.vijayshriram.boring360.lab',
-        adaptiveIcon: { ...android.adaptiveIcon, backgroundColor: '#000000' },
+        // launcher icon keeps the brand green background so it matches the real logo
       },
       ios: { ...config.ios, bundleIdentifier: 'com.vijayshriram.boring360.lab' },
     };

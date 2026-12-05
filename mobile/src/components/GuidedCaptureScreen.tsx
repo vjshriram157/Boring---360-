@@ -120,6 +120,14 @@ function exifNumber(value: unknown): number | undefined {
  * Lens data from the capture's EXIF. Upload re-encodes each frame (ImageManipulator), which drops
  * EXIF, so without this the server always assumed a 65° lens.
  */
+/**
+ * Lab ceiling/floor shots: the image blur score is useless on plain paint, so steadiness comes
+ * from the gyro. Stricter than the main app's 12°/s before the shot, and a retake if the phone
+ * turned faster than this while the shutter was open.
+ */
+const LAB_POLE_STABILITY_DEG_PER_SEC = 6;
+const LAB_POLE_SHOT_MAX_DEG_PER_SEC = 8;
+
 /** Lab dark-reveal: size of the live-camera box in the middle of the screen (portrait 3:4). */
 function labWindowSize(width: number, height: number): { w: number; h: number } {
   const w = Math.round(Math.min(width, height) * 0.42);
@@ -304,6 +312,9 @@ function GuidedCaptureScreenInner({
   const linearShakeRef = useRef<number>(0);
   const activeTargetIndexRef = useRef<number>(0);
   const consecutiveBlurRetriesRef = useRef<Record<string, number>>({});
+  // Lab: peak rotation speed / shake seen while the shutter was open (ceiling/floor retake check)
+  const shotPeakVelRef = useRef<number>(0);
+  const shotPeakShakeRef = useRef<number>(0);
   const prewarmedEntryRef = useRef<boolean>(false);
   const prewarmedHalfwayRef = useRef<boolean>(false);
   const steadyWarningUntilRef = useRef<number>(0);
@@ -598,6 +609,8 @@ function GuidedCaptureScreenInner({
       // Camera orientation at the shutter moment: where this photo goes in the live mosaic.
       const shotBasis = latestBasisRef.current;
       let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      shotPeakVelRef.current = angularVelRef.current;
+      shotPeakShakeRef.current = linearShakeRef.current;
       try {
         const photo = await Promise.race([
           cameraRef.current.takePictureAsync({
@@ -643,7 +656,14 @@ function GuidedCaptureScreenInner({
           // score is meaningless there and rejected every straight-up shot twice before the third
           // was kept (prod captures e139b9ff2ccb, c717e4b0f110, 3f4fa16eb57c). The server already
           // picks the sharper frame wherever frames overlap, so poles skip the retake.
-          if (sharpness && !sharpness.isSharp && !isPolar) {
+          // Lab: ceiling/floor shots are judged by the gyro instead - if the phone was turning or
+          // shaking while the shutter was open (dim ceilings mean slow shutters), take it again.
+          const movedDuringPoleShot =
+            IS_LAB &&
+            isPolar &&
+            (shotPeakVelRef.current > LAB_POLE_SHOT_MAX_DEG_PER_SEC ||
+              shotPeakShakeRef.current > LINEAR_SHAKE_THRESHOLD_G * 1.5);
+          if ((sharpness && !sharpness.isSharp && !isPolar) || movedDuringPoleShot) {
             const retries = (consecutiveBlurRetriesRef.current[targetKey] ?? 0) + 1;
             consecutiveBlurRetriesRef.current[targetKey] = retries;
             if (retries <= 2) {
@@ -838,6 +858,10 @@ function GuidedCaptureScreenInner({
             const instantVel = stepDeg / dtSec;
             angularVelRef.current = angularVelRef.current * 0.65 + instantVel * 0.35;
           }
+          if (isCapturingRef.current) {
+            shotPeakVelRef.current = Math.max(shotPeakVelRef.current, angularVelRef.current);
+            shotPeakShakeRef.current = Math.max(shotPeakShakeRef.current, linearShakeRef.current);
+          }
           prevForwardRef.current = basis.forward;
           prevMotionTsRef.current = now;
 
@@ -920,7 +944,9 @@ function GuidedCaptureScreenInner({
           }
 
           const maxAngularSpeed = align?.isPoleTarget
-            ? TARGET_POLE_STABILITY_DEG_PER_SEC
+            ? IS_LAB
+              ? LAB_POLE_STABILITY_DEG_PER_SEC
+              : TARGET_POLE_STABILITY_DEG_PER_SEC
             : TARGET_STABILITY_DEG_PER_SEC;
           const hasMotionSpike =
             !isLinearSteady || angularVelRef.current > maxAngularSpeed;

@@ -1,4 +1,12 @@
 import { colors } from '../theme';
+import { IS_LAB } from '../config/variant';
+
+/**
+ * Starting horizontal field of view for a full 360°. 95° on a portrait phone looks very wide
+ * (about 133° top to bottom), so the Lab app opens closer in: 55° across is about 95° top to
+ * bottom on a 9:19 screen, close to what the phone camera itself shows.
+ */
+const FULL_SPHERE_INITIAL_HFOV = IS_LAB ? 55 : 95;
 /**
  * Self-contained WebGL 360Â° viewer page for the panorama viewer WebView. Kept free of React Native
  * imports so the generated HTML can be exercised in a plain browser.
@@ -23,7 +31,7 @@ export function buildViewerHtml(
   let maxYaw = 180;
   let minPitch = -89.5;
   let maxPitch = 89.5;
-  let initialHfov = 95;
+  let initialHfov = FULL_SPHERE_INITIAL_HFOV;
 
   if (typeof haov === 'number' && typeof vaov === 'number' && haov > 0 && vaov > 0) {
     effHaov = Math.max(30, Math.min(360, haov));

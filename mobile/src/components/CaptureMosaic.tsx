@@ -186,7 +186,8 @@ export function CaptureMosaic({
       canvas.concat(Skia.Matrix(H)); // row-major 3×3 (SkMatrix::MakeAll order)
       if (corners.every((z) => z > MIN_DEPTH)) {
         canvas.drawImage(tile.image, 0, 0, paint);
-        canvas.drawRect(Skia.XYWHRect(0, 0, iw, ih), borderPaint);
+        // Outlines help over the live camera; on the black reveal canvas they are just clutter.
+        if (!reveal) canvas.drawRect(Skia.XYWHRect(0, 0, iw, ih), borderPaint);
       } else {
         // Partly behind: draw only the cells that are fully in front.
         const cw = iw / GRID;
