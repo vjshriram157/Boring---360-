@@ -83,10 +83,10 @@ interface CaptureMosaicProps {
   photoVfovDeg: number;
   opacity?: number;
   /**
-   * Dark-reveal mode: everything is black except a live-camera window (this circle); captured
-   * photos fill in the black as they are taken.
+   * Dark-reveal mode: everything is black except a live-camera window (this rounded rectangle,
+   * centred on cx/cy); captured photos fill in the black as they are taken.
    */
-  reveal?: { cx: number; cy: number; r: number } | null;
+  reveal?: { cx: number; cy: number; w: number; h: number; corner: number } | null;
 }
 
 /** Portrait photo's vertical field of view from the EXIF 35mm-equivalent focal length (4:3 sensor). */
@@ -134,8 +134,16 @@ export function CaptureMosaic({
     const canvas = recorder.beginRecording(Skia.XYWHRect(0, 0, width, height));
     paint.setAlphaf(opacity);
     if (reveal) {
-      // Everything outside the live circle: black, then the captured photos on top.
-      const hole = Skia.PathBuilder.Make().addCircle(reveal.cx, reveal.cy, reveal.r).detach();
+      // Everything outside the live window: black, then the captured photos on top.
+      const hole = Skia.PathBuilder.Make()
+        .addRRect(
+          Skia.RRectXY(
+            Skia.XYWHRect(reveal.cx - reveal.w / 2, reveal.cy - reveal.h / 2, reveal.w, reveal.h),
+            reveal.corner,
+            reveal.corner
+          )
+        )
+        .detach();
       canvas.save();
       canvas.clipPath(hole, ClipOp.Difference, true);
       canvas.drawRect(Skia.XYWHRect(0, 0, width, height), blackPaint);

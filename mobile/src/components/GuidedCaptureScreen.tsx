@@ -26,6 +26,7 @@ import Svg, { Line, Polygon } from 'react-native-svg';
 import { renderAndRelease } from '../utils/imageManip';
 import { IS_LAB } from '../config/variant';
 import { CircularProgressRing } from './CircularProgressRing';
+import { LabTiltPrompt } from './LabTiltPrompt';
 import {
   CaptureMosaic,
   loadMosaicTileImage,
@@ -119,9 +120,17 @@ function exifNumber(value: unknown): number | undefined {
  * Lens data from the capture's EXIF. Upload re-encodes each frame (ImageManipulator), which drops
  * EXIF, so without this the server always assumed a 65° lens.
  */
-/** Lab dark-reveal: radius of the live-camera circle in the middle of the screen. */
-function labCircleRadius(width: number, height: number): number {
-  return Math.round(Math.min(width, height) * 0.17);
+/** Lab dark-reveal: size of the live-camera box in the middle of the screen (portrait 3:4). */
+function labWindowSize(width: number, height: number): { w: number; h: number } {
+  const w = Math.round(Math.min(width, height) * 0.42);
+  return { w, h: Math.round((w * 4) / 3) };
+}
+
+/** Distance from the box centre to its edge along a screen direction. */
+function labWindowEdgeDist(w: number, h: number, angleRad: number): number {
+  const c = Math.abs(Math.cos(angleRad));
+  const s = Math.abs(Math.sin(angleRad));
+  return Math.min(c > 1e-6 ? w / 2 / c : Infinity, s > 1e-6 ? h / 2 / s : Infinity);
 }
 
 function readExifLens(exif: unknown): FrameLens | undefined {
@@ -1120,6 +1129,16 @@ function GuidedCaptureScreenInner({
     nearestUncaptured !== null &&
     nearestUncaptured.angularErrorDeg <= TARGET_APPROACH_THRESHOLD_DEG &&
     !isAlignedOnTarget;
+  // Lab: phone turned sideways while closing in on a (non-ceiling/floor) shot.
+  const labTilted =
+    IS_LAB &&
+    !isSphereComplete &&
+    alignmentState !== null &&
+    !alignmentState.isPoleTarget &&
+    !alignmentState.isLevelAligned &&
+    (isPositionAligned || isApproachingTarget);
+  // Lab: the orange dot is inside the box, so the loader takes its place.
+  const labShowLoader = IS_LAB && !labTilted && !isSphereComplete && (isAlignedOnTarget || isHoldingStable);
 
   // Onion-skin overlap guide: while closing in on the next target, ghost the ~35% edge strip of
   // the previous shot on the side it overlaps, so horizons and furniture edges can be matched.
@@ -1150,10 +1169,10 @@ function GuidedCaptureScreenInner({
     const cx = viewport.width * 0.5;
     const cy = viewport.height * 0.5;
 
-    // Lab: the arrow runs from the edge of the live circle all the way to the orange dot.
-    const labR = labCircleRadius(viewport.width, viewport.height);
+    // Lab: the arrow runs from the edge of the live box all the way to the orange dot.
+    const labWin = labWindowSize(viewport.width, viewport.height);
     let angle = nearestUncaptured.edgeAngleRad;
-    let targetDist = IS_LAB ? labR + 80 : 118;
+    let targetDist = IS_LAB ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 80 : 118;
     if (nearestUncaptured.isInFront) {
       const dx = nearestUncaptured.screenX - cx;
       const dy = nearestUncaptured.screenY - cy;
@@ -1164,7 +1183,7 @@ function GuidedCaptureScreenInner({
       }
     }
 
-    const startR = IS_LAB ? labR + 6 : 44;
+    const startR = IS_LAB ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 6 : 44;
     if (targetDist <= startR + 10) return null;
 
     const cos = Math.cos(angle);
@@ -1223,7 +1242,8 @@ function GuidedCaptureScreenInner({
         ? {
             cx: viewport.width * 0.5,
             cy: viewport.height * 0.5,
-            r: labCircleRadius(viewport.width, viewport.height),
+            ...labWindowSize(viewport.width, viewport.height),
+            corner: 18,
           }
         : null,
     [viewport.height, viewport.width]
@@ -1379,7 +1399,7 @@ function GuidedCaptureScreenInner({
 
         {/* Projected Spherical Anchor Dots */}
         {/* Lab: only the next target, as one plain orange dot (captured shots show in the mosaic) */}
-        {IS_LAB && nearestUncaptured?.isVisible && !isSphereComplete ? (
+        {IS_LAB && nearestUncaptured?.isVisible && !isSphereComplete && !labShowLoader ? (
           <View
             style={[
               styles.labTargetDot,
@@ -1535,23 +1555,39 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring (tap to capture immediately when aligned) */}
-        {/* Lab: a clean white ring around the live circle that fills while holding still */}
+        {/* Lab: a plain white box around the live view; when the dot is inside it, an orange
+            loader fills while holding still (or, if the phone is tilted, a "hold straight" prompt) */}
         {IS_LAB && labReveal ? (
           <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
             <View
               onTouchEnd={handleReticlePress}
               accessibilityRole="button"
               accessibilityLabel="Capture aligned target"
-              style={{ width: labReveal.r * 2 + 10, height: labReveal.r * 2 + 10, alignItems: 'center', justifyContent: 'center' }}
+              style={[
+                styles.labBox,
+                {
+                  width: labReveal.w,
+                  height: labReveal.h,
+                  borderRadius: labReveal.corner,
+                  borderColor: labShowLoader ? colors.highlight : 'rgba(255, 255, 255, 0.9)',
+                },
+              ]}
             >
-              <CircularProgressRing
-                size={labReveal.r * 2 + 10}
-                strokeWidth={4}
-                progress={isHoldingStable ? Math.max(0.08, holdProgress) : holdProgress}
-                color={colors.highlight}
-                trackColor={isAlignedOnTarget ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.55)'}
-              />
+              {labShowLoader ? (
+                <CircularProgressRing
+                  size={64}
+                  strokeWidth={6}
+                  progress={isHoldingStable ? Math.max(0.08, holdProgress) : holdProgress}
+                  color={colors.highlight}
+                  trackColor="rgba(255, 255, 255, 0.3)"
+                />
+              ) : null}
             </View>
+          </View>
+        ) : null}
+        {IS_LAB && labTilted ? (
+          <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="none">
+            <LabTiltPrompt rollDeg={rollDeg} />
           </View>
         ) : null}
 
@@ -1610,7 +1646,7 @@ function GuidedCaptureScreenInner({
 
         {/* Lab: one short plain-language instruction under the circle */}
         {IS_LAB && labReveal ? (
-          <View style={[styles.labHintWrap, { top: labReveal.cy + labReveal.r + 22 }]} pointerEvents="none">
+          <View style={[styles.labHintWrap, { top: labReveal.cy + labReveal.h / 2 + 22 }]} pointerEvents="none">
             <Text style={styles.labHintText}>
               {motionSensorAvailable === false
                 ? 'Motion sensor not available'
@@ -1618,10 +1654,10 @@ function GuidedCaptureScreenInner({
                   ? 'All done — tap Create'
                   : steadyBanner === 'outside_box'
                     ? 'Line up with the orange dot'
-                    : steadyBanner || isHoldingStable || isAlignedOnTarget
-                      ? 'Hold still'
-                      : isTiltedWarning
-                        ? 'Keep your phone upright'
+                    : labTilted
+                      ? ''
+                      : steadyBanner || isHoldingStable || isAlignedOnTarget
+                        ? 'Hold still'
                         : gapTarget
                           ? 'One more spot — move to the orange dot'
                           : 'Move to the orange dot'}
@@ -2092,6 +2128,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.highlight,
     borderWidth: 3,
     borderColor: '#FFFFFF',
+  },
+  labBox: {
+    borderWidth: 2.5,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   labHintWrap: {
     position: 'absolute',
