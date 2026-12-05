@@ -53,6 +53,7 @@ image = (
     .add_local_file(ROOT / "app.py", "/app/app.py")
     .add_local_file(ROOT / "ai_enhancer.py", "/app/ai_enhancer.py")
     .add_local_file(ROOT / "deep_matcher.py", "/app/deep_matcher.py")
+    .add_local_file(ROOT / "share_render.py", "/app/share_render.py")
     .add_local_dir(ROOT / "templates", "/app/templates")
     .add_local_dir(HERE, "/app/ai_stitcher", ignore=["bench_results", "**/__pycache__"])
 )

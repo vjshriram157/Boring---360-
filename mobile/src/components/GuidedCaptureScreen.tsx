@@ -127,6 +127,10 @@ function exifNumber(value: unknown): number | undefined {
  */
 const LAB_POLE_STABILITY_DEG_PER_SEC = 6;
 const LAB_POLE_SHOT_MAX_DEG_PER_SEC = 8;
+// Lab: the same gyro check for the side (non-pole) shots. Slightly looser than the 8.5 deg/s hold
+// gate so only a real turn during the shutter triggers it (captures 179c327ed6db / fffdd21fbc97
+// both had one smeared middle-row frame by the exit doors that the sharpness score let through).
+const LAB_SIDE_SHOT_MAX_DEG_PER_SEC = 10;
 
 /** Lab dark-reveal: size of the live-camera box in the middle of the screen (portrait 3:4). */
 function labWindowSize(width: number, height: number): { w: number; h: number } {
@@ -187,6 +191,51 @@ async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvalu
         new File(tempUri).delete();
       } catch {
         // Ignore temporary crop cleanup failures
+      }
+    }
+  }
+}
+
+// Lab: out-of-focus check. The 200px check above can't see focus misses (they're sub-pixel at that
+// size), so 3 soft frames facing the exit doors passed in c830fab641fb. Here: plain 4-neighbour
+// Laplacian variance on a 640px-wide copy, over the middle 70% of the frame. On that scan the soft
+// side shots scored 12-23 and every sharp one 58+.
+const LAB_FOCUS_MIN_LAP_VAR = 25;
+
+async function labFocusScore(photoUri: string): Promise<number> {
+  let tempUri: string | null = null;
+  try {
+    const saved = await renderAndRelease(
+      ImageManipulator.manipulate(photoUri, { maxWidth: 1920, maxHeight: 1920 }).resize({ width: 640 }),
+      (rendered) => rendered.saveAsync({ compress: 0.92, format: SaveFormat.JPEG })
+    );
+    tempUri = saved.uri;
+    const img = decodeJpeg(await new File(saved.uri).bytes(), { useTArray: true, formatAsRGBA: true });
+    const { width: w, height: h, data } = img;
+    const x0 = Math.floor(w * 0.15), x1 = Math.floor(w * 0.85);
+    const y0 = Math.floor(h * 0.15), y1 = Math.floor(h * 0.85);
+    const lum = (x: number, y: number) => {
+      const p = (y * w + x) * 4;
+      return 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    };
+    let n = 0, sum = 0, sumSq = 0;
+    for (let y = Math.max(1, y0); y < Math.min(h - 1, y1); y++) {
+      for (let x = Math.max(1, x0); x < Math.min(w - 1, x1); x++) {
+        const lap = lum(x - 1, y) + lum(x + 1, y) + lum(x, y - 1) + lum(x, y + 1) - 4 * lum(x, y);
+        sum += lap;
+        sumSq += lap * lap;
+        n++;
+      }
+    }
+    if (n === 0) return Infinity;
+    const mean = sum / n;
+    return sumSq / n - mean * mean;
+  } finally {
+    if (tempUri) {
+      try {
+        new File(tempUri).delete();
+      } catch {
+        // Ignore temporary cleanup failures
       }
     }
   }
@@ -658,12 +707,22 @@ function GuidedCaptureScreenInner({
           // picks the sharper frame wherever frames overlap, so poles skip the retake.
           // Lab: ceiling/floor shots are judged by the gyro instead - if the phone was turning or
           // shaking while the shutter was open (dim ceilings mean slow shutters), take it again.
-          const movedDuringPoleShot =
+          // Lab: every shot (ceiling, floor and side rows) is retaken if the gyro saw it move.
+          const movedDuringShot =
             IS_LAB &&
-            isPolar &&
-            (shotPeakVelRef.current > LAB_POLE_SHOT_MAX_DEG_PER_SEC ||
+            (shotPeakVelRef.current >
+              (isPolar ? LAB_POLE_SHOT_MAX_DEG_PER_SEC : LAB_SIDE_SHOT_MAX_DEG_PER_SEC) ||
               shotPeakShakeRef.current > LINEAR_SHAKE_THRESHOLD_G * 1.5);
-          if ((sharpness && !sharpness.isSharp && !isPolar) || movedDuringPoleShot) {
+          // Lab: side shots (not ceiling/floor) are also retaken when they're out of focus.
+          let outOfFocus = false;
+          if (IS_LAB && !isPolar) {
+            try {
+              outOfFocus = (await labFocusScore(photo.uri)) < LAB_FOCUS_MIN_LAP_VAR;
+            } catch {
+              outOfFocus = false;
+            }
+          }
+          if ((sharpness && !sharpness.isSharp && !isPolar) || movedDuringShot || outOfFocus) {
             const retries = (consecutiveBlurRetriesRef.current[targetKey] ?? 0) + 1;
             consecutiveBlurRetriesRef.current[targetKey] = retries;
             if (retries <= 2) {
