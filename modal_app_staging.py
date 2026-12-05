@@ -107,7 +107,10 @@ image = (
             "AI_ENHANCE_TIMEOUT_SEC": "120",
             # Staging only: archive each capture's frames + poses for POST /replay/<job_id>
             "BORING360_KEEP_INPUTS": "1",
-            # same engine routing as production: 4K -> ai_stitcher, 2.5K -> Hugin
+            # Staging (Lab app) trial: 2.5K also on ai_stitcher (prod still 2.5K -> Hugin). The
+            # 2.5K Hugin output of Lab capture 99cbabf2f68c ghosted sofas/glass/tiles; AI at 2.5K
+            # costs the same (~INR 0.9/job).
+            "BORING360_STITCH_ENGINE": "ai",
             "BORING360_STITCH_ENGINE_4K": "ai",
         }
     )
