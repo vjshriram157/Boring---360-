@@ -7,6 +7,7 @@ import { colors, radii } from '../theme';
 /** Boring360 Lab: one plain screen instead of the 4-slide technical posture guide. */
 const STEPS: Array<{ icon: React.ComponentProps<typeof Ionicons>['name']; text: string }> = [
   { icon: 'locate-outline', text: 'Hold your phone in one spot and walk around it' },
+  { icon: 'resize-outline', text: 'Stand in open space — keep chairs and desks an arm’s length away' },
   { icon: 'ellipse', text: 'Point the circle at the orange dot' },
   { icon: 'hand-left-outline', text: 'Hold still — the photo is taken for you' },
 ];

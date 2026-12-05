@@ -1882,7 +1882,7 @@ function GuidedCaptureScreenInner({
               <View style={styles.captureMenuTextCol}>
                 <Text style={styles.captureMenuItemTitle}>{IS_LAB ? 'How to scan' : 'Pro Capture Tips'}</Text>
                 <Text style={styles.captureMenuItemSub}>
-                  {IS_LAB ? '3 quick steps' : '4-step posture & alignment guide'}
+                  {IS_LAB ? '4 quick tips' : '4-step posture & alignment guide'}
                 </Text>
               </View>
             </Pressable>
