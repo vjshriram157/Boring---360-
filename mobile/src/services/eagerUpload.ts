@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 import type { AiQualityPreset, SelectedFrame } from '../types';
 import { SPHERE_TARGETS } from '../utils/sphereMath';
+import { MAX_GAP_SHOTS } from '../utils/gapFill';
 import {
   loadServerUrl,
   prepareFrameForUpload,
@@ -52,7 +53,11 @@ const slotIndexByTarget = new Map(SPHERE_TARGETS.map((t, i) => [t.id, i]));
 function slotFor(frame: SelectedFrame): number | null {
   if (frame.source !== 'camera' || !frame.targetId) return null;
   const idx = slotIndexByTarget.get(frame.targetId);
-  return typeof idx === 'number' ? idx : null;
+  if (typeof idx === 'number') return idx;
+  // Lab gap-fill shots ("x-0", "x-1", ...) go after the fixed dots.
+  const gap = /^x-(\d+)$/.exec(frame.targetId);
+  if (gap && Number(gap[1]) < MAX_GAP_SHOTS) return SPHERE_TARGETS.length + Number(gap[1]);
+  return null;
 }
 
 function reset(): void {

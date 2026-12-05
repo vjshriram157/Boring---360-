@@ -75,6 +75,7 @@ import {
   verticalYawRateRad,
   withWorldYaw,
 } from '../utils/sphereMath';
+import { findNextGapTarget, isGapTargetId } from '../utils/gapFill';
 
 interface GuidedCaptureScreenProps {
   isActive?: boolean;
@@ -324,10 +325,28 @@ function GuidedCaptureScreenInner({
     return ids;
   }, [frames]);
 
+  // The 34 fixed dots only (Lab gap-fill shots carry their own "x-" ids).
+  const capturedSphereCount = useMemo(
+    () => SPHERE_TARGETS.reduce((n, t) => (capturedTargetIds.has(t.id) ? n + 1 : n), 0),
+    [capturedTargetIds]
+  );
+
+  // Lab gap-fill: once all fixed dots are done, one extra dot at the biggest uncovered patch
+  // (judged from where the photos really landed), until nothing meaningful is left.
+  const gapTarget = useMemo(
+    () =>
+      IS_LAB && capturedSphereCount === SPHERE_TARGETS.length
+        ? findNextGapTarget(frames, mosaicVfovDeg)
+        : null,
+    [capturedSphereCount, frames, mosaicVfovDeg]
+  );
+  const gapTargetRef = useRef<SphereTarget | null>(null);
+
   useEffect(() => {
     framesRef.current = frames;
     capturedIdsRef.current = capturedTargetIds;
-  }, [capturedTargetIds, frames]);
+    gapTargetRef.current = gapTarget;
+  }, [capturedTargetIds, frames, gapTarget]);
 
   const mosaicEnabledRef = useRef(mosaicEnabled);
   useEffect(() => {
@@ -373,7 +392,8 @@ function GuidedCaptureScreenInner({
   // session clears it). After "Cancel Processing" the manual Create button is used instead.
   useEffect(() => {
     if (
-      capturedTargetIds.size < SPHERE_TARGETS.length ||
+      capturedSphereCount < SPHERE_TARGETS.length ||
+      gapTarget !== null ||
       autoSubmitted ||
       !isActive ||
       stitchProgress !== null ||
@@ -383,7 +403,7 @@ function GuidedCaptureScreenInner({
     }
     const t = setTimeout(onAutoSubmit, 220);
     return () => clearTimeout(t);
-  }, [autoSubmitted, capturedTargetIds.size, isActive, onAutoSubmit, stitchError, stitchProgress]);
+  }, [autoSubmitted, capturedSphereCount, gapTarget, isActive, onAutoSubmit, stitchError, stitchProgress]);
 
   useEffect(() => {
     viewportRef.current = viewport;
@@ -541,7 +561,9 @@ function GuidedCaptureScreenInner({
       const isPolar = Math.abs(target.pitchDeg) >= 70;
 
       // Minimum spherical separation guard: prevent duplicate overlapping captures
+      // (a gap-fill dot sits in a hole by construction, so it is exempt)
       if (
+        !isGapTargetId(target.id) &&
         isFrameTooCloseToCaptured(
           relYaw,
           livePitch,
@@ -826,7 +848,8 @@ function GuidedCaptureScreenInner({
           const { width, height } = viewportRef.current;
           if (width <= 0 || height <= 0) return;
 
-          const projected = SPHERE_TARGETS.map((target) =>
+          const gap = gapTargetRef.current;
+          const projected = (gap ? [...SPHERE_TARGETS, gap] : SPHERE_TARGETS).map((target) =>
             projectTargetToScreen(target, basis, effectiveRefYaw, width, height)
           );
           setProjectedTargets(projected);
@@ -837,7 +860,8 @@ function GuidedCaptureScreenInner({
           if (nextIdx >= 0) {
             activeTargetIndexRef.current = nextIdx;
           }
-          const activeTarget = nextIdx >= 0 ? GUIDED_CAPTURE_SEQUENCE[nextIdx] : null;
+          const activeTarget =
+            nextIdx >= 0 ? GUIDED_CAPTURE_SEQUENCE[nextIdx] : gap && !captured.has(gap.id) ? gap : null;
           const closest = activeTarget
             ? projected.find((item) => item.target.id === activeTarget.id) ?? null
             : null;
@@ -1079,10 +1103,9 @@ function GuidedCaptureScreenInner({
     }
   }, [isActive, nearestUncaptured, snapPhoto]);
 
-  const capturedSphereCount = capturedTargetIds.size;
   const coveragePct = Math.round((capturedSphereCount / SPHERE_TARGETS.length) * 100);
   const isHorizonComplete = HORIZON_TARGET_IDS.every((id) => capturedTargetIds.has(id));
-  const isSphereComplete = capturedSphereCount === SPHERE_TARGETS.length;
+  const isSphereComplete = capturedSphereCount === SPHERE_TARGETS.length && gapTarget === null;
   const isReadyOptimal = isHorizonComplete || isSphereComplete;
 
   const isStitching = stitchProgress !== null;
@@ -1599,7 +1622,9 @@ function GuidedCaptureScreenInner({
                       ? 'Hold still'
                       : isTiltedWarning
                         ? 'Keep your phone upright'
-                        : 'Move to the orange dot'}
+                        : gapTarget
+                          ? 'One more spot — move to the orange dot'
+                          : 'Move to the orange dot'}
             </Text>
           </View>
         ) : null}
