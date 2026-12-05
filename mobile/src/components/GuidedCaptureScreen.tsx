@@ -25,6 +25,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Line, Polygon } from 'react-native-svg';
 import { renderAndRelease } from '../utils/imageManip';
 import { CircularProgressRing } from './CircularProgressRing';
+import {
+  CaptureMosaic,
+  loadMosaicTileImage,
+  type MosaicTile,
+  photoVfovFromFocal35,
+} from './CaptureMosaic';
 import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
 import { colors, monoFont, radii } from '../theme';
@@ -37,6 +43,7 @@ import type {
 import {
   angularDistanceDeg,
   attenuateRollAtHighPitch,
+  CAMERA_VFOV_DEG,
   type CameraBasis,
   computeTargetGuidance,
   evaluateImageSharpness,
@@ -241,6 +248,10 @@ function GuidedCaptureScreenInner({
   const [guideVisible, setGuideVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [onionSkinEnabled, setOnionSkinEnabled] = useState(true);
+  // Live mosaic: captured photos redrawn in place around the user (replaces the overlap strip).
+  const [mosaicEnabled, setMosaicEnabled] = useState(true);
+  const [mosaicTiles, setMosaicTiles] = useState<MosaicTile[]>([]);
+  const [mosaicVfovDeg, setMosaicVfovDeg] = useState(CAMERA_VFOV_DEG);
   const [focusMode, setFocusMode] = useState<FocusMode>('off');
   const [cameraZoom, setCameraZoom] = useState(0);
   const [isHoldingStable, setIsHoldingStable] = useState(false);
@@ -311,6 +322,27 @@ function GuidedCaptureScreenInner({
     framesRef.current = frames;
     capturedIdsRef.current = capturedTargetIds;
   }, [capturedTargetIds, frames]);
+
+  const mosaicEnabledRef = useRef(mosaicEnabled);
+  useEffect(() => {
+    mosaicEnabledRef.current = mosaicEnabled;
+  }, [mosaicEnabled]);
+
+  // Drop mosaic tiles whose frame was deleted, retaken or cleared (new capture session). A tile
+  // whose image is still loading when its frame appears survives, since pruning only runs here.
+  const mosaicTilesRef = useRef<MosaicTile[]>([]);
+  useEffect(() => {
+    mosaicTilesRef.current = mosaicTiles;
+  }, [mosaicTiles]);
+  useEffect(() => {
+    const live = new Set(frames.map((f) => f.id));
+    const removed = mosaicTilesRef.current.filter((t) => !live.has(t.id));
+    if (removed.length === 0) return;
+    setMosaicTiles((prev) => prev.filter((t) => live.has(t.id)));
+    // Free the bitmaps once the next render no longer draws them (a recorded picture keeps its
+    // own native reference, so this only drops ours).
+    setTimeout(() => removed.forEach((t) => t.image.dispose()), 500);
+  }, [frames]);
 
   useEffect(() => {
     if (isActive && !prewarmedEntryRef.current) {
@@ -526,6 +558,8 @@ function GuidedCaptureScreenInner({
 
       let shouldUnlockFocus = true;
       const targetKey = target.id;
+      // Camera orientation at the shutter moment: where this photo goes in the live mosaic.
+      const shotBasis = latestBasisRef.current;
       let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
       try {
         const photo = await Promise.race([
@@ -603,8 +637,10 @@ function GuidedCaptureScreenInner({
           const postLiveRoll =
             Math.abs(postLivePitch) >= 85 ? 0 : Math.round(latestRollRef.current * 10) / 10;
           const fileName = `sphere_${target.id}.jpg`;
+          const frameId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const lens = readExifLens(photo.exif);
           onCaptureFrame({
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            id: frameId,
             uri: photo.uri,
             fileName,
             mimeType: 'image/jpeg',
@@ -612,7 +648,7 @@ function GuidedCaptureScreenInner({
             height: photo.height,
             source: 'camera',
             targetId: target.id,
-            lens: readExifLens(photo.exif),
+            lens,
             angles: {
               yaw: Math.round(postRelYaw * 10) / 10,
               pitch: postLivePitch,
@@ -620,6 +656,25 @@ function GuidedCaptureScreenInner({
               targetId: target.id,
             },
           });
+          if (mosaicEnabledRef.current) {
+            if (lens?.focal35mm) {
+              setMosaicVfovDeg(photoVfovFromFocal35(lens.focal35mm, CAMERA_VFOV_DEG));
+            }
+            const orientation = exifNumber(
+              (photo.exif as Record<string, unknown> | undefined)?.Orientation
+            );
+            const { width: vw, height: vh } = viewportRef.current;
+            // Fire-and-forget: the mosaic is a visual aid and must never slow the capture loop.
+            loadMosaicTileImage(photo.uri, orientation, vh >= vw)
+              .then((image) => {
+                if (!image) return;
+                setMosaicTiles((prev) => [
+                  ...prev,
+                  { id: frameId, image, right: shotBasis.right, up: shotBasis.up, forward: shotBasis.forward },
+                ]);
+              })
+              .catch(() => {});
+          }
         }
       } catch {
         // Keep capture loop resilient if a frame fails transiently
@@ -1042,7 +1097,7 @@ function GuidedCaptureScreenInner({
   // The side comes from where the previous and next targets project on screen, so it works for
   // both vertical (same column) and horizontal (next column) steps without sign conventions.
   const onionSkin = useMemo(() => {
-    if (!onionSkinEnabled || !nearestUncaptured || viewport.width <= 0) return null;
+    if (!onionSkinEnabled || mosaicEnabled || !nearestUncaptured || viewport.width <= 0) return null;
     if (!(isApproachingTarget || isAlignedOnTarget)) return null;
     if (Math.abs(nearestUncaptured.target.pitchDeg) >= 70) return null; // poles: no clean strip
     const prev = frames[frames.length - 1];
@@ -1056,7 +1111,7 @@ function GuidedCaptureScreenInner({
     const side: 'left' | 'right' | 'top' | 'bottom' =
       Math.abs(dx) >= Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : dy < 0 ? 'top' : 'bottom';
     return { uri: prev.uri, side };
-  }, [frames, isAlignedOnTarget, isApproachingTarget, nearestUncaptured, onionSkinEnabled, projectedTargets, viewport.width]);
+  }, [frames, isAlignedOnTarget, isApproachingTarget, mosaicEnabled, nearestUncaptured, onionSkinEnabled, projectedTargets, viewport.width]);
 
   // Compute SVG directional vector track from center reticle toward nearest uncaptured target
   const guidanceVector = useMemo(() => {
@@ -1188,6 +1243,17 @@ function GuidedCaptureScreenInner({
         animateShutter={false}
         onCameraReady={() => setCameraReady(true)}
       />
+
+      {/* Live mosaic: every captured photo redrawn where it sits around the user */}
+      {mosaicEnabled ? (
+        <CaptureMosaic
+          tiles={mosaicTiles}
+          basis={latestBasisRef.current}
+          width={viewport.width}
+          height={viewport.height}
+          photoVfovDeg={mosaicVfovDeg}
+        />
+      ) : null}
 
       {/* Onion-skin: previous shot's overlapping ~35% edge strip, ghosted at 35% opacity */}
       {onionSkin ? (
@@ -1728,6 +1794,24 @@ function GuidedCaptureScreenInner({
                 name={onionSkinEnabled ? 'toggle' : 'toggle-outline'}
                 size={26}
                 color={onionSkinEnabled ? colors.accent : colors.textMuted}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() => setMosaicEnabled((v) => !v)}
+              style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: mosaicEnabled }}
+            >
+              <Ionicons name="grid-outline" size={19} color={colors.textPrimary} />
+              <View style={styles.captureMenuTextCol}>
+                <Text style={styles.captureMenuItemTitle}>Live Mosaic: {mosaicEnabled ? 'On' : 'Off'}</Text>
+                <Text style={styles.captureMenuItemSub}>Show captured photos in place as you scan</Text>
+              </View>
+              <Ionicons
+                name={mosaicEnabled ? 'toggle' : 'toggle-outline'}
+                size={26}
+                color={mosaicEnabled ? colors.accent : colors.textMuted}
               />
             </Pressable>
           </Pressable>

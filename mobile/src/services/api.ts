@@ -4,7 +4,9 @@ import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import type { AiQualityPreset, PanoramaHistoryItem, SelectedFrame, StitchResponse } from '../types';
 import { renderAndRelease } from '../utils/imageManip';
 
-export const DEFAULT_SERVER_URL = 'https://vijay-shriram157--boring360-web.us-east.modal.run';
+// Production by default; the "lab" EAS profile bakes in the staging server instead.
+export const DEFAULT_SERVER_URL =
+  process.env.EXPO_PUBLIC_SERVER_URL || 'https://vijay-shriram157--boring360-web.us-east.modal.run';
 const AI_QUALITY_STORAGE_KEY = '@boring360/ai_quality';
 const SERVER_URL_STORAGE_KEY = '@boring360/server_url';
 
