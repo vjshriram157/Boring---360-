@@ -752,6 +752,14 @@ export function stitchPanorama(
       aiQuality: AiQualityPreset;
     }) => void;
     onProgress?: (stageLabel: string, progress: number, status?: string) => void;
+    /**
+     * Optional: return the id of a session that already holds exactly these frames (uploaded while
+     * scanning), waiting for its last uploads and reporting progress. Null => normal full upload.
+     */
+    resolveSessionId?: (
+      base: string,
+      onProgress: (uploaded: number, total: number) => void
+    ) => Promise<string | null>;
   } = {}
 ): StitchUploadHandle {
   let base = activeServerUrl;
@@ -1034,6 +1042,40 @@ export function stitchPanorama(
         base = await loadServerUrl();
         const aiQuality: AiQualityPreset = callbacks.aiQuality === '4k' ? '4k' : '2k';
         const total = Math.max(1, frames.length);
+
+        // Frames already uploaded while scanning: only the stitch call is left.
+        if (callbacks.resolveSessionId) {
+          let readySessionId: string | null = null;
+          try {
+            callbacks.onUploadProgress?.(0.15, 'Finishing background upload...');
+            readySessionId = await callbacks.resolveSessionId(base, (uploaded, count) => {
+              const n = Math.max(1, count);
+              callbacks.onUploadProgress?.(0.15 + (uploaded / n) * 0.8, `Uploading ${uploaded}/${n} frames...`);
+            });
+          } catch {
+            readySessionId = null;
+          }
+          if (cancelled) throw new UploadRequestError('Stitching request cancelled.', false);
+          if (readySessionId) {
+            try {
+              callbacks.onUploadProgress?.(0.97, `Starting 360° studio...`);
+              const early = await triggerSessionStitchWithRetry(
+                readySessionId,
+                aiQuality,
+                buildPosesPayload(frames)
+              );
+              callbacks.onUploadProgress?.(1, `Uploaded ${total}/${total} frames`);
+              callbacks.onJobQueued?.({ jobId: early.jobId, serverUrl: base, aiQuality });
+              callbacks.onUploadComplete?.();
+              startPollingJob(early.jobId, early.stageLabel, early.progress);
+              return;
+            } catch (earlyErr) {
+              if (cancelled) throw earlyErr;
+              // fall through to the full upload below
+            }
+          }
+        }
+
         const preparedParts: Array<{ uri: string; name: string; type: string }> = [];
 
         callbacks.onUploadProgress?.(0.02, `Optimizing ${total} frames...`);
@@ -1167,6 +1209,91 @@ export function stitchPanorama(
 }
 
 export const startStitchUpload = stitchPanorama;
+
+/* ---------------------------------------------------------------------------------------------
+ * Building blocks for uploading frames WHILE the user is still scanning (see eagerUpload.ts).
+ * They mirror the session calls inside stitchPanorama, which stays the full-upload fallback.
+ * ------------------------------------------------------------------------------------------- */
+
+/** Open an upload session on `base`; returns its id. */
+export async function startUploadSession(
+  base: string,
+  totalFrames: number,
+  aiQuality: AiQualityPreset,
+  signal: AbortSignal
+): Promise<string> {
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt <= COLD_START_BACKOFF_MS.length; attempt++) {
+    if (signal.aborted) throw new UploadRequestError('Upload session cancelled.', false);
+    try {
+      const resp = await fetchWithTimeout(
+        `${base}/session/start`,
+        {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ total_frames: totalFrames, ai_quality: aiQuality, stitch_mode: 'auto' }),
+        },
+        SESSION_START_TIMEOUT_MS,
+        signal
+      );
+      if (!resp.ok) {
+        const errInfo = await parseErrorResponse(resp, 'Cloud studio rejected session start');
+        throw new UploadRequestError(errInfo.message, errInfo.retryable);
+      }
+      const data = (await resp.json()) as { session_id?: string };
+      if (!data || typeof data.session_id !== 'string' || !data.session_id) {
+        throw new UploadRequestError('Cloud studio did not return a session ID.', false);
+      }
+      return data.session_id;
+    } catch (err) {
+      lastErr = err;
+      const retryable = err instanceof UploadRequestError ? err.retryable : true;
+      if (!retryable || signal.aborted || attempt >= COLD_START_BACKOFF_MS.length) break;
+      await new Promise((r) => setTimeout(r, COLD_START_BACKOFF_MS[attempt]));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new UploadRequestError('Unable to reach cloud studio.', true);
+}
+
+/** Resize one captured frame for upload (temp file when `isTemp`; the caller deletes it). */
+export function prepareFrameForUpload(
+  frame: SelectedFrame,
+  index: number,
+  aiQuality: AiQualityPreset
+): Promise<{ uri: string; name: string; type: string; isTemp: boolean }> {
+  return prepareOptimizedUploadPart(frame, index, aiQuality);
+}
+
+/** Upload one prepared frame into slot `frameIndex` of a session (re-uploading a slot overwrites it). */
+export function uploadSessionFrame(
+  base: string,
+  sessionId: string,
+  frameIndex: number,
+  part: { uri: string; name: string; type: string },
+  frame: SelectedFrame,
+  timeoutMs: number,
+  signal: AbortSignal
+): Promise<Record<string, unknown>> {
+  const verifiedUri = assertReadableFrameUri(part.uri, frameIndex);
+  const formData = new FormData();
+  formData.append('file', { uri: verifiedUri, name: part.name, type: part.type } as unknown as Blob);
+  formData.append('index', String(frameIndex));
+  if (frame.angles) {
+    formData.append('yaw', String(frame.angles.yaw));
+    formData.append('pitch', String(frame.angles.pitch));
+    formData.append('roll', String(frame.angles.roll));
+    if (frame.angles.targetId) formData.append('target_id', frame.angles.targetId);
+  }
+  if (frame.lens?.focal35mm) formData.append('focal_35mm', String(frame.lens.focal35mm));
+  if (frame.lens?.focalMm) formData.append('focal_mm', String(frame.lens.focalMm));
+  return xhrMultipartPost(
+    `${base}/session/${encodeURIComponent(sessionId)}/frame`,
+    formData,
+    timeoutMs,
+    signal,
+    `Failed uploading frame ${frameIndex + 1}`
+  );
+}
 
 /**
  * Resume polling an already-queued cloud stitch job (e.g. after app reopen or resume).

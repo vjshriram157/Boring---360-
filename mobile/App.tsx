@@ -34,6 +34,7 @@ import {
   startStitchUpload,
   type StitchUploadHandle,
 } from './src/services/api';
+import { syncEagerUploads, takeEagerSession } from './src/services/eagerUpload';
 import {
   type ActiveStitchJobRecord,
   checkPersistedStitchJobStatus,
@@ -261,6 +262,12 @@ function StudioRoot() {
       return [...prev, frame];
     });
   }, []);
+
+  // Upload each guided frame in the background as soon as it is captured (stitch waits for the
+  // rest, or falls back to a full upload if the server copy doesn't match exactly).
+  useEffect(() => {
+    syncEagerUploads(frames, aiQuality);
+  }, [aiQuality, frames]);
 
   const handleResetCapture = useCallback(() => {
     setFrames([]);
@@ -523,6 +530,8 @@ function StudioRoot() {
 
       const handle = startStitchUpload(targetFrames, {
         aiQuality,
+        resolveSessionId: (base, onUploaded) =>
+          takeEagerSession(targetFrames, aiQuality, base, onUploaded),
         onUploadProgress: (fraction, stageLabel) => {
           setStitchProgress((prev) =>
             prev
