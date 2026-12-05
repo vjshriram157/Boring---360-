@@ -1,10 +1,13 @@
 import glob
+import hashlib
+import hmac
 import importlib.util
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -26,6 +29,8 @@ from ai_enhancer import (
     MAX_FINAL_OUTPUT_WIDTH,
     RealESRGANEnhancer,
 )
+from ai_enhancer import _apply_luminance_detail_and_clahe as apply_luminance_detail_pass
+import share_render
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_ROOT = Path(os.environ.get("BORING360_STORAGE_ROOT", str(BASE_DIR)))
@@ -42,7 +47,9 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
-MAX_INPUT_EDGE_PX = 2048
+# Long-edge cap for uploaded frames. 2560 keeps the app's 1600px (2.5K) / 1920px (4K) wide
+# portrait uploads (2133 / 2560 tall) at full detail instead of re-downscaling them to 2048.
+MAX_INPUT_EDGE_PX = int(os.environ.get("BORING360_MAX_INPUT_EDGE_PX", "2560"))
 MAX_OUTPUT_CANVAS_WIDTH = 2048
 FINAL_JPEG_QUALITY = 95
 
@@ -57,12 +64,15 @@ CORS(app)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # 512 MB max upload
 
 ENHANCER = RealESRGANEnhancer(BASE_DIR)
-ENHANCER.initialize()
+if os.environ.get("BORING360_LAZY_AI") != "1":
+    # Skipped on the v2 Modal web container, where RealESRGAN runs on the GPU worker instead.
+    ENHANCER.initialize()
 
 STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
 STITCH_JOB_TTL_SEC = 3600
 STITCH_RETRIEVED_GRACE_SEC = 900
+STITCH_JOB_STALE_SEC = float(os.environ.get("BORING360_JOB_STALE_SEC", "960"))
 
 _MODAL_JOBS_DICT: Any = None
 _MODAL_STORAGE_VOLUME: Any = None
@@ -356,6 +366,18 @@ def parse_angles_form_priors(
     return parse_poses_form_priors(raw_angles, filenames)
 
 
+FULL_FRAME_DIAGONAL_MM = 43.267  # 36 x 24 mm
+
+
+def hfov_from_focal35(fl35: float, width: int, height: int) -> float:
+    """Horizontal FOV (deg) of an upright width x height image from its 35mm-equivalent focal
+    length. The equivalence is defined on the diagonal, so the horizontal span is the full-frame
+    diagonal scaled by width/diagonal (36 mm for 3:2 landscape, ~26 mm for 3:4 portrait)."""
+    span_mm = FULL_FRAME_DIAGONAL_MM * width / math.hypot(width, height)
+    hfov = 2.0 * math.degrees(math.atan(span_mm / (2.0 * fl35)))
+    return round(max(35.0, min(115.0, hfov)), 1)
+
+
 def estimate_hfov_from_pil(pil_img: Image.Image, width: int, height: int) -> float:
     """
     Estimate horizontal field of view (degrees) for upright post-EXIF dimensions.
@@ -377,10 +399,7 @@ def estimate_hfov_from_pil(pil_img: Image.Image, width: int, height: int) -> flo
     aspect = width / max(1.0, float(height))
     is_portrait = height > width
     if fl35 is not None:
-        # 35mm full-frame reference width (36mm landscape, scaled by aspect in portrait)
-        sensor_span_mm = 36.0 * aspect if is_portrait else 36.0
-        hfov = 2.0 * math.degrees(math.atan(sensor_span_mm / (2.0 * fl35)))
-        return round(max(35.0, min(115.0, hfov)), 1)
+        return hfov_from_focal35(fl35, width, height)
 
     # Calibrated mobile primary camera baseline (65.0° portrait, 68.0° landscape)
     if is_portrait:
@@ -549,30 +568,76 @@ def apply_post_stitch_enhancement(
     width: int,
     height: int,
     ai_quality: str = "4k",
+    resolution: str | None = None,
+    timer: "StageTimer | None" = None,
+    native_output: bool = False,
 ) -> tuple[int, int, bool, dict[str, object]]:
     """
-    Run RealESRGAN_x2plus enhancement (4K 4096x2048 or 2K 2048x1024) on the stitched
-    panorama and save as 4:4:4 chroma JPEG (quality=95, subsampling=0).
+    Run FP16 RealESRGAN_x2plus enhancement on the stitched panorama and save as 4:4:4 chroma JPEG
+    (quality=95, subsampling=0). Full-360 output is exactly 2560x1280 by default, or 4096x2048
+    with resolution="4k". Uses the Modal GPU worker when configured, else in-process inference.
     Falls back cleanly to the stitched output if AI inference raises or times out.
     """
     bgr = cv2.imread(str(output_path))
     if bgr is None:
         return width, height, False, {"ai_fallback_reason": "Unable to decode stitched panorama."}
 
-    quality_mode = "2k" if str(ai_quality).strip().lower() == "2k" else "4k"
-    target_cap_w = 2048 if quality_mode == "2k" else MAX_FINAL_OUTPUT_WIDTH
+    res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
+    target_w, target_h = OUTPUT_RESOLUTION_PRESETS[res_key]
+    quality_mode = "4k" if res_key == "4k" else "2k"
     ai_enhanced = False
     ai_meta: dict[str, object] = {}
 
-    try:
-        enhanced_bgr, ai_meta = ENHANCER.enhance_bgr(
-            bgr,
-            is_full_360=is_full_360,
-            outscale=2,
-            tile_size=256,
-            tile_pad=16,
-            ai_quality=quality_mode,
+    if native_output:
+        # 2.5K CPU path: the canvas was already rendered at the target size by nona, so only a
+        # luminance-only CLAHE + unsharp detail pass runs (no GPU call, no upscaling).
+        t0 = time.perf_counter()
+        result_bgr = bgr
+        h0, w0 = result_bgr.shape[:2]
+        if is_full_360 and (w0, h0) != (target_w, target_h):
+            interp = cv2.INTER_AREA if w0 > target_w else cv2.INTER_LANCZOS4
+            result_bgr = cv2.resize(result_bgr, (target_w, target_h), interpolation=interp)
+        elif not is_full_360 and w0 > target_w:
+            result_bgr = cv2.resize(
+                result_bgr, (target_w, max(32, int(round(h0 * target_w / w0)))), interpolation=cv2.INTER_AREA
+            )
+        result_bgr = apply_luminance_detail_pass(result_bgr)
+        ai_meta = {
+            "ai_quality": quality_mode,
+            "ai_model": "native-2.5k+luma-detail",
+            "ai_backend": "cpu",
+            "ai_duration_ms": int(round((time.perf_counter() - t0) * 1000)),
+        }
+        out_h, out_w = result_bgr.shape[:2]
+        ai_meta["output_resolution"] = res_key
+        rgb = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb).save(
+            str(output_path), format="JPEG", quality=FINAL_JPEG_QUALITY, subsampling=0, optimize=True
         )
+        return out_w, out_h, False, ai_meta
+
+    try:
+        if _GPU_WORKER is not None:
+            ok, buf = cv2.imencode(".png", bgr, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+            if not ok:
+                raise RuntimeError("Could not encode panorama for GPU worker.")
+            t0 = time.perf_counter()
+            png_bytes, ai_meta = _GPU_WORKER.enhance.remote(buf.tobytes(), is_full_360, target_w, quality_mode)
+            if timer is not None:
+                timer.add_gpu_seconds(time.perf_counter() - t0)
+            enhanced_bgr = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if enhanced_bgr is None:
+                raise RuntimeError("GPU worker returned an undecodable image.")
+        else:
+            enhanced_bgr, ai_meta = ENHANCER.enhance_bgr(
+                bgr,
+                is_full_360=is_full_360,
+                outscale=2,
+                tile_size=256,
+                tile_pad=16,
+                ai_quality=quality_mode,
+                target_width=target_w,
+            )
         result_bgr = enhanced_bgr
         ai_enhanced = True
     except Exception as exc:
@@ -581,14 +646,20 @@ def apply_post_stitch_enhancement(
         ai_meta = {"ai_quality": quality_mode, "ai_fallback_reason": str(exc)}
 
     out_h, out_w = result_bgr.shape[:2]
-    if out_w > target_cap_w:
-        ratio = target_cap_w / float(out_w)
-        out_w = target_cap_w
-        out_h = max(2, target_cap_w // 2) if is_full_360 else max(32, int(round(out_h * ratio)))
+    if is_full_360:
+        if (out_w, out_h) != (target_w, target_h):
+            interp = cv2.INTER_AREA if out_w > target_w else cv2.INTER_CUBIC
+            result_bgr = cv2.resize(result_bgr, (target_w, target_h), interpolation=interp)
+            out_w, out_h = target_w, target_h
+    elif out_w > target_w:
+        ratio = target_w / float(out_w)
+        out_w = target_w
+        out_h = max(32, int(round(out_h * ratio)))
         result_bgr = cv2.resize(result_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
-    elif is_full_360 and out_h != out_w // 2:
-        out_h = max(2, out_w // 2)
-        result_bgr = cv2.resize(result_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    ai_meta["output_resolution"] = res_key
+    # The super-resolution output is sharpened before its final downscale to the target width,
+    # which softens it again; finish with a subtle luminance-only unsharp at the final size.
+    result_bgr = _final_luma_unsharp(result_bgr)
 
     rgb = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
     Image.fromarray(rgb).save(
@@ -600,6 +671,15 @@ def apply_post_stitch_enhancement(
     )
 
     return out_w, out_h, ai_enhanced, ai_meta
+
+
+def _final_luma_unsharp(bgr: np.ndarray, sigma: float = 0.9, amount: float = 0.18) -> np.ndarray:
+    """Subtle luminance-only unsharp mask (no chroma fringing) applied at the final output size."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_chan = lab[:, :, 0]
+    blur = cv2.GaussianBlur(l_chan, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    lab[:, :, 0] = cv2.addWeighted(l_chan, 1.0 + amount, blur, -amount, 0)
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
 _PTO_FLOAT_PATTERN = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
@@ -869,6 +949,19 @@ def _get_lama_model() -> Any | None:
             _LAMA_FAILED = True
             logger.warning("SimpleLama unavailable; skipping targeted seam healing (%s).", exc)
             return None
+
+
+def _lama_inpaint_crop(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """ai_stitcher gap filler: LaMa on one BGR crop (mask 255 = fill). Raises if LaMa is
+    unavailable so the engine falls back to Telea."""
+    lama = _get_lama_model()
+    if lama is None:
+        raise RuntimeError("LaMa unavailable")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    out = np.array(lama(Image.fromarray(rgb), Image.fromarray(mask).convert("L")).convert("RGB"), dtype=np.uint8)
+    if out.shape[:2] != bgr.shape[:2]:
+        out = cv2.resize(out, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
 
 
 def _read_remapped_tiff_with_offset(tif_path: Path) -> tuple[np.ndarray, int, int, dict[int, Any]]:
@@ -1948,6 +2041,7 @@ def detect_stitch_artifacts(
     is_full_360: bool,
     max_seam_area_fraction: float = 0.025,
     max_void_area_fraction: float = 0.12,
+    include_seam_ridges: bool = True,
 ) -> tuple[np.ndarray | None, dict[str, Any]]:
     """
     Automatically detect post-stitch artifacts to drive AI self-healing, treating two signals
@@ -2011,6 +2105,9 @@ def detect_stitch_artifacts(
     )
     seam_mask = np.zeros((h, w), dtype=bool)
     num_seam_lbl, seam_lbls, seam_stats, _ = cv2.connectedComponentsWithStats(seam_u8, connectivity=8)
+    if not include_seam_ridges:
+        # v2 pipeline: graph-cut seams + multi-band blending already handle seams; heal voids only.
+        num_seam_lbl = 0
     for lbl in range(1, num_seam_lbl):
         area = int(seam_stats[lbl, cv2.CC_STAT_AREA])
         if area < 40:
@@ -2053,11 +2150,40 @@ def detect_stitch_artifacts(
     return combined_u8, stats
 
 
+def _isolate_partial_panorama(rgba: np.ndarray) -> np.ndarray:
+    """
+    A partial (non-360) capture still sits on Hugin's full 360x180 canvas, mostly empty. Treating
+    that empty space as "voids" made LaMa/Telea smear the few covered frames across the whole
+    sphere. Instead: crop to the covered bounding box, and mark every uncovered region connected
+    to that box's border as exterior (alpha 255, pure black) so it is never inpainted and
+    `trim_black_borders` can cut the remaining black wedges. Only holes fully enclosed by real
+    coverage stay as voids (alpha 0) for healing.
+    """
+    covered = rgba[:, :, 3] >= 16
+    if not covered.any():
+        return rgba
+    rows = np.where(covered.any(axis=1))[0]
+    cols = np.where(covered.any(axis=0))[0]
+    out = rgba[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1].copy()
+
+    void = (out[:, :, 3] < 16).astype(np.uint8)
+    n_lbl, labels = cv2.connectedComponents(void, connectivity=8)
+    if n_lbl > 1:
+        border = np.unique(
+            np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])
+        )
+        exterior = np.isin(labels, border[border > 0])
+        out[exterior, :3] = 0
+        out[exterior, 3] = 255
+    return out
+
+
 def inpaint_tiny_pinholes(
     stitched_tif_path: Path,
     output_jpg_path: Path,
     seam_defect_mask: np.ndarray | None = None,
     is_full_360: bool = False,
+    voids_only: bool = False,
 ) -> tuple[int, int, dict[str, Any]]:
     """
     Convert enblend's RGBA TIFF to 4:4:4 JPEG, automatically detect post-stitch artifacts
@@ -2068,11 +2194,16 @@ def inpaint_tiny_pinholes(
     with Image.open(stitched_tif_path) as pil_img:
         rgba = np.array(pil_img.convert("RGBA"), dtype=np.uint8)
 
+    if not is_full_360:
+        rgba = _isolate_partial_panorama(rgba)
+
     h, w = rgba.shape[:2]
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha = rgba[:, :, 3]
 
-    artifact_mask, ai_healing_stats = detect_stitch_artifacts(bgr, alpha, is_full_360=is_full_360)
+    artifact_mask, ai_healing_stats = detect_stitch_artifacts(
+        bgr, alpha, is_full_360=is_full_360, include_seam_ridges=not voids_only
+    )
 
     combined_mask: np.ndarray | None = None
     if seam_defect_mask is not None:
@@ -2100,6 +2231,1103 @@ def inpaint_tiny_pinholes(
     return w, h, ai_healing_stats
 
 
+# ---------------------------------------------------------------------------------------------
+# v2 deterministic 2K pipeline: pre-filter -> LightGlue CPs -> graph-cut seams + multi-band
+# blending -> void-only healing -> FP16 RealESRGAN -> GPano XMP, with per-stage cost telemetry.
+# ---------------------------------------------------------------------------------------------
+
+OUTPUT_RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
+    "2.5k": (2560, 1280),
+    "4k": (4096, 2048),
+}
+DEFAULT_OUTPUT_RESOLUTION = "2.5k"
+
+# Modal list prices (USD per second). Override via env when Modal pricing changes.
+MODAL_CPU_CORE_USD_PER_SEC = float(os.environ.get("MODAL_CPU_CORE_USD_PER_SEC", "0.0000131"))
+MODAL_MEM_GIB_USD_PER_SEC = float(os.environ.get("MODAL_MEM_GIB_USD_PER_SEC", "0.00000222"))
+MODAL_GPU_USD_PER_SEC = {
+    "T4": float(os.environ.get("MODAL_T4_USD_PER_SEC", "0.000164")),
+    "L4": float(os.environ.get("MODAL_L4_USD_PER_SEC", "0.000222")),
+}
+USD_TO_INR = float(os.environ.get("USD_TO_INR", "88.0"))
+HUGIN_PHOTOMETRIC = os.environ.get("BORING360_HUGIN_PHOTOMETRIC") == "1"
+# 2.5K renders natively on CPU (no GPU super-resolution). Set to "0" to use RealESRGAN for 2.5K.
+NATIVE_2K_OUTPUT = os.environ.get("BORING360_NATIVE_2K", "1") != "0"
+SEAM_COST_DEFAULT = os.environ.get("BORING360_SEAM_COST", "color")
+# Stitch engine: "hugin" (default, current production pipeline) or "ai" (ai_stitcher/: ALIKED +
+# LightGlue, LoFTR fallback, pure cv2.detail composition). Per-job override: options["engine"].
+STITCH_ENGINE_DEFAULT = os.environ.get("BORING360_STITCH_ENGINE", "hugin")
+# Engine for 4K jobs (defaults to the global engine). Production sets "ai": native 4096x2048 from
+# source pixels in ~36s / Rs0.75 on T4 vs 75-97s / Rs1.5-2.0 for Hugin (ai_stitcher/README.md).
+STITCH_ENGINE_4K_DEFAULT = os.environ.get("BORING360_STITCH_ENGINE_4K", STITCH_ENGINE_DEFAULT)
+# Width the graph-cut seam finder works at. 0 = full canvas resolution (2560 for 2.5K, 2048 for
+# the 4K pre-upscale canvas), so seams are routed around ring lights / monitor edges at the
+# resolution they're rendered at; the old 1280px shortcut let seams cut through thin objects.
+SEAM_WORK_WIDTH = int(os.environ.get("BORING360_SEAM_WORK_WIDTH", "1280"))
+# Below this pitch the floor is owned by one frame at a time (no slicing of feet/chair base).
+# Set to -90 to disable.
+NADIR_OWNER_PITCH = float(os.environ.get("BORING360_NADIR_OWNER_PITCH", "-60"))
+# Keep each job's input frames + gyro poses so captures can be replayed through pipeline
+# changes without re-shooting. Oldest archives are pruned. On in staging and production.
+KEEP_JOB_INPUTS = os.environ.get("BORING360_KEEP_INPUTS") == "1"
+KEEP_JOB_INPUTS_MAX = int(os.environ.get("BORING360_KEEP_INPUTS_MAX", "20"))
+# POST /replay/<job_id> is unauthenticated and spends a stitch, so it is a separate switch:
+# on in staging (defaults to KEEP_INPUTS), off in production, whose archives are replayed by
+# copying them to the staging volume.
+REPLAY_ENABLED = os.environ.get("BORING360_REPLAY", "1" if KEEP_JOB_INPUTS else "0") == "1"
+
+
+# nona interpolator (PTO `m` line `i`): 0 poly3/bicubic (Hugin default), 1 spline16, 2 spline36,
+# 3 sinc256 (Lanczos-class windowed sinc, sharpest), 4 spline64, 7 sinc1024.
+NONA_INTERPOLATOR = int(os.environ.get("BORING360_NONA_INTERP", "0"))
+# Render 4K natively at 4096x2048 with nona instead of RealESRGAN-upscaling a 2048 canvas.
+# Replay of 11a73b753fa1: native laplacian_var 6497 vs ESRGAN 1347 (ESRGAN smears fine detail)
+# and Rs1.05 vs Rs1.56 (no T4 cold start). Set BORING360_NATIVE_4K=0 to restore the ESRGAN path.
+NATIVE_4K_OUTPUT = os.environ.get("BORING360_NATIVE_4K", "1") != "0"
+
+
+class _SkipOpenCvBlend(Exception):
+    """Internal: route blending straight to enblend."""
+
+
+def _set_pto_interpolator(pto_path: Path, interp: int) -> None:
+    """Set nona's interpolator via the PTO `m` line (`i<n>`), adding the line if missing."""
+    lines = pto_path.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("m "):
+            if re.search(r"(?<=\s)i\d+\b", line):
+                lines[i] = re.sub(r"(?<=\s)i\d+\b", f"i{interp}", line)
+            else:
+                lines[i] = f"{line} i{interp}"
+            break
+    else:
+        idx = next((k for k, l in enumerate(lines) if l.startswith("p ")), len(lines) - 1)
+        lines.insert(idx + 1, f"m i{interp}")
+    pto_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _input_archive_root() -> Path:
+    return STORAGE_ROOT / "inputs"
+
+
+def _archive_job_inputs(
+    job_id: str,
+    names: list[str],
+    paths: list[Path],
+    hfovs: list[float],
+    priors: list[tuple[float, float, float] | None],
+    ai_quality: str,
+    resolution: str | None,
+) -> None:
+    try:
+        root = _input_archive_root()
+        dest = root / job_id
+        dest.mkdir(parents=True, exist_ok=True)
+        for name, path in zip(names, paths):
+            shutil.copy2(path, dest / name)
+        (dest / "inputs.json").write_text(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "created_at": time.time(),
+                    "names": names,
+                    "hfovs": hfovs,
+                    "priors": [list(p) if p is not None else None for p in priors],
+                    "ai_quality": ai_quality,
+                    "resolution": resolution,
+                }
+            ),
+            encoding="utf-8",
+        )
+        archives = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
+        for old in archives[:-KEEP_JOB_INPUTS_MAX]:
+            shutil.rmtree(old, ignore_errors=True)
+        _commit_modal_storage()
+    except Exception as exc:
+        logger.warning("Job %s input archiving skipped: %s", job_id, exc)
+GPU_SCALEDOWN_SEC = float(os.environ.get("BORING360_GPU_SCALEDOWN_SEC", "2"))
+STITCH_SCALEDOWN_SEC = float(os.environ.get("BORING360_STITCH_SCALEDOWN_SEC", "0"))
+COST_BUDGET_INR = float(os.environ.get("COST_BUDGET_INR", "1.0"))
+WEB_CPU_CORES = float(os.environ.get("BORING360_WEB_CPU_CORES", "8"))
+WEB_MEM_GIB = float(os.environ.get("BORING360_WEB_MEM_GIB", "8"))
+GPU_KIND = os.environ.get("BORING360_GPU_KIND", "T4")
+GPU_WORKER_CPU_CORES = float(os.environ.get("BORING360_GPU_CPU_CORES", "2"))
+GPU_WORKER_MEM_GIB = float(os.environ.get("BORING360_GPU_MEM_GIB", "8"))
+
+# Optional Modal GPU worker (set by modal_app_staging.configure). When unset, everything runs
+# in-process (local dev / CPU-only deployments) with identical outputs.
+_GPU_WORKER: Any = None
+
+
+def configure_gpu_worker(worker: Any) -> None:
+    global _GPU_WORKER
+    _GPU_WORKER = worker
+
+
+# Optional durable job launcher (set by modal_app_staging). When set, stitch jobs are handed to
+# a separately spawned Modal function call instead of an in-process daemon thread, so a web
+# container scale-down or redeploy can no longer kill an in-flight stitch. Job state already
+# lives in the shared modal.Dict and frames/outputs on the shared modal.Volume.
+_JOB_LAUNCHER: Any = None
+
+
+def configure_job_launcher(launcher: Any) -> None:
+    global _JOB_LAUNCHER
+    _JOB_LAUNCHER = launcher
+
+
+def _launch_stitch_job(args: tuple[Any, ...]) -> str:
+    """Start `_run_stitch_job(*args)` durably when configured, else on a daemon thread."""
+    if _JOB_LAUNCHER is not None:
+        _commit_modal_storage()  # frames must be visible to the worker container
+        _JOB_LAUNCHER(*args)
+        return "spawned"
+    threading.Thread(target=_run_stitch_job, args=args, daemon=True).start()
+    return "thread"
+
+
+def normalize_output_resolution(raw: Any) -> str:
+    value = str(raw or "").strip().lower().replace("×", "x")
+    if value in {"4k", "4096", "4096x2048", "uhd"}:
+        return "4k"
+    return DEFAULT_OUTPUT_RESOLUTION
+
+
+class StageTimer:
+    """Wall-clock timing per pipeline stage (ms), plus GPU seconds consumed by remote calls."""
+
+    def __init__(self) -> None:
+        self.start = time.perf_counter()
+        self.stages_ms: dict[str, int] = {}
+        self.gpu_seconds = 0.0
+        self.gpu_calls = 0
+
+    def stage(self, name: str) -> "_StageCtx":
+        return _StageCtx(self, name)
+
+    def add_gpu_seconds(self, seconds: float) -> None:
+        self.gpu_seconds += max(0.0, float(seconds))
+        self.gpu_calls += 1
+
+    def total_ms(self) -> int:
+        return int(round((time.perf_counter() - self.start) * 1000))
+
+
+class _StageCtx:
+    def __init__(self, timer: StageTimer, name: str) -> None:
+        self.timer = timer
+        self.name = name
+        self.t0 = 0.0
+
+    def __enter__(self) -> "_StageCtx":
+        self.t0 = time.perf_counter()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        ms = int(round((time.perf_counter() - self.t0) * 1000))
+        self.timer.stages_ms[self.name] = self.timer.stages_ms.get(self.name, 0) + ms
+
+
+def estimate_job_cost(timer: StageTimer) -> dict[str, Any]:
+    """
+    Estimate per-sphere Modal spend: the CPU stitch container is billed for the whole job wall
+    time, the GPU worker for the seconds its remote calls took (round-trip, including any cold
+    start). `worst_case` additionally charges the GPU's idle keep-alive tail (scaledown window)
+    after every call, i.e. the cost when no other job shares that warm GPU container.
+    """
+    wall_s = timer.total_ms() / 1000.0
+    cpu_usd = wall_s * (WEB_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + WEB_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC)
+    gpu_rate = MODAL_GPU_USD_PER_SEC.get(GPU_KIND.upper(), MODAL_GPU_USD_PER_SEC["T4"])
+    gpu_rate_total = gpu_rate + GPU_WORKER_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + GPU_WORKER_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
+    gpu_usd = timer.gpu_seconds * gpu_rate_total
+    idle_s = GPU_SCALEDOWN_SEC * timer.gpu_calls if _GPU_WORKER is not None else 0.0
+    idle_usd = idle_s * gpu_rate_total
+    # The stitch container's own keep-alive tail after the job finishes
+    idle_usd += STITCH_SCALEDOWN_SEC * (
+        WEB_CPU_CORES * MODAL_CPU_CORE_USD_PER_SEC + WEB_MEM_GIB * MODAL_MEM_GIB_USD_PER_SEC
+    )
+    total_usd = cpu_usd + gpu_usd
+    total_inr = total_usd * USD_TO_INR
+    worst_inr = (total_usd + idle_usd) * USD_TO_INR
+    return {
+        "wall_seconds": round(wall_s, 2),
+        "gpu_seconds": round(timer.gpu_seconds, 2),
+        "gpu_calls": timer.gpu_calls,
+        "gpu_kind": GPU_KIND if _GPU_WORKER is not None else "none (in-process)",
+        "cpu_usd": round(cpu_usd, 5),
+        "gpu_usd": round(gpu_usd, 5),
+        "total_usd": round(total_usd, 5),
+        "total_inr": round(total_inr, 3),
+        "gpu_idle_tail_seconds_max": round(idle_s, 1),
+        "worst_case_inr": round(worst_inr, 3),
+        "budget_inr": COST_BUDGET_INR,
+        "within_budget": total_inr <= COST_BUDGET_INR,
+        "within_budget_worst_case": worst_inr <= COST_BUDGET_INR,
+        "usd_to_inr": USD_TO_INR,
+    }
+
+
+def _load_gray_small(path: Path, max_edge: int = 512) -> np.ndarray | None:
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    scale = max_edge / float(max(h, w))
+    if scale < 1.0:
+        img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    return img
+
+
+def _global_ssim(a: np.ndarray, b: np.ndarray) -> float:
+    """Mean SSIM of two equally-sized grayscale images (Gaussian-window, Wang et al. constants)."""
+    a_f = a.astype(np.float64)
+    b_f = b.astype(np.float64)
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    mu_a = cv2.GaussianBlur(a_f, (11, 11), 1.5)
+    mu_b = cv2.GaussianBlur(b_f, (11, 11), 1.5)
+    var_a = cv2.GaussianBlur(a_f * a_f, (11, 11), 1.5) - mu_a * mu_a
+    var_b = cv2.GaussianBlur(b_f * b_f, (11, 11), 1.5) - mu_b * mu_b
+    cov = cv2.GaussianBlur(a_f * b_f, (11, 11), 1.5) - mu_a * mu_b
+    ssim_map = ((2 * mu_a * mu_b + c1) * (2 * cov + c2)) / ((mu_a**2 + mu_b**2 + c1) * (var_a + var_b + c2))
+    return float(ssim_map.mean())
+
+
+def _orb_overlap_fraction(gray_a: np.ndarray, gray_b: np.ndarray, orb: Any) -> float | None:
+    """Fraction of frame B covered by frame A under an ORB+MAGSAC homography (None if unreliable)."""
+    kp_a, des_a = orb.detectAndCompute(gray_a, None)
+    kp_b, des_b = orb.detectAndCompute(gray_b, None)
+    if des_a is None or des_b is None or len(kp_a) < 20 or len(kp_b) < 20:
+        return None
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(des_a, des_b)
+    if len(matches) < 20:
+        return None
+    src = np.float32([kp_a[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
+    dst = np.float32([kp_b[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
+    H, inliers = cv2.findHomography(src, dst, cv2.USAC_MAGSAC, 4.0)
+    if H is None or inliers is None or int(inliers.sum()) < 15 or inliers.mean() < 0.35:
+        return None
+    ha, wa = gray_a.shape[:2]
+    hb, wb = gray_b.shape[:2]
+    corners_a = np.float32([[0, 0], [wa, 0], [wa, ha], [0, ha]]).reshape(-1, 1, 2)
+    warped = cv2.perspectiveTransform(corners_a, H).reshape(-1, 2).astype(np.float32)
+    if not cv2.isContourConvex(warped.reshape(-1, 1, 2)):
+        return None
+    rect_b = np.float32([[0, 0], [wb, 0], [wb, hb], [0, hb]])
+    inter_area, _ = cv2.intersectConvexConvex(warped, rect_b)
+    return float(max(0.0, min(1.0, inter_area / float(wb * hb))))
+
+
+def prefilter_frames(
+    image_paths: list[Path],
+    hfovs: list[float],
+    priors: list[tuple[float, float, float] | None],
+    redundancy_threshold: float = 0.88,
+) -> tuple[list[int], dict[str, Any]]:
+    """
+    Drop motion-blurred and near-duplicate frames before stitching while preserving coverage.
+
+    * Sharpness = variance of the Laplacian on a 512px grayscale copy. A frame is "blurry" when it
+      falls below max(12, 35% of the capture's median sharpness). It is only dropped if another
+      kept frame centred within half an HFOV of it covers the same view (gyro priors), so a blurry
+      but unique view is never lost.
+    * Redundancy = fraction of one frame covered by its neighbour under an ORB + USAC_MAGSAC
+      homography (falls back to global SSIM only when gyro priors confirm the two frames point the
+      same way). Above `redundancy_threshold` (88%) the less sharp frame of the pair is dropped.
+    * At most 40% of frames are ever pruned, and at least 2 are always kept.
+    Returns (kept_indices, report).
+    """
+    n = len(image_paths)
+    report: dict[str, Any] = {"input_frames": n, "pruned": [], "kept_frames": n}
+    if n <= 3:
+        return list(range(n)), report
+
+    grays = [_load_gray_small(p) for p in image_paths]
+    sharpness = [
+        float(cv2.Laplacian(g, cv2.CV_64F).var()) if g is not None else 0.0 for g in grays
+    ]
+    # Fine/coarse detail ratio: blur removes fine detail relative to coarse detail, whereas a
+    # sharp plain wall is low at every scale. Separates "blurry" from merely "low texture".
+    detail_ratio = [
+        (s / max(1e-3, float(cv2.Laplacian(cv2.pyrDown(g), cv2.CV_64F).var()))) if g is not None else 0.0
+        for s, g in zip(sharpness, grays)
+    ]
+    median_sharp = statistics.median(sharpness) if sharpness else 0.0
+    median_ratio = statistics.median(detail_ratio) if detail_ratio else 0.0
+    # Relative to this capture's own median, so plain-wall/floor captures aren't judged by a
+    # textured room's standard. 25% (was 35%) keeps borderline-sharp frames that matter for
+    # coverage (e.g. a desk frame at 34% of the median). Severe blur (<10% of median) may be
+    # dropped with a looser coverage check; ordinary blur needs a close, sharp substitute.
+    blur_threshold = max(12.0, 0.25 * median_sharp)
+    severe_threshold = max(6.0, 0.10 * median_sharp)
+    ratio_threshold = 0.6 * median_ratio
+
+    def is_blurry(k: int) -> bool:
+        return sharpness[k] < blur_threshold and detail_ratio[k] < ratio_threshold
+    has_priors = sum(1 for p in priors if p is not None) >= max(2, int(0.7 * n))
+    median_hfov = statistics.median(hfovs) if hfovs else 65.0
+
+    def prior_dist(i: int, j: int) -> float | None:
+        if priors[i] is None or priors[j] is None:
+            return None
+        return _frame_spherical_distance_deg(priors[i][0], priors[i][1], priors[j][0], priors[j][1])
+
+    max_drops = int(0.4 * n)
+    dropped: dict[int, str] = {}
+
+    def can_drop() -> bool:
+        return len(dropped) < max_drops and (n - len(dropped)) > 2
+
+    # 1. Near-duplicates
+    orb = cv2.ORB_create(nfeatures=600)
+    candidate_pairs: list[tuple[int, int]] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = prior_dist(i, j)
+            if has_priors:
+                if d is not None and d <= 0.35 * median_hfov:
+                    candidate_pairs.append((i, j))
+            elif j == i + 1:
+                candidate_pairs.append((i, j))
+    for i, j in candidate_pairs:
+        if i in dropped or j in dropped or not can_drop():
+            continue
+        gi, gj = grays[i], grays[j]
+        if gi is None or gj is None:
+            continue
+        overlap = _orb_overlap_fraction(gi, gj, orb)
+        overlap_rev = _orb_overlap_fraction(gj, gi, orb) if overlap is not None else None
+        redundancy: float | None = None
+        method = "orb_homography"
+        if overlap is not None and overlap_rev is not None:
+            redundancy = min(overlap, overlap_rev)
+        else:
+            d = prior_dist(i, j)
+            if d is not None and d <= 0.2 * median_hfov and gi.shape == gj.shape:
+                redundancy = _global_ssim(gi, gj)
+                method = "ssim"
+        if redundancy is not None and redundancy > redundancy_threshold:
+            loser = i if sharpness[i] < sharpness[j] else j
+            keeper = j if loser == i else i
+            dropped[loser] = f"near-duplicate of frame {keeper} ({method} {redundancy:.2f})"
+
+    # 2. Motion blur (coverage-preserving)
+    for idx in sorted(range(n), key=lambda k: sharpness[k]):
+        if idx in dropped or not is_blurry(idx) or not can_drop():
+            continue
+        covered_by: int | None = None
+        cover_radius = 0.5 if sharpness[idx] < severe_threshold else 0.35
+        if has_priors:
+            for other in range(n):
+                if other == idx or other in dropped:
+                    continue
+                d = prior_dist(idx, other)
+                if d is not None and d <= cover_radius * median_hfov and not is_blurry(other):
+                    covered_by = other
+                    break
+        elif sharpness[idx] < 0.15 * median_sharp and n >= 8:
+            prev_ok = idx - 1 >= 0 and (idx - 1) not in dropped
+            next_ok = idx + 1 < n and (idx + 1) not in dropped
+            if prev_ok and next_ok:
+                covered_by = idx + 1
+        if covered_by is not None:
+            dropped[idx] = (
+                f"motion blur (laplacian var {sharpness[idx]:.1f} < {blur_threshold:.1f}, "
+                f"detail ratio {detail_ratio[idx]:.2f} < {ratio_threshold:.2f}); "
+                f"coverage kept by frame {covered_by}"
+            )
+
+    kept = [i for i in range(n) if i not in dropped]
+    pruned = [
+        {
+            "index": i,
+            "file": image_paths[i].name,
+            "sharpness": round(sharpness[i], 1),
+            "detail_ratio": round(detail_ratio[i], 2),
+            "reason": dropped[i],
+        }
+        for i in sorted(dropped)
+    ]
+    for entry in pruned:
+        logger.info("Pre-filter pruned frame %d (%s): %s", entry["index"], entry["file"], entry["reason"])
+    report.update(
+        {
+            "pruned": pruned,
+            "kept_frames": len(kept),
+            "median_sharpness": round(median_sharp, 1),
+            "blur_threshold": round(blur_threshold, 1),
+        }
+    )
+    return kept, report
+
+
+def _select_match_pairs(
+    priors: list[tuple[float, float, float] | None],
+    hfovs: list[float],
+    max_neighbors: int = 6,
+) -> list[tuple[int, int]]:
+    """
+    Choose frame pairs worth matching. With gyro priors: each frame's nearest neighbours on the
+    sphere within ~1.2 HFOV (covers the +/-36 deg pitch rings and the 0/360 deg yaw wrap, since
+    distance is great-circle). Without priors: sequential i->i+1, i->i+2 plus the loop closure.
+    """
+    n = len(priors)
+    pairs: set[tuple[int, int]] = set()
+    has_priors = sum(1 for p in priors if p is not None) >= max(2, int(0.7 * n))
+    median_hfov = statistics.median(hfovs) if hfovs else 65.0
+    if has_priors:
+        max_dist = min(85.0, max(50.0, 1.2 * median_hfov))
+        for i in range(n):
+            if priors[i] is None:
+                continue
+            dists = []
+            for j in range(n):
+                if j == i or priors[j] is None:
+                    continue
+                d = _frame_spherical_distance_deg(priors[i][0], priors[i][1], priors[j][0], priors[j][1])
+                if d <= max_dist:
+                    dists.append((d, j))
+            for _, j in sorted(dists)[:max_neighbors]:
+                pairs.add((min(i, j), max(i, j)))
+        # Frames without priors still get sequential neighbours
+        for i in range(n):
+            if priors[i] is None:
+                for j in (i - 1, i + 1):
+                    if 0 <= j < n:
+                        pairs.add((min(i, j), max(i, j)))
+    else:
+        for i in range(n):
+            for step in (1, 2):
+                j = i + step
+                if j < n:
+                    pairs.add((i, j))
+        if n >= 4:
+            pairs.add((0, n - 1))
+    return sorted(pairs)
+
+
+def _run_deep_matching(
+    image_paths: list[Path],
+    pairs: list[tuple[int, int]],
+    timer: StageTimer | None,
+) -> tuple[list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]], list[float], str]:
+    """Run SuperPoint+LightGlue (remote GPU worker when configured), returning full-res coords."""
+    import deep_matcher
+
+    encoded: list[bytes] = []
+    scales: list[float] = []
+    for path in image_paths:
+        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Unreadable frame {path.name}")
+        h, w = img.shape[:2]
+        scale = min(1.0, deep_matcher.MATCH_WORK_EDGE_PX / float(max(h, w)))
+        if scale < 1.0:
+            img = cv2.resize(img, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            raise RuntimeError(f"Could not encode frame {path.name}")
+        encoded.append(buf.tobytes())
+        scales.append(scale)
+
+    t0 = time.perf_counter()
+    if _GPU_WORKER is not None:
+        result = _GPU_WORKER.match_frames.remote(encoded, pairs)
+        if timer is not None:
+            timer.add_gpu_seconds(time.perf_counter() - t0)
+    else:
+        if not deep_matcher.is_available():
+            raise RuntimeError("lightglue is not installed")
+        result = deep_matcher.match_frames(encoded, pairs)
+
+    rescaled = []
+    for i, j, p0, p1, scores in result["pairs"]:
+        rescaled.append((i, j, p0 / scales[i], p1 / scales[j], scores))
+    return rescaled, scales, str(result.get("device", "?"))
+
+
+def inject_lightglue_control_points(
+    pto_path: Path,
+    image_paths: list[Path],
+    priors: list[tuple[float, float, float] | None],
+    hfovs: list[float],
+    timer: StageTimer | None = None,
+    max_cps_per_pair: int = 40,
+    min_inliers: int = 12,
+) -> dict[str, Any]:
+    """
+    Match neighbouring frames with SuperPoint+LightGlue, reject outliers with a USAC_MAGSAC
+    homography (valid for a rotating camera), and append the verified inliers to the `.pto` as
+    `c` control-point lines (spatially thinned to `max_cps_per_pair` per pair).
+    """
+    pairs = _select_match_pairs(priors, hfovs)
+    raw_pairs, _, device = _run_deep_matching(image_paths, pairs, timer)
+
+    c_lines: list[str] = []
+    linked_pairs = 0
+    links_per_image = [0] * len(image_paths)
+    for i, j, pts_i, pts_j, scores in raw_pairs:
+        if len(pts_i) < min_inliers:
+            continue
+        H, inlier_mask = cv2.findHomography(
+            pts_i.reshape(-1, 1, 2), pts_j.reshape(-1, 1, 2), cv2.USAC_MAGSAC, 3.0, confidence=0.999, maxIters=5000
+        )
+        if H is None or inlier_mask is None:
+            continue
+        inl = inlier_mask.ravel().astype(bool)
+        if int(inl.sum()) < min_inliers:
+            continue
+        in_i, in_j, in_s = pts_i[inl], pts_j[inl], scores[inl]
+
+        # Spatially thin: keep the best-scoring match per 8x8 grid cell over frame i, then top-N
+        h_i = max(1.0, float(in_i[:, 1].max()) + 1.0)
+        w_i = max(1.0, float(in_i[:, 0].max()) + 1.0)
+        cell_best: dict[tuple[int, int], int] = {}
+        for k in range(len(in_i)):
+            cell = (int(in_i[k, 0] / w_i * 8), int(in_i[k, 1] / h_i * 8))
+            if cell not in cell_best or in_s[k] > in_s[cell_best[cell]]:
+                cell_best[cell] = k
+        chosen = sorted(cell_best.values(), key=lambda k: -float(in_s[k]))[:max_cps_per_pair]
+        for k in chosen:
+            c_lines.append(
+                f"c n{i} N{j} x{in_i[k, 0]:.3f} y{in_i[k, 1]:.3f} X{in_j[k, 0]:.3f} Y{in_j[k, 1]:.3f} t0"
+            )
+        links_per_image[i] += len(chosen)
+        links_per_image[j] += len(chosen)
+        linked_pairs += 1
+
+    if c_lines:
+        text = pto_path.read_text(encoding="utf-8", errors="ignore").rstrip("\n")
+        pto_path.write_text(text + "\n" + "\n".join(c_lines) + "\n", encoding="utf-8")
+
+    stats = {
+        "pairs_considered": len(pairs),
+        "pairs_linked": linked_pairs,
+        "control_points": len(c_lines),
+        "weakly_linked_frames": [k for k, c in enumerate(links_per_image) if c < 6],
+        "device": device,
+    }
+    logger.info("LightGlue control points: %s", stats)
+    return stats
+
+
+def _extrapolate_outside_mask(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """
+    Fill pixels outside `mask` with a smooth extrapolation of the masked content (push-pull
+    pyramid fill). The multi-band blender's low-frequency bands reach tens of pixels past each
+    mask edge; with black padding that bleeds in as dark halos along frame boundaries.
+    """
+    valid = (mask > 0).astype(np.float32)
+    if valid.all():
+        return bgr
+    img = bgr.astype(np.float32) * valid[..., None]
+    levels = [(img, valid)]
+    cur_img, cur_w = img, valid
+    while min(cur_w.shape[:2]) > 8:
+        cur_img = cv2.pyrDown(cur_img)
+        cur_w = cv2.pyrDown(cur_w)
+        levels.append((cur_img, cur_w))
+    # Pull back up: at each level, holes take the normalized colour from the coarser level
+    filled = levels[-1][0] / np.maximum(levels[-1][1], 1e-4)[..., None]
+    for lvl_img, lvl_w in reversed(levels[:-1]):
+        up = cv2.pyrUp(filled, dstsize=(lvl_img.shape[1], lvl_img.shape[0]))
+        norm = lvl_img / np.maximum(lvl_w, 1e-4)[..., None]
+        a = np.clip(lvl_w * 4.0, 0.0, 1.0)[..., None]
+        filled = norm * a + up * (1.0 - a)
+    out = bgr.astype(np.float32).copy()
+    out[valid == 0] = filled[valid == 0]
+    return np.clip(out, 0, 255)
+
+
+def _topup_neighbour_subset(
+    weak: list[int],
+    priors: list[tuple[float, float, float] | None],
+    n: int,
+    max_yaw_deg: float = 60.0,
+    max_pitch_deg: float = 45.0,
+) -> list[int]:
+    """Weakly linked frames plus their neighbours within +/-60 deg yaw and +/-45 deg pitch."""
+    subset = set(weak)
+    for w in weak:
+        pw = priors[w] if w < len(priors) else None
+        if pw is None:
+            subset.update(k % n for k in (w - 2, w - 1, w + 1, w + 2))
+            continue
+        for j in range(n):
+            pj = priors[j]
+            if j == w or pj is None:
+                continue
+            pitch_ok = abs(pj[1] - pw[1]) <= max_pitch_deg
+            # Near the poles yaw is meaningless, so pitch proximity alone decides
+            near_pole = abs(pj[1]) >= 65.0 or abs(pw[1]) >= 65.0
+            yaw_ok = near_pole or abs(_wrap_angle_deg(pj[0] - pw[0])) <= max_yaw_deg
+            if pitch_ok and yaw_ok:
+                subset.add(j)
+    return sorted(subset)
+
+
+def _resolve_pto_image_lines(i_lines: list[str]) -> list[str]:
+    """Replace `name=K` lens links (e.g. `v=0`) with image K's explicit values."""
+    tokens = [line.split() for line in i_lines]
+    resolved: list[str] = []
+    for toks in tokens:
+        out: list[str] = []
+        for tok in toks:
+            m = re.fullmatch(r"([A-Za-z]+)=(\d+)", tok)
+            if m and int(m.group(2)) < len(tokens):
+                name = m.group(1)
+                ref = next(
+                    (t for t in tokens[int(m.group(2))] if re.fullmatch(rf"{name}{_PTO_FLOAT_PATTERN}", t)),
+                    None,
+                )
+                out.append(ref if ref is not None else tok)
+            else:
+                out.append(tok)
+        resolved.append(" ".join(out))
+    return resolved
+
+
+def _targeted_cpfind_topup(
+    cpfind_bin: str,
+    pto_path: Path,
+    job_dir: Path,
+    weak: list[int],
+    priors: list[tuple[float, float, float] | None],
+    n: int,
+) -> dict[str, Any]:
+    """
+    Run cpfind on a sub-project containing only the weak frames and their neighbours, then
+    append the control points that touch a weak frame back into the main project (re-indexed).
+    """
+    subset = _topup_neighbour_subset(weak, priors, n)
+    lines = pto_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    i_lines = [ln for ln in lines if ln.startswith("i ")]
+    header = [ln for ln in lines if ln.startswith(("p ", "m "))]
+    resolved = _resolve_pto_image_lines(i_lines)
+    sub_lines = header + [resolved[k] for k in subset]
+    sub_in = job_dir / "topup_in.pto"
+    sub_out = job_dir / "topup_out.pto"
+    sub_in.write_text("\n".join(sub_lines) + "\n", encoding="utf-8")
+    use_prealigned = all(priors[k] is not None for k in subset)
+    run_cli(
+        [
+            cpfind_bin,
+            *(["--prealigned"] if use_prealigned else []),
+            "--ransaciter=2000",
+            "--ransacdist=35",
+            "--sieve1size=150",
+            "-o",
+            sub_out.name,
+            sub_in.name,
+        ],
+        cwd=job_dir,
+    )
+    weak_set = set(weak)
+    added: list[str] = []
+    for ln in sub_out.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = re.match(r"c n(\d+) N(\d+) (.*)$", ln)
+        if not m:
+            continue
+        a, b = subset[int(m.group(1))], subset[int(m.group(2))]
+        if a in weak_set or b in weak_set:
+            added.append(f"c n{a} N{b} {m.group(3)}")
+    if added:
+        text = pto_path.read_text(encoding="utf-8", errors="ignore").rstrip("\n")
+        pto_path.write_text(text + "\n" + "\n".join(added) + "\n", encoding="utf-8")
+    sub_in.unlink(missing_ok=True)
+    sub_out.unlink(missing_ok=True)
+    stats = {"weak_frames": weak, "subset_frames": len(subset), "control_points_added": len(added), "prealigned": use_prealigned}
+    logger.info("Targeted cpfind top-up: %s", stats)
+    return stats
+
+
+def blend_remapped_with_seams(
+    remapped_tifs: list[Path],
+    canvas_w: int,
+    canvas_h: int,
+    is_full_360: bool,
+    seam_cost: str = "color",
+    seam_work_width: int = 1280,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """
+    Composite nona's remapped RGBA frames with OpenCV graph-cut seam finding + multi-band
+    Laplacian blending, so seams route through low-difference regions (around furniture and door
+    frames rather than through them).
+
+    1. Each frame is un-premultiplied and only its solid core (alpha >= 240, eroded 2px) is used.
+    2. Sequential per-channel RGB gain normalization ([0.78, 1.28]) against already-placed frames.
+    3. Seams via GraphCutSeamFinder('COST_COLOR') at `seam_work_width`, falling back to
+       DpSeamFinder('COLOR') then Voronoi.
+    4. detail_MultiBandBlender on the full-resolution canvas.
+    Full-360 wrap: OpenCV's blender does not wrap, so the canvas is rotated to put the cut at the
+    column with the least multi-frame overlap; any frame crossing that cut is split into two
+    pieces (views of the same pixels), and the blended result is rotated back. The cut therefore
+    lands where (ideally) a single frame owns every row, so it is pixel-continuous.
+    Returns (RGBA canvas, stats); uncovered pixels have alpha 0 for void healing.
+    """
+    erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    frames: list[tuple[np.ndarray, np.ndarray, int, int]] = []  # (bgr float32, core u8, x, y)
+    soft_masks: list[np.ndarray] = []  # alpha >= 128: covered, but only used to fill no-core gaps
+    for tif_path in remapped_tifs:
+        rgba, ox, oy, _ = _read_remapped_tiff_with_offset(tif_path)
+        alpha = rgba[:, :, 3].astype(np.float32)
+        core = cv2.erode((alpha >= 240).astype(np.uint8), erode_k, iterations=1)
+        if int(np.count_nonzero(core)) < 64:
+            continue
+        soft = (alpha >= 128).astype(np.uint8)
+        rgb = np.clip(rgba[:, :, :3].astype(np.float32) * (255.0 / np.maximum(alpha, 1.0))[..., None], 0, 255)
+        bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+        bgr[soft == 0] = 0
+        h, w = core.shape
+        if w > canvas_w:  # never wider than the canvas
+            bgr, core, soft, w = bgr[:, :canvas_w], core[:, :canvas_w], soft[:, :canvas_w], canvas_w
+        frames.append((bgr, core * 255, int(ox), int(oy)))
+        soft_masks.append(soft * 255)
+    if len(frames) < 2:
+        raise RuntimeError("Fewer than 2 usable remapped frames for seam blending.")
+
+    # 1b. Choose the wrap cut column (full 360 only): fewest rows covered by >= 2 frames
+    cut = 0
+    if is_full_360:
+        cover = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
+        for _, mask, x, y in frames:
+            h, w = mask.shape
+            y0, y1 = max(0, y), min(canvas_h, y + h)
+            if y1 <= y0:
+                continue
+            cols = (np.arange(w) + x) % canvas_w
+            cover[y0:y1, cols] += (mask[y0 - y : y1 - y] > 0).astype(np.uint8)
+        overlap_rows = (cover >= 2).sum(axis=0)
+        cut = int(np.argmin(overlap_rows))
+        del cover
+
+    # Split frames into non-wrapping pieces on the rotated canvas. Pieces are views, so the
+    # per-frame gain applied below propagates to every piece of that frame.
+    pieces: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []  # (frame idx, bgr, mask, x, y)
+    piece_soft: list[np.ndarray] = []
+    for fi, (bgr, mask, x, y) in enumerate(frames):
+        w = mask.shape[1]
+        soft = soft_masks[fi]
+        if is_full_360:
+            sx = (x - cut) % canvas_w
+            if sx + w <= canvas_w:
+                pieces.append((fi, bgr, mask, sx, y))
+                piece_soft.append(soft)
+            else:
+                split = canvas_w - sx
+                pieces.append((fi, bgr[:, :split], mask[:, :split], sx, y))
+                pieces.append((fi, bgr[:, split:], mask[:, split:], 0, y))
+                piece_soft.extend([soft[:, :split], soft[:, split:]])
+        else:
+            pieces.append((fi, bgr, mask, x, y))
+            piece_soft.append(soft)
+
+    def _clip(px: int, py: int, pw: int, ph: int) -> tuple[int, int, int, int] | None:
+        y0, y1 = max(0, py), min(canvas_h, py + ph)
+        x0, x1 = max(0, px), min(canvas_w, px + pw)
+        return (x0, y0, x1, y1) if (y1 > y0 and x1 > x0) else None
+
+    # 2. Sequential per-channel gain normalization against a running reference canvas
+    ref_sum = np.zeros((canvas_h, canvas_w, 3), dtype=np.float32)
+    ref_cnt = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+    gains_applied = 0
+    order = sorted(range(len(frames)), key=lambda k: -int(np.count_nonzero(frames[k][1])))
+    for fi in order:
+        frame_pieces = [p for p in pieces if p[0] == fi]
+        ref_acc, new_acc, n_ov = np.zeros(3), np.zeros(3), 0
+        for _, pb, pm, px, py in frame_pieces:
+            box = _clip(px, py, pm.shape[1], pm.shape[0])
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            lm = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+            cnt = ref_cnt[y0:y1, x0:x1]
+            ov = lm & (cnt > 0)
+            k = int(np.count_nonzero(ov))
+            if k:
+                ref_acc += (ref_sum[y0:y1, x0:x1][ov] / cnt[ov][:, None]).sum(axis=0)
+                new_acc += pb[y0 - py : y1 - py, x0 - px : x1 - px][ov].sum(axis=0)
+                n_ov += k
+        if n_ov >= 200:
+            gain = np.clip((ref_acc / n_ov) / np.maximum(new_acc / n_ov, 1.0), 0.78, 1.28).astype(np.float32)
+            fb = frames[fi][0]
+            fb *= gain[None, None, :]
+            np.clip(fb, 0, 255, out=fb)
+            gains_applied += 1
+        for _, pb, pm, px, py in frame_pieces:
+            box = _clip(px, py, pm.shape[1], pm.shape[0])
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            lm = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+            ref_sum[y0:y1, x0:x1][lm] += pb[y0 - py : y1 - py, x0 - px : x1 - px][lm]
+            ref_cnt[y0:y1, x0:x1][lm] += 1.0
+    del ref_sum, ref_cnt
+
+    # 2b. Nadir ownership (full 360 only). The floor directly below the photographer holds their
+    # feet, chair base and tripod/hand - objects within ~0.5m that shift between the downward
+    # shots, so no seam can reconcile them and the graph cut slices them into fragments. Below
+    # NADIR_OWNER_PITCH each pixel is given exclusively to ONE frame: the frame covering the most
+    # of that zone owns everything it covers, the next-best fills only what remains, and so on.
+    # Above the line frames still overlap the owner, so the seam into the floor stays graph-cut.
+    nadir_stats: dict[str, Any] = {}
+    if is_full_360 and NADIR_OWNER_PITCH > -90.0:
+        y_cut = int(round(canvas_h * (90.0 - NADIR_OWNER_PITCH) / 180.0))
+        zone_cover: dict[int, int] = {}
+        for fi, _, pm, px, py in pieces:
+            r0 = max(0, y_cut - py)
+            if r0 < pm.shape[0]:
+                zone_cover[fi] = zone_cover.get(fi, 0) + int(np.count_nonzero(pm[r0:]))
+        ranked = [fi for fi, c in sorted(zone_cover.items(), key=lambda kv: -kv[1]) if c > 0]
+        if len(ranked) >= 2:
+            zone_h = canvas_h - y_cut
+            owner = np.full((zone_h, canvas_w), -1, dtype=np.int32)
+            rank_of = {fi: r for r, fi in enumerate(ranked)}
+            for fi in ranked:  # best-covering frame claims first
+                for pfi, _, pm, px, py in pieces:
+                    if pfi != fi:
+                        continue
+                    box = _clip(px, py, pm.shape[1], pm.shape[0])
+                    if box is None:
+                        continue
+                    x0, y0, x1, y1 = box
+                    y0 = max(y0, y_cut)
+                    if y1 <= y0:
+                        continue
+                    local = pm[y0 - py : y1 - py, x0 - px : x1 - px] > 0
+                    region = owner[y0 - y_cut : y1 - y_cut, x0:x1]
+                    region[(region < 0) & local] = fi
+            removed = 0
+            for pfi, _, pm, px, py in pieces:
+                box = _clip(px, py, pm.shape[1], pm.shape[0])
+                if box is None:
+                    continue
+                x0, y0, x1, y1 = box
+                y0 = max(y0, y_cut)
+                if y1 <= y0:
+                    continue
+                region = owner[y0 - y_cut : y1 - y_cut, x0:x1]
+                local = pm[y0 - py : y1 - py, x0 - px : x1 - px]
+                lose = (region >= 0) & (region != pfi) & (local > 0)
+                k = int(np.count_nonzero(lose))
+                if k:
+                    local[lose] = 0  # pieces are views: the frame's own core mask is updated
+                    removed += k
+            nadir_stats = {
+                "pitch_deg": NADIR_OWNER_PITCH,
+                "owner_frame": ranked[0],
+                "frames_in_zone": len(ranked),
+                "owner_share": round(float(np.count_nonzero(owner == ranked[0])) / max(1, int(np.count_nonzero(owner >= 0))), 3),
+                "overlap_px_removed": removed,
+            }
+            del owner, rank_of
+
+    # 3. Seam finding (at full canvas resolution when seam_work_width <= 0)
+    s = 1.0 if seam_work_width <= 0 else min(1.0, seam_work_width / float(canvas_w))
+    small_imgs, small_masks, small_corners = [], [], []
+    for _, bgr, mask, x, y in pieces:
+        h, w = mask.shape
+        sw, sh = max(2, int(round(w * s))), max(2, int(round(h * s)))
+        small_imgs.append(cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32))
+        small_masks.append(cv2.UMat(cv2.resize(mask, (sw, sh), interpolation=cv2.INTER_NEAREST)))
+        small_corners.append((int(round(x * s)), int(round(y * s))))
+
+    seam_used = None
+    # COST_COLOR charges a seam for every pixel where the two frames disagree, so it pays to cross a
+    # parallax-misaligned chair/table leg and routes around it. COST_COLOR_GRAD divides that by the
+    # local gradient, which makes cuts *cheaper* along strong edges (thin legs, light rings) - it
+    # is selectable per job (`seam_cost="color_grad"`) for A/B replays, not the default.
+    gc_type = "COST_COLOR_GRAD" if seam_cost == "color_grad" else "COST_COLOR"
+    finders: list[tuple[str, Any]] = [
+        (f"gc_{seam_cost}", lambda: cv2.detail_GraphCutSeamFinder(gc_type, 10000.0, 1000.0)),
+    ]
+    finders.append(("dp_color", lambda: cv2.detail_DpSeamFinder("COLOR")))
+    finders.append(("voronoi", lambda: cv2.detail.SeamFinder_createDefault(cv2.detail.SeamFinder_VORONOI_SEAM)))
+    seam_masks_small = None
+    for name, factory in finders:
+        try:
+            masks_in = [cv2.UMat(m.get()) for m in small_masks]
+            seam_masks_small = factory().find(small_imgs, small_corners, masks_in)
+            seam_used = name
+            break
+        except Exception as exc:
+            logger.warning("Seam finder %s failed (%s); trying next.", name, exc)
+    if seam_masks_small is None:
+        raise RuntimeError("All OpenCV seam finders failed.")
+
+    # 4a. Full-resolution seam masks. Upscaling low-res seams leaves thin no-owner gaps where one
+    # frame's seam ends just before the neighbour's eroded core begins; those pixels ARE covered
+    # by some frame, so hand each one to a frame that covers it instead of leaving a fake void.
+    final_masks: list[np.ndarray] = []
+    owned = np.zeros((canvas_h, canvas_w), dtype=bool)
+    for (_, bgr, mask, x, y), sm in zip(pieces, seam_masks_small):
+        sm_np = sm.get() if isinstance(sm, cv2.UMat) else sm
+        h, w = mask.shape
+        seam_full = cv2.resize(cv2.dilate(sm_np, None), (w, h), interpolation=cv2.INTER_LINEAR_EXACT)
+        fm = cv2.bitwise_and(seam_full, mask)
+        final_masks.append(fm)
+        box = _clip(x, y, w, h)
+        if box is not None:
+            bx0, by0, bx1, by1 = box
+            owned[by0:by1, bx0:bx1] |= fm[by0 - y : by1 - y, bx0 - x : bx1 - x] > 0
+    # Pass 1 fills from solid cores; pass 2 from alpha >= 128 (e.g. the feathered bands that
+    # object-ownership masking leaves on the losing frame, or a frame's outer edge where no other
+    # frame reaches). Only alpha < 128 fringe pixels are never rendered.
+    gap_px = 0
+    for use_soft in (False, True):
+        for idx, ((_, bgr, mask, x, y), fm) in enumerate(zip(pieces, final_masks)):
+            h, w = mask.shape
+            box = _clip(x, y, w, h)
+            if box is None:
+                continue
+            bx0, by0, bx1, by1 = box
+            src = piece_soft[idx] if use_soft else mask
+            local_cov = src[by0 - y : by1 - y, bx0 - x : bx1 - x] > 0
+            gap = local_cov & ~owned[by0:by1, bx0:bx1]
+            k = int(np.count_nonzero(gap))
+            if k:
+                fm[by0 - y : by1 - y, bx0 - x : bx1 - x][gap] = 255
+                owned[by0:by1, bx0:bx1] |= gap
+                gap_px += k
+    del owned
+
+    # 4b. Multi-band blending at full resolution. Wide low-frequency bands (up to 2^8 px) let
+    # residual exposure differences fade over a few hundred pixels instead of showing as patches.
+    blend_width = math.sqrt(float(canvas_w * canvas_h)) * 0.15
+    num_bands = int(max(1, min(8, math.ceil(math.log2(max(2.0, blend_width))) - 1)))
+    blender = cv2.detail_MultiBandBlender()
+    blender.setNumBands(num_bands)
+    blender.prepare((0, 0, canvas_w, canvas_h))
+    fed = 0
+    for (_, bgr, mask, x, y), final_mask in zip(pieces, final_masks):
+        h, w = mask.shape
+        box = _clip(x, y, w, h)
+        if box is None or int(np.count_nonzero(final_mask)) == 0:
+            continue
+        x0, y0, x1, y1 = box
+        crop_mask = np.ascontiguousarray(final_mask[y0 - y : y1 - y, x0 - x : x1 - x])
+        crop_img = _extrapolate_outside_mask(
+            np.ascontiguousarray(bgr[y0 - y : y1 - y, x0 - x : x1 - x]), crop_mask
+        ).astype(np.int16)
+        blender.feed(crop_img, crop_mask, (x0, y0))
+        fed += 1
+    result, result_mask = blender.blend(None, None)
+    result = result.astype(np.float32)
+    result_mask = result_mask.astype(np.uint8)
+    if is_full_360:
+        # Level the wrap cut: the pixels either side of it come from the same frames, so any step
+        # there is purely the low-frequency bands having been blended independently on each side.
+        # Measure the per-row offset (vertically smoothed) and ramp it out over `ramp` columns.
+        ramp = min(128, canvas_w // 8)
+        left = result[:, -3:].mean(axis=1)
+        right = result[:, :3].mean(axis=1)
+        both = (result_mask[:, -3:].min(axis=1) > 0) & (result_mask[:, :3].min(axis=1) > 0)
+        offset = np.where(both[:, None], right - left, 0.0).astype(np.float32)
+        offset = cv2.GaussianBlur(offset[:, None, :], (1, 0), sigmaX=0.1, sigmaY=12)[:, 0, :]
+        weights = np.linspace(0.5, 0.0, ramp, dtype=np.float32)
+        result[:, :ramp] -= offset[:, None, :] * weights[None, :, None]
+        result[:, -ramp:] += offset[:, None, :] * weights[::-1][None, :, None]
+    result = np.clip(result, 0, 255).astype(np.uint8)
+    if cut:
+        result = np.roll(result, cut, axis=1)
+        result_mask = np.roll(result_mask, cut, axis=1)
+
+    canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
+    canvas[:, :, :3] = result[:, :, ::-1]
+    canvas[:, :, 3] = np.where(result_mask > 0, 255, 0).astype(np.uint8)
+    stats = {
+        "seam_finder": seam_used,
+        "seam_work_width": int(round(canvas_w * s)),
+        "nadir_ownership": nadir_stats or None,
+        "blender": "multiband",
+        "num_bands": num_bands,
+        "frames_blended": len(frames),
+        "pieces_fed": fed,
+        "seam_gap_px_filled": gap_px,
+        "wrap_cut_column": cut,
+        "gain_normalized_frames": gains_applied,
+    }
+    return canvas, stats
+
+
+NADIR_LOGO_ENABLED = os.environ.get("BORING360_NADIR_LOGO_ENABLED", "1") == "1"
+
+
+def apply_nadir_patch(jpeg_path: Path, is_full_360: bool, vaov: float) -> dict:
+    """Cover the floor under the photographer (feet/chair smear) with the round Boring360 logo.
+    Runs after enhancement so the sharpening/CLAHE pass never touches the logo's colours."""
+    if not is_full_360 or vaov < 179.0:
+        return {"applied": False, "reason": "not a full sphere"}
+    from ai_stitcher import nadir
+
+    img = cv2.imread(str(jpeg_path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"cannot read {jpeg_path}")
+    info = nadir.apply_nadir_logo(img)
+    if info.get("applied") and not cv2.imwrite(str(jpeg_path), img, [int(cv2.IMWRITE_JPEG_QUALITY), 94]):
+        raise RuntimeError("failed to write panorama with nadir logo")
+    return info
+
+
+def inject_gpano_xmp(
+    jpeg_path: Path,
+    width: int,
+    height: int,
+    haov: float,
+    vaov: float,
+    is_full_360: bool,
+) -> dict[str, int]:
+    """
+    Insert a Google Photo Sphere (GPano) XMP packet as an APP1 segment so Google Photos and other
+    viewers open the JPEG as an interactive 360 deg panorama.
+    """
+    if is_full_360:
+        full_w, full_h = width, height
+    else:
+        full_w = max(width, int(round(width * 360.0 / max(1.0, haov))))
+        full_h = max(height, full_w // 2)
+    left = (full_w - width) // 2 if not is_full_360 else 0
+    top = (full_h - height) // 2 if not is_full_360 else 0
+    gpano = {
+        "FullPanoWidthPixels": full_w,
+        "FullPanoHeightPixels": full_h,
+        "CroppedAreaImageWidthPixels": width,
+        "CroppedAreaImageHeightPixels": height,
+        "CroppedAreaLeftPixels": left,
+        "CroppedAreaTopPixels": top,
+    }
+    attrs = "\n".join(f'    GPano:{k}="{v}"' for k, v in gpano.items())
+    xmp = (
+        '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+        ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '  <rdf:Description rdf:about=""\n'
+        '    xmlns:GPano="http://ns.google.com/photos/1.0/panorama/"\n'
+        '    GPano:UsePanoramaViewer="True"\n'
+        '    GPano:ProjectionType="equirectangular"\n'
+        '    GPano:PoseHeadingDegrees="0.0"\n'
+        f"{attrs}/>\n"
+        " </rdf:RDF>\n"
+        "</x:xmpmeta>\n"
+        '<?xpacket end="w"?>'
+    ).encode("utf-8")
+    payload = b"http://ns.adobe.com/xap/1.0/\x00" + xmp
+    segment = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+
+    data = jpeg_path.read_bytes()
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("Not a JPEG file")
+    # Insert after SOI and any leading APP0 (JFIF) / existing non-XMP APPn segments
+    pos = 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF and data[pos + 1] in (0xE0, 0xE1):
+        seg_len = int.from_bytes(data[pos + 2 : pos + 4], "big")
+        if data[pos + 1] == 0xE1 and data[pos + 4 : pos + 4 + 29] == b"http://ns.adobe.com/xap/1.0/\x00":
+            data = data[:pos] + data[pos + 2 + seg_len :]  # drop stale XMP
+            continue
+        pos += 2 + seg_len
+    jpeg_path.write_bytes(data[:pos] + segment + data[pos:])
+    return gpano
+
+
 def stitch_with_hugin(
     image_filenames: list[str],
     estimated_hfovs: list[float],
@@ -2107,11 +3335,26 @@ def stitch_with_hugin(
     job_dir: Path,
     output_path: Path,
     on_stage_update: Any = None,
+    timer: StageTimer | None = None,
+    pipeline_stats: dict[str, Any] | None = None,
+    canvas_cap_w: int = MAX_OUTPUT_CANVAS_WIDTH,
+    native_canvas: bool = False,
+    seam_cost: str = "color",
+    seam_work_width: int | None = None,
+    blender: str = "opencv",
+    nona_interp: int | None = None,
 ) -> tuple[int, int, float, float, bool, dict[str, Any]]:
     """
     Run calibrated Hugin equirectangular stitching with gyroscope priors, locked lens distortion
     (a=b=c=0), linefind vertical leveling, two-pass cpclean, and full 360x180 coverage when multi-row.
+
+    v2: control points come from SuperPoint+LightGlue (MAGSAC-verified) with cpfind only as a
+    top-up for weakly linked frames, and seams are routed by OpenCV graph-cut + multi-band
+    blending (enblend / direct composite remain as fallbacks).
     """
+    timer = timer or StageTimer()
+    if pipeline_stats is None:
+        pipeline_stats = {}
     pto_gen = resolve_hugin_tool("pto_gen")
     cpfind = resolve_hugin_tool("cpfind")
     cpclean = resolve_hugin_tool("cpclean")
@@ -2168,34 +3411,71 @@ def stitch_with_hugin(
     if callable(on_stage_update):
         on_stage_update("Matching features across frames...", 28)
 
-    # 2. Match control points on adjacent frames only (--multirow). --celeste (sky/cloud removal
-    # for outdoor panoramas) is intentionally omitted: on indoor captures it misclassifies plain
-    # painted ceilings as sky and discards them, starving cpfind of the control points needed to
-    # anchor the ceiling-adjacent upper ring to the horizon ring, which lets that ring's yaw drift
-    # and leaves enblend an overlap too thin/inconsistent to blend ("degenerate image/mask geometry").
-    run_cli(
-        [
-            cpfind,
-            "--multirow",
-            "--ransaciter=2000",
-            "--ransacdist=35",
-            "--sieve1size=150",
-            "-o",
-            "project.pto",
-            "project.pto",
-        ],
-        cwd=job_dir,
-    )
+    # 2a. Deep keypoint matching: SuperPoint + LightGlue, MAGSAC-verified, written as `c` lines.
+    run_cpfind = True
+    with timer.stage("deep_matching"):
+        try:
+            lg_stats = inject_lightglue_control_points(
+                pto_path,
+                [job_dir / name for name in image_filenames],
+                frame_priors,
+                estimated_hfovs,
+                timer=timer,
+            )
+            pipeline_stats["matching"] = {"engine": "superpoint+lightglue", **lg_stats}
+            run_cpfind = lg_stats["control_points"] == 0
+            weak = list(lg_stats["weakly_linked_frames"])
+            if weak and not run_cpfind:
+                # Top up ONLY the weakly linked frames and their angular neighbours, never a
+                # full cpfind pass over every frame (which cost ~50s + slower optimisation).
+                with timer.stage("cpfind_targeted"):
+                    try:
+                        pipeline_stats["matching"]["cpfind_topup"] = _targeted_cpfind_topup(
+                            cpfind, pto_path, job_dir, weak, frame_priors, len(image_filenames)
+                        )
+                    except Exception as exc:
+                        logger.warning("Targeted cpfind top-up failed (%s); continuing.", exc)
+                        pipeline_stats["matching"]["cpfind_topup"] = {"error": str(exc)}
+        except Exception as exc:
+            logger.warning("LightGlue matching unavailable (%s); using cpfind only.", exc)
+            pipeline_stats["matching"] = {"engine": "cpfind", "lightglue_error": str(exc)}
 
-    # 3. Prune outlier control points on close indoor walls right after cpfind
-    run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
+    # 2b. Full cpfind on adjacent frames (--multirow): only when LightGlue is unavailable or found
+    # nothing at all. --celeste (sky/cloud removal for outdoor
+    # panoramas) is intentionally omitted: on indoor captures it misclassifies plain painted
+    # ceilings as sky and discards them, starving the upper ring of control points.
+    if run_cpfind:
+        with timer.stage("cpfind"):
+            run_cli(
+                [
+                    cpfind,
+                    "--multirow",
+                    "--ransaciter=2000",
+                    "--ransacdist=35",
+                    "--sieve1size=150",
+                    "-o",
+                    "project.pto",
+                    "project.pto",
+                ],
+                cwd=job_dir,
+            )
+
+    # 3. Prune outlier control points on close indoor walls
+    with timer.stage("cpclean"):
+        run_cli([cpclean, "-n", "1.5", "-o", "project.pto", "project.pto"], cwd=job_dir)
 
     if callable(on_stage_update):
         on_stage_update("Optimizing 360° sphere alignment...", 40)
+    t_optimise = time.perf_counter()
 
-    # 4. Auto-align geometry, photometric exposure/WB (-m), horizon (-l), and size (-s)
-    # without unconstrained lens shift optimization
-    run_cli([autooptimiser, "-a", "-m", "-l", "-s", "-o", "project.pto", "project.pto"], cwd=job_dir)
+    # 4. Auto-align geometry, horizon (-l), and size (-s) without unconstrained lens shift
+    # optimization. Hugin's photometric pass (-m) samples pixels from every image and was ~85% of
+    # this stage's CPU time (25-30s per sphere on Modal); v2 exposure/white balance is instead
+    # matched by the blender's per-channel gain normalization. Opt back in with
+    # BORING360_HUGIN_PHOTOMETRIC=1 (e.g. for captures with very large exposure swings).
+    ao_flags = ["-a", "-m", "-l", "-s"] if HUGIN_PHOTOMETRIC else ["-a", "-l", "-s"]
+    run_cli([autooptimiser, "-q", *ao_flags, "-o", "project.pto", "project.pto"], cwd=job_dir)
+    pipeline_stats["hugin_photometric"] = HUGIN_PHOTOMETRIC
     if valid_priors:
         _clamp_pto_roll_priors(pto_path, frame_priors, max_roll_dev_deg=3.0)
 
@@ -2278,12 +3558,19 @@ def stitch_with_hugin(
 
     canvas_w = int(pto_meta["width"] or 0)
     canvas_h = int(pto_meta["height"] or 0)
-    if canvas_w > MAX_OUTPUT_CANVAS_WIDTH and canvas_h > 0:
-        scaled_h = max(64, int(round(canvas_h * (MAX_OUTPUT_CANVAS_WIDTH / canvas_w))))
+    # Full spheres rendered for native output (2.5K) get exactly that canvas, even when Hugin's
+    # AUTO size is smaller, so no later resampling stage is needed. Otherwise cap the width.
+    force_native = native_canvas and is_full_360 and canvas_h > 0 and canvas_w != canvas_cap_w
+    if (canvas_w > canvas_cap_w and canvas_h > 0) or force_native:
+        scaled_h = (
+            canvas_cap_w // 2
+            if is_full_360
+            else max(64, int(round(canvas_h * (canvas_cap_w / canvas_w))))
+        )
         run_cli(
             [
                 pano_modify,
-                f"--canvas={MAX_OUTPUT_CANVAS_WIDTH}x{scaled_h}",
+                f"--canvas={canvas_cap_w}x{scaled_h}",
                 *([] if is_full_360 else ["--crop=AUTO"]),
                 "--output=project.pto",
                 "project.pto",
@@ -2291,14 +3578,21 @@ def stitch_with_hugin(
             cwd=job_dir,
         )
         pto_meta = parse_pto_panorama_line(pto_path)
-        canvas_w = int(pto_meta["width"] or MAX_OUTPUT_CANVAS_WIDTH)
+        canvas_w = int(pto_meta["width"] or canvas_cap_w)
         canvas_h = int(pto_meta["height"] or scaled_h)
+    pipeline_stats["canvas"] = {"width": canvas_w, "height": canvas_h, "native_output": bool(native_canvas)}
 
     if callable(on_stage_update):
         on_stage_update("Remapping spherical projections...", 52)
 
-    # 8. Remap images to multi-layer TIFFs via Hugin nona
-    run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
+    timer.stages_ms["optimise_and_project"] = int(round((time.perf_counter() - t_optimise) * 1000))
+
+    # 8. Remap images to multi-layer TIFFs via Hugin nona, with the chosen interpolator
+    interp = NONA_INTERPOLATOR if nona_interp is None else int(nona_interp)
+    _set_pto_interpolator(pto_path, interp)
+    pipeline_stats["nona_interpolator"] = interp
+    with timer.stage("nona_remap"):
+        run_cli([nona, "-m", "TIFF_m", "-o", "remapped", "project.pto"], cwd=job_dir)
 
     remapped_tifs = sorted(Path(p) for p in glob.glob(str(job_dir / "remapped*.tif")))
     if not remapped_tifs:
@@ -2306,15 +3600,16 @@ def stitch_with_hugin(
 
     eff_canvas_w = canvas_w if canvas_w > 0 else MAX_OUTPUT_CANVAS_WIDTH
     eff_canvas_h = canvas_h if canvas_h > 0 else max(64, eff_canvas_w // 2)
-    try:
-        apply_exclusive_object_ownership_masks(
-            remapped_tifs,
-            canvas_w=eff_canvas_w,
-            canvas_h=eff_canvas_h,
-            is_full_360=is_full_360,
-        )
-    except Exception as exc:
-        logger.warning("Object-ownership masking skipped: %s", exc)
+    with timer.stage("object_ownership"):
+        try:
+            apply_exclusive_object_ownership_masks(
+                remapped_tifs,
+                canvas_w=eff_canvas_w,
+                canvas_h=eff_canvas_h,
+                is_full_360=is_full_360,
+            )
+        except Exception as exc:
+            logger.warning("Object-ownership masking skipped: %s", exc)
 
     # Optical-flow rubber-sheet warping is intentionally disabled: dense 2D pixel warping bends
     # straight door frames, walls, and architectural lines into wavy curves on low-texture indoor
@@ -2355,13 +3650,44 @@ def stitch_with_hugin(
         enblend_tifs = list(remapped_tifs)
     remapped_names = [p.name for p in enblend_tifs]
 
+    # 9a. Primary: OpenCV graph-cut seam routing + multi-band Laplacian blending.
+    # blender="enblend" skips it and goes straight to `enblend --fine-mask` (full-resolution seam
+    # masks) - note enblend has no nadir ownership or per-frame gain normalization.
+    blend_stage_t0 = time.perf_counter()
+    seam_blended = False
+    if blender == "enblend":
+        pipeline_stats["blending"] = {"blender": "enblend", "forced": True}
+    try:
+        if blender == "enblend":
+            raise _SkipOpenCvBlend()
+        canvas_rgba, blend_stats = blend_remapped_with_seams(
+            enblend_tifs,
+            canvas_w=eff_canvas_w,
+            canvas_h=eff_canvas_h,
+            is_full_360=is_full_360,
+            seam_cost=seam_cost,
+            seam_work_width=SEAM_WORK_WIDTH if seam_work_width is None else seam_work_width,
+        )
+        Image.fromarray(canvas_rgba, mode="RGBA").save(str(stitched_tif), format="TIFF")
+        pipeline_stats["blending"] = blend_stats
+        seam_blended = True
+    except _SkipOpenCvBlend:
+        pass
+    except Exception as exc:
+        logger.warning("OpenCV seam/multi-band blending failed (%s); falling back to enblend.", exc)
+        pipeline_stats["blending"] = {"blender": "enblend", "opencv_error": str(exc)}
+
     wrap_flags = ["-w"] if is_full_360 else []
-    enblend_attempts = [
-        [enblend, "--fine-mask", "--optimize", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, "--primary-seam-generator=nft", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-        [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
-    ]
-    last_enblend_err: Exception | None = None
+    enblend_attempts = (
+        []
+        if seam_blended
+        else [
+            [enblend, "--fine-mask", "--optimize", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+            [enblend, "--primary-seam-generator=nft", *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+            [enblend, *wrap_flags, "-o", str(stitched_tif), *remapped_names],
+        ]
+    )
+    last_enblend_err: Exception | None = None if seam_blended else RuntimeError("enblend not attempted")
     for attempt_idx, enblend_cmd in enumerate(enblend_attempts):
         try:
             stitched_tif.unlink(missing_ok=True)
@@ -2391,24 +3717,28 @@ def stitch_with_hugin(
             is_full_360=is_full_360,
         )
         Image.fromarray(composited, mode="RGBA").save(str(stitched_tif), format="TIFF")
+        pipeline_stats["blending"]["blender"] = "direct_alpha_composite"
+    timer.stages_ms["seam_blending"] = int(round((time.perf_counter() - blend_stage_t0) * 1000))
 
     for tif_file in remapped_tifs:
         tif_file.unlink(missing_ok=True)
 
     if not stitched_tif.is_file() or stitched_tif.stat().st_size == 0:
-        raise RuntimeError("enblend did not produce a valid stitched TIFF.")
+        raise RuntimeError("Blending did not produce a valid stitched TIFF.")
 
     if callable(on_stage_update):
-        on_stage_update("AI scanning & repairing seam distortions...", 72)
+        on_stage_update("AI healing uncovered gaps...", 72)
 
-    # Pass seam_defect_mask=None so LaMa inpaints the artifact mask detect_stitch_artifacts found
-    # (voids, seam tears, smudges) without an additional hand-picked seam band.
-    _, _, ai_healing_stats = inpaint_tiny_pinholes(
-        stitched_tif,
-        output_path,
-        seam_defect_mask=None,
-        is_full_360=is_full_360,
-    )
+    # LaMa (+ Telea for oversized regions) strictly on genuine uncovered voids (alpha < 16): seams
+    # are already routed and blended, so heuristic seam-ridge repainting is disabled.
+    with timer.stage("void_healing"):
+        _, _, ai_healing_stats = inpaint_tiny_pinholes(
+            stitched_tif,
+            output_path,
+            seam_defect_mask=None,
+            is_full_360=is_full_360,
+            voids_only=True,
+        )
     stitched_tif.unlink(missing_ok=True)
 
     if not output_path.is_file() or output_path.stat().st_size == 0:
@@ -2517,6 +3847,10 @@ def health():
             "object_segmentation_ready": _importlib_available("ultralytics"),
             "lama_seam_healing_ready": _importlib_available("simple_lama_inpainting"),
             **ai_status,
+            "pipeline_version": "v2-lightglue-multiband",
+            "lightglue_local": _importlib_available("lightglue"),
+            "gpu_worker": GPU_KIND if _GPU_WORKER is not None else None,
+            "default_resolution": OUTPUT_RESOLUTION_PRESETS[DEFAULT_OUTPUT_RESOLUTION],
         }
     )
 
@@ -2529,11 +3863,28 @@ def serve_output(filename: str):
         target_path.relative_to(OUTPUT_ROOT.resolve())
     except ValueError:
         return jsonify({"error": "Invalid output filename."}), 400
-    if not target_path.is_file():
+    expected_bytes: int | None = None
+    m = re.fullmatch(r"pano_([0-9a-f]{12})\.jpg", filename)
+    if m:
+        job = _load_job_snapshot(m.group(1))
+        if job and job.get("status") == "completed":
+            raw = job.get("output_bytes") or (job.get("result") or {}).get("output_bytes")
+            expected_bytes = int(raw) if raw else None
+    stale = expected_bytes is not None and (
+        not target_path.is_file() or target_path.stat().st_size != expected_bytes
+    )
+    if not target_path.is_file() or stale:
         _reload_modal_storage()
     if not target_path.is_file():
         return jsonify({"error": "Panorama output not found."}), 404
-    return send_from_directory(str(OUTPUT_ROOT), filename)
+    if expected_bytes is not None and target_path.stat().st_size != expected_bytes:
+        # Still the stale copy after a reload: ask the client to retry rather than serve it.
+        resp = jsonify({"error": "Panorama is still syncing; retry shortly."})
+        resp.headers["Retry-After"] = "2"
+        return resp, 503
+    resp = send_from_directory(str(OUTPUT_ROOT), filename)
+    resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 @app.route("/result/<job_id>", methods=["GET"])
@@ -2574,8 +3925,57 @@ def _run_stitch_job(
     output_filename: str,
     output_path: Path,
     ai_quality: str = "4k",
+    resolution: str | None = None,
+    options: dict[str, Any] | None = None,
 ) -> None:
+    timer = StageTimer()
+    pipeline_stats: dict[str, Any] = {}
+    options = dict(options or {})
+    if options:
+        pipeline_stats["options"] = options
     try:
+        # Durable workers may be retried after a crash: never redo a finished job, and only use
+        # frames still on disk (pruned frames from an earlier attempt are already deleted).
+        existing = _load_job_snapshot(job_id) or {}
+        if existing.get("status") == "completed":
+            logger.info("Job %s already completed; skipping duplicate run.", job_id)
+            return
+        present = [i for i, p in enumerate(saved_paths) if Path(p).is_file()]
+        if len(present) < len(saved_paths):
+            saved_names = [saved_names[i] for i in present]
+            saved_paths = [saved_paths[i] for i in present]
+            estimated_hfovs = [estimated_hfovs[i] for i in present]
+            frame_priors = [frame_priors[i] for i in present]
+        if len(saved_paths) < 2:
+            raise RuntimeError("Fewer than 2 uploaded frames are available for this job.")
+
+        if KEEP_JOB_INPUTS and not options.get("replay_of"):
+            _archive_job_inputs(job_id, saved_names, saved_paths, estimated_hfovs, frame_priors, ai_quality, resolution)
+
+        _update_stitch_job(
+            job_id,
+            status="stitching",
+            progress=12,
+            stage_label="Checking frame sharpness & overlap...",
+        )
+
+        # 0. Frame quality & duplicate pre-filter
+        with timer.stage("prefilter"):
+            try:
+                kept, prefilter_report = prefilter_frames(saved_paths, estimated_hfovs, frame_priors)
+            except Exception as exc:
+                logger.warning("Job %s pre-filter skipped (%s).", job_id, exc)
+                kept, prefilter_report = list(range(len(saved_paths))), {"error": str(exc)}
+        pipeline_stats["prefilter"] = prefilter_report
+        if len(kept) < len(saved_paths):
+            for idx, path in enumerate(saved_paths):
+                if idx not in kept:
+                    path.unlink(missing_ok=True)
+            saved_names = [saved_names[i] for i in kept]
+            saved_paths = [saved_paths[i] for i in kept]
+            estimated_hfovs = [estimated_hfovs[i] for i in kept]
+            frame_priors = [frame_priors[i] for i in kept]
+
         _update_stitch_job(
             job_id,
             status="stitching",
@@ -2585,34 +3985,80 @@ def _run_stitch_job(
 
         engine = "hugin"
         hugin_error = None
+        ai_error = None
+        res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
+        default_engine = STITCH_ENGINE_4K_DEFAULT if res_key == "4k" else STITCH_ENGINE_DEFAULT
+        requested_engine = str(options.get("engine") or default_engine).strip().lower()
+        # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
+        # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
+        # canvas + FP16 RealESRGAN x2 on the GPU worker.
+        native_output = (
+            bool(options.get("native_4k", NATIVE_4K_OUTPUT)) if res_key == "4k" else NATIVE_2K_OUTPUT
+        )
+        canvas_cap_w = OUTPUT_RESOLUTION_PRESETS[res_key][0] if native_output else MAX_OUTPUT_CANVAS_WIDTH
 
-        try:
-            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
-                saved_names,
-                estimated_hfovs,
-                frame_priors,
-                job_dir,
-                output_path,
-                on_stage_update=lambda lbl, pct: _update_stitch_job(
+        # In-house engine (ai_stitcher/): ALIKED+LightGlue, LoFTR fallback, pure cv2.detail
+        # composition, no YOLO / person detection. Opt-in; any failure falls through to Hugin.
+        if requested_engine == "ai":
+            _update_stitch_job(job_id, status="stitching", progress=28, stage_label="Matching features across frames...")
+            try:
+                import ai_stitcher
+
+                ai_stitcher.configure_inpainter(_lama_inpaint_crop)
+                width, height, haov, vaov, is_full_360, ai_healing_stats = ai_stitcher.stitch(
+                    saved_paths,
+                    estimated_hfovs,
+                    frame_priors,
+                    output_path,
+                    out_w=canvas_cap_w,
+                    timer=timer,
+                    stats=pipeline_stats.setdefault("ai_stitcher", {}),
+                )
+                engine = "ai"
+            except Exception as exc:
+                ai_error = str(exc)
+                logger.warning("Job %s ai_stitcher failed (%s). Falling back to Hugin.", job_id, ai_error)
+                output_path.unlink(missing_ok=True)
+
+        if engine != "ai":
+            try:
+                width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_hugin(
+                    saved_names,
+                    estimated_hfovs,
+                    frame_priors,
+                    job_dir,
+                    output_path,
+                    on_stage_update=lambda lbl, pct: _update_stitch_job(
+                        job_id,
+                        status="stitching",
+                        progress=pct,
+                        stage_label=lbl,
+                    ),
+                    timer=timer,
+                    pipeline_stats=pipeline_stats,
+                    canvas_cap_w=canvas_cap_w,
+                    native_canvas=native_output,
+                    seam_cost=str(options.get("seam_cost") or SEAM_COST_DEFAULT),
+                    seam_work_width=options.get("seam_work_width"),
+                    blender=str(options.get("blender") or "opencv"),
+                    nona_interp=options.get("nona_interp"),
+                )
+            except Exception as exc:
+                hugin_error = str(exc)
+                logger.warning("Job %s Hugin pipeline failed (%s). Falling back to OpenCV.", job_id, hugin_error)
+                if output_path.exists():
+                    output_path.unlink(missing_ok=True)
+                engine = "opencv"
+                _update_stitch_job(
                     job_id,
                     status="stitching",
-                    progress=pct,
-                    stage_label=lbl,
-                ),
-            )
-        except Exception as exc:
-            hugin_error = str(exc)
-            logger.warning("Job %s Hugin pipeline failed (%s). Falling back to OpenCV.", job_id, hugin_error)
-            if output_path.exists():
-                output_path.unlink(missing_ok=True)
-            engine = "opencv"
-            _update_stitch_job(
-                job_id,
-                status="stitching",
-                progress=45,
-                stage_label="Aligning floor & furniture edges...",
-            )
-            width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(saved_paths, output_path)
+                    progress=45,
+                    stage_label="Aligning floor & furniture edges...",
+                )
+                with timer.stage("opencv_fallback_stitch"):
+                    width, height, haov, vaov, is_full_360, ai_healing_stats = stitch_with_opencv(
+                        saved_paths, output_path
+                    )
 
         width, height, haov, vaov = pad_equirectangular_canvas(
             output_path,
@@ -2625,15 +4071,35 @@ def _run_stitch_job(
             job_id,
             status="enhancing",
             progress=80,
-            stage_label="Enhancing 4K resolution..." if ai_quality != "2k" else "Enhancing 2K resolution...",
+            stage_label="Enhancing 4K resolution..." if res_key == "4k" else "Enhancing 2.5K resolution...",
         )
-        width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
-            output_path,
-            is_full_360=is_full_360,
-            width=width,
-            height=height,
-            ai_quality=ai_quality,
-        )
+        with timer.stage("super_resolution" if not native_output else "detail_pass"):
+            width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
+                output_path,
+                is_full_360=is_full_360,
+                width=width,
+                height=height,
+                ai_quality=ai_quality,
+                resolution=res_key,
+                timer=timer,
+                native_output=native_output and engine in ("hugin", "ai"),
+            )
+
+        if NADIR_LOGO_ENABLED and options.get("nadir_logo", True):
+            with timer.stage("nadir_logo"):
+                try:
+                    pipeline_stats["nadir_logo"] = apply_nadir_patch(output_path, is_full_360, vaov)
+                except Exception as exc:
+                    logger.warning("Job %s nadir logo failed (%s).", job_id, exc)
+                    pipeline_stats["nadir_logo"] = {"error": str(exc)}
+
+        with timer.stage("gpano_xmp"):
+            try:
+                gpano = inject_gpano_xmp(output_path, width, height, haov, vaov, is_full_360)
+                pipeline_stats["gpano_xmp"] = gpano
+            except Exception as exc:
+                logger.warning("Job %s GPano XMP injection failed (%s).", job_id, exc)
+                pipeline_stats["gpano_xmp"] = {"error": str(exc)}
 
         _update_stitch_job(
             job_id,
@@ -2668,9 +4134,25 @@ def _run_stitch_job(
             "ai_quality": ai_quality,
             "ai_healing": ai_healing_summary,
             **ai_meta,
+            "pipeline_version": "v2-lightglue-multiband",
+            "pipeline": pipeline_stats,
         }
         if hugin_error:
             result_payload["fallback_reason"] = hugin_error
+        if ai_error:
+            result_payload["ai_engine_fallback_reason"] = ai_error
+        result_payload["telemetry"] = {
+            "stages_ms": dict(timer.stages_ms),
+            "total_ms": timer.total_ms(),
+            "cost": estimate_job_cost(timer),
+        }
+        logger.info("Job %s telemetry: %s", job_id, json.dumps(result_payload["telemetry"]))
+        # Lets /outputs detect a stale copy: an earlier mid-pipeline volume commit can leave a web
+        # replica holding the pre-upscale 2048px file, which it would otherwise keep serving.
+        try:
+            result_payload["output_bytes"] = int(output_path.stat().st_size)
+        except OSError:
+            pass
 
         done_ts = time.time()
         _commit_modal_storage()
@@ -2746,6 +4228,9 @@ def stitch():
         raw_poses = request.form.get("poses") or request.form.get("angles")
         frame_priors = parse_poses_form_priors(raw_poses, original_names, raw_names)
         ai_quality = "2k" if (request.form.get("ai_quality") or "").strip().lower() == "2k" else "4k"
+        # Explicit `resolution` wins, then an explicit legacy `ai_quality`; default is 2.5K.
+        raw_resolution = request.form.get("resolution") or request.form.get("ai_quality")
+        resolution = normalize_output_resolution(raw_resolution)
 
         initial_label = "Preparing cloud studio..."
         now = time.time()
@@ -2765,9 +4250,8 @@ def stitch():
         )
         _commit_modal_storage()
 
-        worker = threading.Thread(
-            target=_run_stitch_job,
-            args=(
+        _launch_stitch_job(
+            (
                 job_id,
                 job_dir,
                 saved_names,
@@ -2777,10 +4261,9 @@ def stitch():
                 output_filename,
                 output_path,
                 ai_quality,
-            ),
-            daemon=True,
+                resolution,
+            )
         )
-        worker.start()
 
         return (
             jsonify(
@@ -2906,6 +4389,15 @@ def session_upload_frame(session_id: str):
         file_storage.save(str(raw_path))
         hfov = prepare_input_image(raw_path, tmp_norm_path)
         os.replace(tmp_norm_path, final_norm_path)
+        # The mobile app re-encodes frames before upload (EXIF lost), so it sends the capture's
+        # EXIF focal length as form fields; without it the HFOV is the 65 deg default.
+        hfov_source = "server_estimate"  # file EXIF if present, else the 65 deg default
+        focal_35 = _parse_optional_float(request.form.get("focal_35mm"))
+        focal_mm = _parse_optional_float(request.form.get("focal_mm"))
+        if focal_35 is not None and 8.0 <= focal_35 <= 300.0:
+            with Image.open(final_norm_path) as norm_img:
+                hfov = hfov_from_focal35(focal_35, *norm_img.size)
+            hfov_source = "app_exif"
 
         frame_meta = {
             "index": frame_index,
@@ -2914,6 +4406,9 @@ def session_upload_frame(session_id: str):
             "pitch": _parse_optional_float(request.form.get("pitch")),
             "roll": _parse_optional_float(request.form.get("roll")),
             "hfov": float(hfov),
+            "hfov_source": hfov_source,
+            "focal_35mm": focal_35,
+            "focal_mm": focal_mm,
             "saved_at": time.time(),
         }
         tmp_meta_path = session_dir / f"tmp_meta_{frame_index:03d}_{unique_suffix}.json"
@@ -2987,6 +4482,13 @@ def session_start_stitch(session_id: str):
         or ""
     )
     ai_quality = "2k" if str(raw_quality).strip().lower() == "2k" else "4k"
+    raw_resolution = (
+        payload.get("resolution")
+        or request.form.get("resolution")
+        or session_meta.get("resolution")
+        or raw_quality
+    )
+    resolution = normalize_output_resolution(raw_resolution)
     stitch_mode = (
         payload.get("stitch_mode")
         or request.form.get("stitch_mode")
@@ -3005,6 +4507,9 @@ def session_start_stitch(session_id: str):
     estimated_hfovs: list[float] = []
     frame_priors: list[tuple[float, float, float] | None] = []
     match_keys: list[str] = []
+    lens_sources: list[str] = []
+    lens_f35: list[float] = []
+    lens_fmm: list[float] = []
 
     raw_poses = (
         payload.get("poses")
@@ -3029,6 +4534,11 @@ def session_start_stitch(session_id: str):
                     hfov_val = _parse_optional_float(meta.get("hfov"))
                     if hfov_val is not None and 20.0 <= hfov_val <= 140.0:
                         hfov = hfov_val
+                    lens_sources.append(str(meta.get("hfov_source") or "unknown"))
+                    for key, bucket in (("focal_35mm", lens_f35), ("focal_mm", lens_fmm)):
+                        val = _parse_optional_float(meta.get(key))
+                        if val is not None:
+                            bucket.append(val)
                     target_id = meta.get("target_id")
                     if isinstance(target_id, str) and target_id.strip():
                         target_key = f"sphere_{target_id.strip()}.jpg"
@@ -3072,13 +4582,18 @@ def session_start_stitch(session_id: str):
                 "ai_quality": ai_quality,
                 "created_at": now,
                 "updated_at": now,
+                "lens": {
+                    "hfov_median": round(statistics.median(estimated_hfovs), 1) if estimated_hfovs else None,
+                    "sources": {s: lens_sources.count(s) for s in sorted(set(lens_sources))},
+                    "focal_35mm_median": round(statistics.median(lens_f35), 2) if lens_f35 else None,
+                    "focal_mm_median": round(statistics.median(lens_fmm), 3) if lens_fmm else None,
+                },
             },
         )
         _commit_modal_storage()
 
-        worker = threading.Thread(
-            target=_run_stitch_job,
-            args=(
+        _launch_stitch_job(
+            (
                 job_id,
                 job_dir,
                 saved_names,
@@ -3088,10 +4603,9 @@ def session_start_stitch(session_id: str):
                 output_filename,
                 output_path,
                 ai_quality,
-            ),
-            daemon=True,
+                resolution,
+            )
         )
-        worker.start()
 
         return (
             jsonify(
@@ -3114,6 +4628,78 @@ def session_start_stitch(session_id: str):
         return jsonify({"error": f"Failed to queue stitch job: {exc}", "job_id": job_id}), 422
 
 
+@app.route("/replay/<source_job_id>", methods=["POST"])
+def replay_job(source_job_id: str):
+    """
+    Staging only (BORING360_KEEP_INPUTS=1, BORING360_REPLAY on): re-run an archived capture
+    through the current pipeline. JSON body may override `resolution`, `ai_quality` and `seam_cost`.
+    """
+    if not (KEEP_JOB_INPUTS and REPLAY_ENABLED):
+        return jsonify({"error": "Replay is disabled on this deployment."}), 404
+    if not _JOB_ID_RE.fullmatch(source_job_id or ""):
+        return jsonify({"error": "Invalid job ID."}), 400
+    src = _input_archive_root() / source_job_id
+    if not (src / "inputs.json").is_file():
+        _reload_modal_storage()
+    if not (src / "inputs.json").is_file():
+        return jsonify({"error": "No archived inputs for that job."}), 404
+
+    meta = json.loads((src / "inputs.json").read_text(encoding="utf-8"))
+    body = request.get_json(silent=True) or {}
+    ai_quality = str(body.get("ai_quality") or meta.get("ai_quality") or "2k")
+    raw_res = body.get("resolution") or meta.get("resolution") or ai_quality
+    resolution = normalize_output_resolution(raw_res)
+    options: dict[str, Any] = {"replay_of": source_job_id}
+    if body.get("seam_cost") in {"color", "color_grad"}:
+        options["seam_cost"] = body["seam_cost"]
+    if "seam_work_width" in body:
+        try:
+            sww = int(body["seam_work_width"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "seam_work_width must be an integer (0 = full resolution)."}), 400
+        if sww != 0 and not 320 <= sww <= 8192:
+            return jsonify({"error": "seam_work_width must be 0 or between 320 and 8192."}), 400
+        options["seam_work_width"] = sww
+    if body.get("blender") in {"opencv", "enblend"}:
+        options["blender"] = body["blender"]
+    if body.get("nona_interp") in {0, 1, 2, 3, 4, 7}:
+        options["nona_interp"] = int(body["nona_interp"])
+    if isinstance(body.get("native_4k"), bool):
+        options["native_4k"] = body["native_4k"]
+    if body.get("engine") in {"hugin", "ai"}:
+        options["engine"] = body["engine"]
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = UPLOAD_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    names: list[str] = list(meta["names"])
+    paths = [job_dir / n for n in names]
+    for n, p in zip(names, paths):
+        shutil.copy2(src / n, p)
+    priors = [tuple(p) if p else None for p in meta.get("priors", [None] * len(names))]
+    output_filename = f"pano_{job_id}.jpg"
+    output_path = OUTPUT_ROOT / output_filename
+    now = time.time()
+    _create_stitch_job(
+        job_id,
+        {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 5,
+            "stage_label": "Replaying archived capture...",
+            "frame_count": len(names),
+            "ai_quality": ai_quality,
+            "replay_of": source_job_id,
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    _launch_stitch_job(
+        (job_id, job_dir, names, paths, list(meta["hfovs"]), priors, output_filename, output_path, ai_quality, resolution, options)
+    )
+    return jsonify({"job_id": job_id, "replay_of": source_job_id, "status": "queued", "options": options}), 202
+
+
 @app.route("/status/<job_id>", methods=["GET"])
 @app.route("/stitch/status/<job_id>", methods=["GET"])
 def stitch_status(job_id: str):
@@ -3134,6 +4720,21 @@ def stitch_status(job_id: str):
     if job is None:
         return jsonify({"error": "Stitch job not found or expired.", "job_id": job_id}), 404
 
+    # A job that stopped reporting progress (its worker died and exhausted retries) must not
+    # spin forever on the client: report it as failed once it is clearly stale.
+    if job.get("status") in {"queued", "stitching", "enhancing"}:
+        last = float(job.get("updated_at") or job.get("created_at") or now)
+        if now - last > STITCH_JOB_STALE_SEC:
+            _update_stitch_job(
+                job_id,
+                status="failed",
+                progress=100,
+                stage_label="Stitching failed",
+                error="Stitching worker stopped responding; please retry.",
+                expires_at=now + STITCH_JOB_TTL_SEC,
+            )
+            job = _load_job_snapshot(job_id) or job
+
     snapshot = dict(job)
     # Keep completed/failed metadata retained for at least STITCH_RETRIEVED_GRACE_SEC after polling
     if snapshot.get("status") in {"completed", "failed"}:
@@ -3145,6 +4746,394 @@ def stitch_status(job_id: str):
             _update_stitch_job(job_id, expires_at=new_expiry)
             snapshot["expires_at"] = new_expiry
     return jsonify(snapshot), 200
+
+
+# =============================================================================================
+# Shared 360° links: POST /share/<job_id> -> GET /v/<share_id> (viewer page with Open Graph tags)
+#
+# Messengers (WhatsApp first) recompress shared photos and strip the GPano XMP, so recipients see
+# a flat image. A link instead opens a WebGL sphere in the phone browser, and its og:image gives a
+# rich preview card. Each share lives in `<storage>/shares/<share_id>/` on the shared volume:
+#   share.json  metadata (expiry, sha256 of the owner's revoke token, title, angles of view)
+#   pano.jpg    a copy of the panorama, so a share outlives the job's output file
+#   og.jpg      1200x630 preview card (< 300 KB)
+#   pan_*.mp4   optional pan / tiny-planet videos rendered on request
+# Ids are 128-bit random; links expire (default 30 days) and the owner can revoke them, which
+# deletes the files and leaves a tombstone in the jobs Dict so stale replicas stop serving it.
+# =============================================================================================
+
+SHARE_DEFAULT_DAYS = 30
+SHARE_MAX_DAYS = 365
+SHARE_MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+_SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_SHARE_ASSET_RE = re.compile(r"^(pano\.jpg|og\.jpg|pan_(portrait|landscape|square)_(pan|planet)\.mp4)$")
+_SHARE_TOMBSTONE_PREFIX = "share-revoked:"
+_SHARE_RENDER_LOCK = threading.Lock()
+SHARE_DEFAULT_TITLE = "360° Room"
+SHARE_DEFAULT_DESCRIPTION = "Tap to look around in 360°. Drag, pinch or move your phone to explore."
+
+
+def _share_root() -> Path:
+    return STORAGE_ROOT / "shares"
+
+
+def _share_dir(share_id: str) -> Path:
+    return _share_root() / share_id
+
+
+def _hash_share_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _public_base_url() -> str:
+    """Absolute origin for og:image / og:url (crawlers need absolute https URLs)."""
+    configured = os.environ.get("BORING360_PUBLIC_BASE_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    host = (request.headers.get("X-Forwarded-Host") or request.host).split(",")[0].strip()
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme).split(",")[0].strip()
+    hostname = host.split(":")[0].lower()
+    is_local = (
+        hostname in {"localhost", "127.0.0.1", "[::1]"}
+        or hostname.startswith(("10.", "192.168.", "172."))
+        or hostname.endswith((".local", ".localhost", ".test"))
+    )
+    if not is_local:
+        proto = "https"  # Modal terminates TLS in front of the container
+    return f"{proto}://{host}"
+
+
+def _share_is_tombstoned(share_id: str) -> bool:
+    if _MODAL_JOBS_DICT is None:
+        return False
+    try:
+        return bool(_MODAL_JOBS_DICT.get(_SHARE_TOMBSTONE_PREFIX + share_id))
+    except Exception:
+        return False
+
+
+def _delete_share_files(share_id: str) -> None:
+    shutil.rmtree(_share_dir(share_id), ignore_errors=True)
+    _commit_modal_storage()
+
+
+def _read_share_meta(share_id: str) -> dict[str, Any] | None:
+    meta_path = _share_dir(share_id) / "share.json"
+    if not meta_path.is_file():
+        _reload_modal_storage()
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _load_active_share(share_id: str) -> dict[str, Any] | None:
+    """The share's metadata, or None if unknown, revoked or expired (expired files are removed)."""
+    if not _SHARE_ID_RE.fullmatch(share_id or "") or _share_is_tombstoned(share_id):
+        return None
+    meta = _read_share_meta(share_id)
+    if meta is None or meta.get("revoked"):
+        return None
+    if time.time() >= float(meta.get("expires_at") or 0):
+        _delete_share_files(share_id)
+        return None
+    return meta
+
+
+def _write_share_meta(share_id: str, meta: dict[str, Any]) -> None:
+    path = _share_dir(share_id) / "share.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, indent=2), "utf-8")
+    tmp.replace(path)
+
+
+def _prune_expired_shares(now: float, limit: int = 300) -> None:
+    root = _share_root()
+    if not root.is_dir():
+        return
+    removed = False
+    for idx, entry in enumerate(root.iterdir()):
+        if idx >= limit or not entry.is_dir():
+            continue
+        try:
+            if entry.name.startswith(".tmp-"):
+                expired = now - entry.stat().st_mtime > 3600
+            else:
+                meta = json.loads((entry / "share.json").read_text("utf-8"))
+                expired = now >= float(meta.get("expires_at") or 0) or bool(meta.get("revoked"))
+        except (OSError, ValueError):
+            expired = now - entry.stat().st_mtime > 3600
+        if expired:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed = True
+    if removed:
+        _commit_modal_storage()
+
+
+def _share_owner_ok(meta: dict[str, Any]) -> bool:
+    token = request.headers.get("X-Share-Token") or ""
+    if not token:
+        body = request.get_json(silent=True) or {}
+        token = str(body.get("revoke_token") or body.get("token") or "")
+    expected = str(meta.get("token_sha256") or "")
+    return bool(token and expected) and hmac.compare_digest(_hash_share_token(token), expected)
+
+
+def _find_job_output(job_id: str) -> tuple[Path | None, dict[str, Any]]:
+    job = _load_job_snapshot(job_id) or {}
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    filename = f"pano_{job_id}.jpg"
+    for candidate in (result.get("filename"), job.get("filename")):
+        if isinstance(candidate, str) and candidate.strip():
+            filename = Path(candidate).name
+            break
+    path = OUTPUT_ROOT / filename
+    if not path.is_file():
+        _reload_modal_storage()
+    return (path if path.is_file() else None), result
+
+
+def _parse_float_field(raw: Any) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _share_urls(share_id: str, base: str) -> dict[str, str]:
+    return {
+        "url": f"{base}/v/{share_id}",
+        "og_image_url": f"{base}/v/{share_id}/og.jpg",
+        "image_url": f"{base}/v/{share_id}/pano.jpg",
+    }
+
+
+@app.route("/share/<job_id>", methods=["POST"])
+def create_share(job_id: str):
+    """
+    Create an unguessable share link for a finished panorama.
+
+    Body (JSON or form, all optional): expires_in_days (1-365, default 30), title, og_style
+    ("wide" | "planet"), haov / vaov. If the job's output is no longer on the server, the client can
+    attach the JPEG as multipart `file` (the 404 reply carries code "upload_required").
+    The reply's `revoke_token` is shown only once; DELETE /share/<share_id> needs it.
+    """
+    if not _JOB_ID_RE.fullmatch(job_id or ""):
+        return jsonify({"error": "Invalid job ID."}), 400
+    payload: dict[str, Any] = dict(request.get_json(silent=True) or {}) or request.form.to_dict()
+
+    try:
+        days = int(float(payload.get("expires_in_days", SHARE_DEFAULT_DAYS)))
+    except (TypeError, ValueError):
+        days = SHARE_DEFAULT_DAYS
+    days = max(1, min(SHARE_MAX_DAYS, days))
+    title = re.sub(r"\s+", " ", str(payload.get("title") or "")).strip()[:80] or SHARE_DEFAULT_TITLE
+    og_style = "planet" if payload.get("og_style") == "planet" else "wide"
+
+    src_path, result = _find_job_output(job_id)
+    upload = request.files.get("file")
+    if src_path is None and (upload is None or not upload.filename):
+        return jsonify({
+            "error": "This panorama is no longer on the server. Upload it as 'file' to share it.",
+            "code": "upload_required",
+            "job_id": job_id,
+        }), 404
+
+    now = time.time()
+    _prune_expired_shares(now)
+    share_id = secrets.token_urlsafe(16)
+    revoke_token = secrets.token_urlsafe(24)
+    root = _share_root()
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = root / f".tmp-{share_id}"
+    tmp_dir.mkdir(parents=True, exist_ok=False)
+    pano_path = tmp_dir / "pano.jpg"
+    try:
+        if src_path is not None:
+            shutil.copyfile(src_path, pano_path)
+        else:
+            assert upload is not None
+            upload.save(str(pano_path))
+            if pano_path.stat().st_size > SHARE_MAX_UPLOAD_BYTES:
+                raise ValueError("The uploaded panorama is too large.")
+        try:
+            with Image.open(pano_path) as probe:
+                fmt, (width, height) = probe.format, probe.size
+        except Exception:
+            raise ValueError("The panorama is not a readable image.")
+        if fmt != "JPEG":
+            raise ValueError("Only JPEG panoramas can be shared.")
+        if not (256 <= width <= 16384 and 128 <= height <= 8192):
+            raise ValueError("The panorama has an unsupported size.")
+
+        haov, vaov = share_render.infer_fov(
+            width,
+            height,
+            _parse_float_field(payload.get("haov")) or _parse_float_field(result.get("haov")),
+            _parse_float_field(payload.get("vaov")) or _parse_float_field(result.get("vaov")),
+        )
+        pano = share_render.load_equirect(pano_path)
+        (tmp_dir / "og.jpg").write_bytes(share_render.render_og_image(pano, haov, vaov, style=og_style))
+
+        meta = {
+            "share_id": share_id,
+            "job_id": job_id,
+            "created_at": now,
+            "expires_at": now + days * 86400,
+            "token_sha256": _hash_share_token(revoke_token),
+            "title": title,
+            "width": width,
+            "height": height,
+            "haov": haov,
+            "vaov": vaov,
+            "og_style": og_style,
+            "videos": {},
+        }
+        (tmp_dir / "share.json").write_text(json.dumps(meta, indent=2), "utf-8")
+        tmp_dir.rename(_share_dir(share_id))
+    except ValueError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return jsonify({"error": str(exc)}), 415
+    except Exception as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.exception("Share creation failed for job %s", job_id)
+        return jsonify({"error": f"Could not create the share link: {exc}"}), 500
+    _commit_modal_storage()
+
+    logger.info("Share %s… created for job %s (%d days)", share_id[:6], job_id, days)
+    return jsonify({
+        "share_id": share_id,
+        "job_id": job_id,
+        **_share_urls(share_id, _public_base_url()),
+        "title": title,
+        "expires_at": meta["expires_at"],
+        "revoke_token": revoke_token,
+    }), 201
+
+
+@app.route("/share/<share_id>", methods=["DELETE"])
+def revoke_share(share_id: str):
+    """Revoke a link (owner only, `X-Share-Token` header): its files are deleted at once."""
+    if not _SHARE_ID_RE.fullmatch(share_id or ""):
+        return jsonify({"error": "Invalid share ID."}), 400
+    if _share_is_tombstoned(share_id):
+        return jsonify({"share_id": share_id, "revoked": True}), 200
+    meta = _read_share_meta(share_id)
+    if meta is None:
+        return jsonify({"error": "Share link not found or already expired.", "share_id": share_id}), 404
+    if not _share_owner_ok(meta):
+        return jsonify({"error": "Not allowed to revoke this link."}), 403
+    if _MODAL_JOBS_DICT is not None:
+        try:
+            _MODAL_JOBS_DICT[_SHARE_TOMBSTONE_PREFIX + share_id] = {"revoked_at": time.time()}
+        except Exception as exc:
+            logger.warning("Could not record share tombstone: %s", exc)
+    _delete_share_files(share_id)
+    logger.info("Share %s… revoked", share_id[:6])
+    return jsonify({"share_id": share_id, "revoked": True}), 200
+
+
+@app.route("/share/<share_id>/video", methods=["POST"])
+def render_share_video(share_id: str):
+    """
+    Render (once, then cached) a 6-10 s H.264 MP4 of the shared panorama for WhatsApp Status,
+    Instagram and chats. Owner only. Body: aspect portrait|landscape|square, style pan|planet,
+    seconds 6-10.
+    """
+    meta = _load_active_share(share_id)
+    if meta is None:
+        return jsonify({"error": "Share link not found or expired."}), 404
+    if not _share_owner_ok(meta):
+        return jsonify({"error": "Not allowed to render a video for this link."}), 403
+    body = request.get_json(silent=True) or {}
+    aspect = body.get("aspect") if body.get("aspect") in share_render.VIDEO_SIZES else "portrait"
+    style = "planet" if body.get("style") == "planet" else "pan"
+    try:
+        seconds = float(body.get("seconds", 8))
+    except (TypeError, ValueError):
+        seconds = 8.0
+    name = f"pan_{aspect}_{style}.mp4"
+    out_path = _share_dir(share_id) / name
+    base = _public_base_url()
+
+    with _SHARE_RENDER_LOCK:
+        if not out_path.is_file():
+            if not share_render.h264_encoder_available():
+                return jsonify({"error": "Video rendering is not available on this server (ffmpeg missing)."}), 503
+            started = time.time()
+            try:
+                pano = share_render.load_equirect(_share_dir(share_id) / "pano.jpg")
+                info = share_render.render_pan_video(
+                    pano, out_path, float(meta.get("haov") or 360), float(meta.get("vaov") or 180),
+                    aspect=aspect, seconds=seconds, style=style,
+                )
+            except Exception as exc:
+                logger.exception("Share video render failed")
+                return jsonify({"error": f"Could not render the video: {exc}"}), 500
+            meta = _read_share_meta(share_id) or meta
+            meta.setdefault("videos", {})[name] = {**info, "render_sec": round(time.time() - started, 2)}
+            _write_share_meta(share_id, meta)
+            _commit_modal_storage()
+    video = (meta.get("videos") or {}).get(name, {})
+    return jsonify({"share_id": share_id, "video_url": f"{base}/v/{share_id}/{name}", **video}), 200
+
+
+def _share_page_headers(resp: Any, cache: str = "private, max-age=300") -> Any:
+    resp.headers["Cache-Control"] = cache
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@app.route("/v/<share_id>", methods=["GET"])
+def share_viewer(share_id: str):
+    meta = _load_active_share(share_id)
+    if meta is None:
+        html = render_template("share_viewer.html", unavailable=True, cfg=None, meta=None, og=None)
+        return _share_page_headers(app.response_class(html, status=404, mimetype="text/html"), "no-store")
+    base = _public_base_url()
+    urls = _share_urls(share_id, base)
+    cfg = {
+        "imageUrl": f"/v/{share_id}/pano.jpg",
+        "width": meta.get("width"),
+        "height": meta.get("height"),
+        "haov": meta.get("haov") or 360,
+        "vaov": meta.get("vaov") or 180,
+    }
+    og = {
+        "title": meta.get("title") or SHARE_DEFAULT_TITLE,
+        "description": SHARE_DEFAULT_DESCRIPTION,
+        "url": urls["url"],
+        "image": urls["og_image_url"],
+        "image_width": share_render.OG_WIDTH,
+        "image_height": share_render.OG_HEIGHT,
+        "expires": time.strftime("%d %b %Y", time.gmtime(float(meta.get("expires_at") or 0))),
+    }
+    html = render_template("share_viewer.html", unavailable=False, cfg=cfg, meta=meta, og=og)
+    return _share_page_headers(app.response_class(html, status=200, mimetype="text/html"))
+
+
+@app.route("/v/<share_id>/<asset>", methods=["GET"])
+def share_asset(share_id: str, asset: str):
+    if not _SHARE_ASSET_RE.fullmatch(asset or ""):
+        return jsonify({"error": "Not found."}), 404
+    meta = _load_active_share(share_id)
+    if meta is None:
+        return _share_page_headers(jsonify({"error": "Share link not found or expired."}), "no-store"), 404
+    directory = _share_dir(share_id)
+    if not (directory / asset).is_file():
+        _reload_modal_storage()
+    if not (directory / asset).is_file():
+        return jsonify({"error": "Not found."}), 404
+    mimetype = "video/mp4" if asset.endswith(".mp4") else "image/jpeg"
+    resp = send_from_directory(str(directory), asset, mimetype=mimetype, conditional=True)
+    # Crawlers (WhatsApp, Facebook, X) fetch og.jpg from their own caches; keep it cacheable.
+    return _share_page_headers(resp, "public, max-age=86400" if asset == "og.jpg" else "private, max-age=3600")
 
 
 if __name__ == "__main__":

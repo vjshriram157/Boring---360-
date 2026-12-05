@@ -33,7 +33,9 @@ export function SphereCoverageRadar({
   relativeYawDeg,
 }: SphereCoverageRadarProps) {
   const fovHalfRad = (25 * Math.PI) / 180;
-  const headingRad = ((relativeYawDeg - 90) * Math.PI) / 180;
+  // Never let a NaN heading reach the SVG path string: react-native-svg's native parser throws on it.
+  const safeYawDeg = Number.isFinite(relativeYawDeg) ? relativeYawDeg : 0;
+  const headingRad = ((safeYawDeg - 90) * Math.PI) / 180;
   const coneLen = 34;
   const x1 = CX + Math.cos(headingRad - fovHalfRad) * coneLen;
   const y1 = CY + Math.sin(headingRad - fovHalfRad) * coneLen;

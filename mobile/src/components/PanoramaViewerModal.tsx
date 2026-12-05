@@ -3,29 +3,39 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
-import { Asset, requestPermissionsAsync } from 'expo-media-library';
-import * as Sharing from 'expo-sharing';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
-import { savePanoramaToCollection } from '../services/collectionStorage';
+import { downloadPanoramaWithRetry, qualityLabelForWidth } from '../services/collectionStorage';
+import { confirmDeletePanorama, saveToPhoneGallery } from '../services/galleryActions';
+import type { SharePanoramaInput } from '../services/shareLinks';
+import { getViewerPreviewUri } from '../services/viewerPreview';
+import { buildViewerHtml } from './panoramaViewerHtml';
+import { ShareSheetModal } from './ShareSheetModal';
 import { colors, monoFont, radii } from '../theme';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
 
 interface PanoramaViewerModalProps {
   visible: boolean;
   item: PanoramaHistoryItem | null;
-  isSavedToCollection?: boolean;
-  onSavedToCollection?: (saved: SavedPanoramaItem) => void;
+  /** The in-app gallery entry for this panorama (on-device JPEG), once saved. */
+  galleryEntry?: SavedPanoramaItem | null;
+  onDelete?: (id: string) => void;
   onClose: () => void;
 }
+
+/** In-page texture-load timeout; React Native keeps its own watchdog a little longer than this. */
+const VIEWER_LOAD_TIMEOUT_MS = 25000;
+const NATIVE_WATCHDOG_MS = VIEWER_LOAD_TIMEOUT_MS + 5000;
 
 function wrapAngleRad(diff: number): number {
   let a = diff;
@@ -34,528 +44,11 @@ function wrapAngleRad(diff: number): number {
   return a;
 }
 
-/**
- * Build a self-contained WebGL 360° viewer supporting smooth transitions between
- * Normal Equirectangular Sphere navigation (rectilinear, k=0) and Stereographic
- * Nadir-facing Wide-FOV "Tiny Planet" projection (k=1).
- */
-function buildViewerHtml(
-  imageUrl: string,
-  width: number | null,
-  height: number | null,
-  haov?: number,
-  vaov?: number
-): string {
-  let effHaov = 360;
-  let effVaov = 180;
-  let minYaw = -180;
-  let maxYaw = 180;
-  let minPitch = -89.5;
-  let maxPitch = 89.5;
-  let initialHfov = 95;
-
-  if (typeof haov === 'number' && typeof vaov === 'number' && haov > 0 && vaov > 0) {
-    effHaov = Math.max(30, Math.min(360, haov));
-    effVaov = Math.max(20, Math.min(180, vaov));
-    if (effHaov < 350) {
-      minYaw = -effHaov / 2;
-      maxYaw = effHaov / 2;
-      initialHfov = Math.min(95, Math.max(45, effHaov * 0.72));
-    }
-    if (effVaov < 178) {
-      minPitch = -effVaov / 2;
-      maxPitch = effVaov / 2;
-    }
-  } else if (width && height && width / height > 2.05) {
-    effVaov = Math.max(30, Math.min(180, Math.round((360 * height) / width)));
-    minPitch = -effVaov / 2;
-    maxPitch = effVaov / 2;
-  }
-
-  const viewerConfig = JSON.stringify({
-    imageUrl,
-    haov: effHaov,
-    vaov: effVaov,
-    minYaw,
-    maxYaw,
-    minPitch,
-    maxPitch,
-    initialHfov,
-  });
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body, #glCanvas {
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #0A1F15;
-      touch-action: none;
-      -webkit-user-select: none;
-      user-select: none;
-      display: block;
-    }
-  </style>
-</head>
-<body>
-  <canvas id="glCanvas"></canvas>
-  <script>
-    (function () {
-      var CFG = ${viewerConfig};
-      var post = function (payload) {
-        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
-          window.ReactNativeWebView.postMessage(JSON.stringify(payload));
-        }
-      };
-
-      var canvas = document.getElementById('glCanvas');
-      var gl = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: false })
-        || canvas.getContext('experimental-webgl', { antialias: true, alpha: false });
-
-      if (!gl) {
-        post({ type: 'error', message: 'WebGL is unavailable in this WebView.' });
-        return;
-      }
-
-      var vsSource = [
-        'attribute vec2 aPos;',
-        'varying vec2 vUv;',
-        'void main() {',
-        '  vUv = aPos;',
-        '  gl_Position = vec4(aPos, 0.0, 1.0);',
-        '}'
-      ].join('\\n');
-
-      var fsSource = [
-        'precision highp float;',
-        'varying vec2 vUv;',
-        'uniform sampler2D uTex;',
-        'uniform float uAspect;',
-        'uniform float uYaw;',
-        'uniform float uPitch;',
-        'uniform float uHfov;',
-        'uniform float uStereo;',
-        'uniform float uHaovRad;',
-        'uniform float uVaovRad;',
-        '',
-        'const float PI = 3.14159265358979323846;',
-        '',
-        'void main() {',
-        '  float k = clamp(uStereo, 0.0, 1.0);',
-        '  float halfAngle = uHfov / (2.0 * (1.0 + k));',
-        '  float scale = tan(halfAngle);',
-        '  float px = vUv.x * scale;',
-        '  float py = (vUv.y * scale) / max(0.25, uAspect);',
-        '  float s2 = px * px + py * py;',
-        '',
-        '  // Generalized perspective (k=0) to stereographic (k=1) inverse projection on unit sphere',
-        '  float disc = 1.0 + (1.0 - k * k) * s2;',
-        '  float t = (k + sqrt(max(0.0, disc))) / (s2 + 1.0);',
-        '  vec3 dCam = normalize(vec3(t * px, t * py, t - k));',
-        '',
-        '  // Rotate camera ray by pitch (around X) then yaw (around Y)',
-        '  float cp = cos(uPitch);',
-        '  float sp = sin(uPitch);',
-        '  vec3 dPitch = vec3(dCam.x, dCam.y * cp + dCam.z * sp, -dCam.y * sp + dCam.z * cp);',
-        '',
-        '  float cy = cos(uYaw);',
-        '  float sy = sin(uYaw);',
-        '  vec3 dWorld = vec3(dPitch.x * cy + dPitch.z * sy, dPitch.y, -dPitch.x * sy + dPitch.z * cy);',
-        '',
-        '  float lon = atan(dWorld.x, dWorld.z);',
-        '  float lat = asin(clamp(dWorld.y, -1.0, 1.0));',
-        '',
-        '  float u = 0.5 + (lon / uHaovRad);',
-        '  float v = 0.5 - (lat / uVaovRad);',
-        '',
-        '  if (uHaovRad < 6.20 && (u < 0.0 || u > 1.0)) {',
-        '    gl_FragColor = vec4(0.023, 0.027, 0.035, 1.0);',
-        '    return;',
-        '  }',
-        '  if (uVaovRad < 3.12 && (v < 0.0 || v > 1.0)) {',
-        '    gl_FragColor = vec4(0.023, 0.027, 0.035, 1.0);',
-        '    return;',
-        '  }',
-        '',
-        '  u = fract(u);',
-        '  v = clamp(v, 0.001, 0.999);',
-        '  gl_FragColor = texture2D(uTex, vec2(u, v));',
-        '}'
-      ].join('\\n');
-
-      function compileShader(type, src) {
-        var shader = gl.createShader(type);
-        gl.shaderSource(shader, src);
-        gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-          throw new Error(gl.getShaderInfoLog(shader) || 'Shader compile error');
-        }
-        return shader;
-      }
-
-      var program;
-      try {
-        var vs = compileShader(gl.VERTEX_SHADER, vsSource);
-        var fs = compileShader(gl.FRAGMENT_SHADER, fsSource);
-        program = gl.createProgram();
-        gl.attachShader(program, vs);
-        gl.attachShader(program, fs);
-        gl.linkProgram(program);
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-          throw new Error(gl.getProgramInfoLog(program) || 'Program link error');
-        }
-      } catch (e) {
-        post({ type: 'error', message: e && e.message ? e.message : 'Failed to initialize WebGL shader.' });
-        return;
-      }
-
-      gl.useProgram(program);
-      var quadBuf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      var aPosLoc = gl.getAttribLocation(program, 'aPos');
-      gl.enableVertexAttribArray(aPosLoc);
-      gl.vertexAttribPointer(aPosLoc, 2, gl.FLOAT, false, 0, 0);
-
-      var uTexLoc = gl.getUniformLocation(program, 'uTex');
-      var uAspectLoc = gl.getUniformLocation(program, 'uAspect');
-      var uYawLoc = gl.getUniformLocation(program, 'uYaw');
-      var uPitchLoc = gl.getUniformLocation(program, 'uPitch');
-      var uHfovLoc = gl.getUniformLocation(program, 'uHfov');
-      var uStereoLoc = gl.getUniformLocation(program, 'uStereo');
-      var uHaovLoc = gl.getUniformLocation(program, 'uHaovRad');
-      var uVaovLoc = gl.getUniformLocation(program, 'uVaovRad');
-
-      var tex = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, CFG.haov >= 355 ? gl.REPEAT : gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-      var DEG2RAD = Math.PI / 180;
-      var state = {
-        yaw: 0,
-        pitch: 0,
-        hfov: CFG.initialHfov,
-        stereo: 0,
-        tinyPlanet: false,
-        autoRotate: false,
-        velYaw: 0,
-        velPitch: 0,
-        textureReady: false,
-      };
-
-      var anim = null;
-
-      function clampYaw(y) {
-        if (CFG.haov < 350) {
-          return Math.max(CFG.minYaw, Math.min(CFG.maxYaw, y));
-        }
-        return ((y + 180) % 360 + 360) % 360 - 180;
-      }
-
-      function clampPitch(p) {
-        if (state.tinyPlanet || (anim && anim.toStereo > 0.5) || state.stereo > 0.15) {
-          return Math.max(-90, Math.min(90, p));
-        }
-        return Math.max(CFG.minPitch, Math.min(CFG.maxPitch, p));
-      }
-
-      function clampHfov(f) {
-        var isPlanetView = state.tinyPlanet || state.stereo > 0.35 || (anim && anim.toStereo > 0.5);
-        var minF = isPlanetView ? 120 : 35;
-        var maxF = isPlanetView ? 315 : 125;
-        return Math.max(minF, Math.min(maxF, f));
-      }
-
-      function easeInOutCubic(t) {
-        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-      }
-
-      function resizeCanvas() {
-        var dpr = Math.min(window.devicePixelRatio || 1, 2);
-        var w = Math.max(1, Math.floor(window.innerWidth * dpr));
-        var h = Math.max(1, Math.floor(window.innerHeight * dpr));
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-          gl.viewport(0, 0, w, h);
-        }
-      }
-
-      function renderFrame() {
-        if (!state.textureReady) return;
-        resizeCanvas();
-        gl.useProgram(program);
-        gl.uniform1i(uTexLoc, 0);
-        gl.uniform1f(uAspectLoc, canvas.width / Math.max(1, canvas.height));
-        gl.uniform1f(uYawLoc, state.yaw * DEG2RAD);
-        gl.uniform1f(uPitchLoc, state.pitch * DEG2RAD);
-        gl.uniform1f(uHfovLoc, state.hfov * DEG2RAD);
-        gl.uniform1f(uStereoLoc, state.stereo);
-        gl.uniform1f(uHaovLoc, CFG.haov * DEG2RAD);
-        gl.uniform1f(uVaovLoc, CFG.vaov * DEG2RAD);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      }
-
-      var lastTickMs = performance.now();
-      function loop(nowMs) {
-        var dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTickMs) / 1000));
-        lastTickMs = nowMs;
-
-        if (anim) {
-          var elapsed = nowMs - anim.startMs;
-          var rawT = Math.min(1, elapsed / anim.durationMs);
-          var e = easeInOutCubic(rawT);
-          state.yaw = anim.fromYaw + anim.deltaYaw * e;
-          state.pitch = anim.fromPitch + (anim.toPitch - anim.fromPitch) * e;
-          state.hfov = anim.fromHfov + (anim.toHfov - anim.fromHfov) * e;
-          state.stereo = anim.fromStereo + (anim.toStereo - anim.fromStereo) * e;
-          if (rawT >= 1) {
-            state.yaw = clampYaw(anim.fromYaw + anim.deltaYaw);
-            state.pitch = anim.toPitch;
-            state.hfov = anim.toHfov;
-            state.stereo = anim.toStereo;
-            anim = null;
-          }
-        } else {
-          if (state.autoRotate && !touchState.dragging) {
-            state.yaw = clampYaw(state.yaw + dt * 10.0);
-          }
-          if (!touchState.dragging && (Math.abs(state.velYaw) > 0.01 || Math.abs(state.velPitch) > 0.01)) {
-            state.yaw = clampYaw(state.yaw + state.velYaw * dt);
-            state.pitch = clampPitch(state.pitch + state.velPitch * dt);
-            var damping = Math.exp(-6.5 * dt);
-            state.velYaw *= damping;
-            state.velPitch *= damping;
-          }
-        }
-
-        renderFrame();
-        requestAnimationFrame(loop);
-      }
-
-      var touchState = {
-        dragging: false,
-        pinching: false,
-        lastX: 0,
-        lastY: 0,
-        lastMoveMs: 0,
-        pinchStartDist: 0,
-        pinchStartHfov: 95,
-      };
-
-      function getTouchDist(t1, t2) {
-        var dx = t1.clientX - t2.clientX;
-        var dy = t1.clientY - t2.clientY;
-        return Math.sqrt(dx * dx + dy * dy);
-      }
-
-      canvas.addEventListener('touchstart', function (ev) {
-        anim = null;
-        if (ev.touches.length === 1) {
-          touchState.dragging = true;
-          touchState.pinching = false;
-          touchState.lastX = ev.touches[0].clientX;
-          touchState.lastY = ev.touches[0].clientY;
-          touchState.lastMoveMs = performance.now();
-          state.velYaw = 0;
-          state.velPitch = 0;
-        } else if (ev.touches.length >= 2) {
-          touchState.dragging = false;
-          touchState.pinching = true;
-          touchState.pinchStartDist = getTouchDist(ev.touches[0], ev.touches[1]);
-          touchState.pinchStartHfov = state.hfov;
-        }
-      }, { passive: false });
-
-      canvas.addEventListener('touchmove', function (ev) {
-        ev.preventDefault();
-        if (ev.touches.length === 1 && touchState.dragging) {
-          var now = performance.now();
-          var dt = Math.max(0.004, (now - touchState.lastMoveMs) / 1000);
-          var dx = ev.touches[0].clientX - touchState.lastX;
-          var dy = ev.touches[0].clientY - touchState.lastY;
-          touchState.lastX = ev.touches[0].clientX;
-          touchState.lastY = ev.touches[0].clientY;
-          touchState.lastMoveMs = now;
-
-          var sens = (state.tinyPlanet ? 115 : state.hfov) / Math.max(320, window.innerWidth);
-          var dYaw = -dx * sens;
-          var dPitch = state.tinyPlanet ? dy * sens * 0.55 : dy * sens;
-          state.yaw = clampYaw(state.yaw + dYaw);
-          state.pitch = clampPitch(state.pitch + dPitch);
-          state.velYaw = dYaw / dt;
-          state.velPitch = dPitch / dt;
-        } else if (ev.touches.length >= 2 && touchState.pinching) {
-          var dist = getTouchDist(ev.touches[0], ev.touches[1]);
-          if (touchState.pinchStartDist > 8) {
-            var ratio = touchState.pinchStartDist / Math.max(8, dist);
-            state.hfov = clampHfov(touchState.pinchStartHfov * ratio);
-          }
-        }
-      }, { passive: false });
-
-      canvas.addEventListener('touchend', function (ev) {
-        if (ev.touches.length === 0) {
-          touchState.dragging = false;
-          touchState.pinching = false;
-        } else if (ev.touches.length === 1) {
-          touchState.pinching = false;
-          touchState.dragging = true;
-          touchState.lastX = ev.touches[0].clientX;
-          touchState.lastY = ev.touches[0].clientY;
-        }
-      });
-
-      var mouseDragging = false;
-      canvas.addEventListener('mousedown', function (ev) {
-        anim = null;
-        mouseDragging = true;
-        touchState.dragging = true;
-        touchState.lastX = ev.clientX;
-        touchState.lastY = ev.clientY;
-        state.velYaw = 0;
-        state.velPitch = 0;
-      });
-      window.addEventListener('mousemove', function (ev) {
-        if (!mouseDragging) return;
-        var dx = ev.clientX - touchState.lastX;
-        var dy = ev.clientY - touchState.lastY;
-        touchState.lastX = ev.clientX;
-        touchState.lastY = ev.clientY;
-        var sens = (state.tinyPlanet ? 115 : state.hfov) / Math.max(320, window.innerWidth);
-        state.yaw = clampYaw(state.yaw - dx * sens);
-        state.pitch = clampPitch(state.pitch + dy * sens);
-      });
-      window.addEventListener('mouseup', function () {
-        mouseDragging = false;
-        touchState.dragging = false;
-      });
-      canvas.addEventListener('wheel', function (ev) {
-        ev.preventDefault();
-        state.hfov = clampHfov(state.hfov + ev.deltaY * 0.08);
-      }, { passive: false });
-
-      function animateTo(targetPitch, targetHfov, targetStereo, durationMs, targetYaw) {
-        state.velYaw = 0;
-        state.velPitch = 0;
-        var nextYaw = typeof targetYaw === 'number' ? targetYaw : state.yaw;
-        var deltaYaw = ((nextYaw - state.yaw + 180) % 360 + 360) % 360 - 180;
-        anim = {
-          startMs: performance.now(),
-          durationMs: durationMs || 700,
-          fromYaw: state.yaw,
-          deltaYaw: deltaYaw,
-          fromPitch: state.pitch,
-          toPitch: targetPitch,
-          fromHfov: state.hfov,
-          toHfov: targetHfov,
-          fromStereo: state.stereo,
-          toStereo: targetStereo,
-        };
-      }
-
-      window.__setTinyPlanet = function (enabled) {
-        state.tinyPlanet = Boolean(enabled);
-        if (state.tinyPlanet) {
-          // Smoothly transition into stereographic nadir-facing wide-FOV Little Planet projection
-          animateTo(-90, 275, 1.0, 720);
-        } else {
-          // Smoothly animate back to normal equirectangular sphere navigation
-          animateTo(0, CFG.initialHfov, 0.0, 720);
-        }
-      };
-
-      window.__resetView = function () {
-        if (state.tinyPlanet) {
-          animateTo(-90, 275, 1.0, 480, 0);
-        } else {
-          animateTo(0, CFG.initialHfov, 0.0, 480, 0);
-        }
-      };
-
-      window.__setAutoRotate = function (enabled) {
-        state.autoRotate = Boolean(enabled);
-      };
-
-      window.__applyNativeGyroDelta = function (dYaw, dPitch) {
-        anim = null;
-        state.yaw = clampYaw(state.yaw + dYaw);
-        if (!state.tinyPlanet) {
-          state.pitch = clampPitch(state.pitch + dPitch);
-        }
-      };
-
-      var gyroListener = null;
-      var lastAlpha = null;
-      var lastBeta = null;
-      window.__setGyro = function (enabled) {
-        if (gyroListener) {
-          window.removeEventListener('deviceorientation', gyroListener);
-          gyroListener = null;
-        }
-        lastAlpha = null;
-        lastBeta = null;
-        if (!enabled) {
-          post({ type: 'gyroState', active: false, mode: 'off' });
-          return;
-        }
-        // Let React Native DeviceMotion drive smooth 30Hz native gyro deltas across Android/iOS
-        post({ type: 'needNativeGyro' });
-      };
-
-      var img = new Image();
-      if (!/^data:/i.test(CFG.imageUrl)) {
-        img.crossOrigin = 'anonymous';
-      }
-      img.onload = function () {
-        try {
-          var maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
-          var sourceEl = img;
-          if (img.naturalWidth > maxTex || img.naturalHeight > maxTex) {
-            var ratio = Math.min(maxTex / img.naturalWidth, maxTex / img.naturalHeight);
-            var off = document.createElement('canvas');
-            off.width = Math.max(2, Math.floor(img.naturalWidth * ratio));
-            off.height = Math.max(2, Math.floor(img.naturalHeight * ratio));
-            var ctx = off.getContext('2d');
-            ctx.drawImage(img, 0, 0, off.width, off.height);
-            sourceEl = off;
-          }
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
-          state.textureReady = true;
-          renderFrame();
-          requestAnimationFrame(loop);
-          post({ type: 'loaded' });
-        } catch (err) {
-          post({
-            type: 'error',
-            message: err && err.message ? err.message : 'Unable to upload panorama texture to GPU.',
-          });
-        }
-      };
-      img.onerror = function () {
-        post({ type: 'error', message: 'Could not load panorama texture from studio server.' });
-      };
-      img.src = CFG.imageUrl;
-    })();
-  </script>
-</body>
-</html>`;
-}
-
 export function PanoramaViewerModal({
   visible,
   item,
-  isSavedToCollection = false,
-  onSavedToCollection,
+  galleryEntry = null,
+  onDelete,
   onClose,
 }: PanoramaViewerModalProps) {
   const insets = useSafeAreaInsets();
@@ -570,9 +63,11 @@ export function PanoramaViewerModal({
   const [gyroActive, setGyroActive] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [tinyPlanetMode, setTinyPlanetMode] = useState(false);
-  const [savingToGallery, setSavingToGallery] = useState(false);
-  const [savedSuccess, setSavedSuccess] = useState(false);
-  const [sharingFile, setSharingFile] = useState(false);
+  const [busyAction, setBusyAction] = useState<'save' | null>(null);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const { width: windowWidth } = useWindowDimensions();
+  const compactHud = windowWidth < 420;
 
   const stopNativeGyro = useCallback(() => {
     if (nativeGyroSubRef.current) {
@@ -628,7 +123,8 @@ export function PanoramaViewerModal({
       setGyroActive(false);
       setAutoRotate(false);
       setTinyPlanetMode(false);
-      setSavedSuccess(false);
+      setBusyAction(null);
+      setShareSheetOpen(false);
       setResolvedImageUrl(null);
       return;
     }
@@ -637,44 +133,108 @@ export function PanoramaViewerModal({
     setGyroActive(false);
     setAutoRotate(false);
     setTinyPlanetMode(false);
-    setSavedSuccess(Boolean(isSavedToCollection));
-  }, [visible, item?.job_id, isSavedToCollection, stopNativeGyro]);
+  }, [visible, item?.job_id, stopNativeGyro]);
 
+  /** Full-resolution JPEG on this device (downloaded to the cache for remote results). */
+  const ensureLocalJpeg = useCallback(async (): Promise<string> => {
+    if (!item) throw new Error('No panorama selected.');
+    if (item.fullImageUrl.startsWith('file://')) {
+      const savedFile = new File(item.fullImageUrl);
+      if (savedFile.exists) {
+        return item.fullImageUrl;
+      }
+      throw new Error('Saved panorama file is missing from device storage.');
+    }
+
+    const cached = localCacheRef.current.get(item.fullImageUrl);
+    if (cached) {
+      const existing = new File(cached);
+      if (existing.exists) {
+        return cached;
+      }
+    }
+
+    const safeName = item.filename || `pano_${item.job_id}.jpg`;
+    const targetFile = new File(Paths.cache, safeName);
+    const downloaded = await downloadPanoramaWithRetry(item.fullImageUrl, targetFile);
+    localCacheRef.current.set(item.fullImageUrl, downloaded.uri);
+    return downloaded.uri;
+  }, [item]);
+
+  // Prefer the gallery's on-device copy; fall back to the item's own file or a download.
+  const galleryFileUri = galleryEntry?.fileUri ?? null;
+  const localFileUri = useCallback(async (): Promise<string> => {
+    if (galleryFileUri?.startsWith('file://')) {
+      try {
+        if (new File(galleryFileUri).exists) return galleryFileUri;
+      } catch {
+        // fall through to the item's own file / a fresh download
+      }
+    }
+    return ensureLocalJpeg();
+  }, [galleryFileUri, ensureLocalJpeg]);
+
+  // Resolve what the WebGL viewer renders: a display-safe (<= 2048 px wide) copy of the panorama.
+  // The original 2.5K/4K file is left untouched and is what Download / Share use.
   useEffect(() => {
     let active = true;
     if (!visible || !item) {
       setResolvedImageUrl(null);
       return;
     }
+    setResolvedImageUrl(null);
 
-    if (item.fullImageUrl.startsWith('file://')) {
-      setResolvedImageUrl(null);
-      const localFile = new File(item.fullImageUrl);
-      if (!localFile.exists) {
-        setViewerLoading(false);
-        setViewerError('Saved panorama file could not be found on this device.');
+    const remoteUrl = () => {
+      const separator = item.fullImageUrl.includes('?') ? '&' : '?';
+      return `${item.fullImageUrl}${separator}t=${item.createdAt}`;
+    };
+
+    if (Platform.OS === 'web') {
+      // No native file system / image manipulator here; the page resamples to a GPU-safe size.
+      setResolvedImageUrl(item.fullImageUrl.startsWith('file://') ? item.fullImageUrl : remoteUrl());
+      return;
+    }
+
+    (async () => {
+      let sourceUri: string;
+      try {
+        sourceUri = await localFileUri();
+      } catch (err) {
+        if (!active) return;
+        if (item.fullImageUrl.startsWith('file://')) {
+          setViewerLoading(false);
+          setViewerError(
+            err instanceof Error ? err.message : 'Saved panorama file could not be found on this device.'
+          );
+        } else {
+          // Download failed: stream the remote URL; the page still resamples it to a GPU-safe size.
+          setResolvedImageUrl(remoteUrl());
+        }
         return;
       }
-      localFile
-        .base64()
-        .then((b64) => {
-          if (!active) return;
-          setResolvedImageUrl(`data:image/jpeg;base64,${b64}`);
-        })
-        .catch(() => {
-          if (!active) return;
-          setViewerLoading(false);
-          setViewerError('Unable to read saved panorama from device storage.');
-        });
-    } else {
-      const separator = item.fullImageUrl.includes('?') ? '&' : '?';
-      setResolvedImageUrl(`${item.fullImageUrl}${separator}t=${item.createdAt}`);
-    }
+
+      let displayUri = sourceUri;
+      try {
+        displayUri = await getViewerPreviewUri(sourceUri, item.job_id, item.width);
+      } catch (err) {
+        // Keep the original; the page downsamples to a power-of-two texture itself.
+        if (__DEV__) console.warn('[PanoramaViewer] preview copy failed, using original', err);
+      }
+
+      const b64 = await new File(displayUri).base64();
+      if (!active) return;
+      setResolvedImageUrl(`data:image/jpeg;base64,${b64}`);
+    })().catch(() => {
+      if (!active) return;
+      setViewerLoading(false);
+      setViewerError('Unable to read the panorama from device storage.');
+    });
 
     return () => {
       active = false;
     };
-  }, [visible, item]);
+    // reloadNonce re-runs this on Retry.
+  }, [visible, item, localFileUri, reloadNonce]);
 
   useEffect(() => {
     return () => stopNativeGyro();
@@ -682,22 +242,66 @@ export function PanoramaViewerModal({
 
   const html = useMemo(() => {
     if (!item || !resolvedImageUrl) return '';
-    return buildViewerHtml(resolvedImageUrl, item.width, item.height, item.haov, item.vaov);
+    return buildViewerHtml(
+      resolvedImageUrl,
+      item.width,
+      item.height,
+      item.haov,
+      item.vaov,
+      VIEWER_LOAD_TIMEOUT_MS
+    );
   }, [item, resolvedImageUrl]);
+
+  // Native watchdog: if the page never reports back (e.g. the WebView bridge or JS stalled), show
+  // the error/retry overlay instead of an endless spinner over a black sphere.
+  useEffect(() => {
+    if (!visible || !viewerLoading || viewerError) return;
+    const timer = setTimeout(() => {
+      setViewerLoading(false);
+      setViewerError('The 360° viewer did not finish loading this panorama.');
+    }, NATIVE_WATCHDOG_MS);
+    return () => clearTimeout(timer);
+  }, [visible, viewerLoading, viewerError, reloadNonce]);
+
+  const handleRetry = () => {
+    setViewerError(null);
+    setViewerLoading(true);
+    setTinyPlanetMode(false);
+    setAutoRotate(false);
+    stopNativeGyro();
+    setGyroActive(false);
+    setReloadNonce((n) => n + 1);
+  };
 
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     try {
       const msg = JSON.parse(event.nativeEvent.data) as {
         type: string;
+        code?: string;
         message?: string;
         active?: boolean;
+        textureWidth?: number;
+        textureHeight?: number;
+        sourceWidth?: number;
+        sourceHeight?: number;
+        maxTextureSize?: number;
       };
       if (msg.type === 'loaded') {
+        if (__DEV__) {
+          console.log(
+            `[PanoramaViewer] texture ${msg.textureWidth}x${msg.textureHeight} ` +
+              `(source ${msg.sourceWidth}x${msg.sourceHeight}, MAX_TEXTURE_SIZE ${msg.maxTextureSize})`
+          );
+        }
         setViewerLoading(false);
         setViewerError(null);
       } else if (msg.type === 'error') {
+        if (__DEV__) console.warn(`[PanoramaViewer] load error (${msg.code ?? 'unknown'}): ${msg.message}`);
         setViewerLoading(false);
         setViewerError(msg.message || 'Unable to load panorama in 360° viewer.');
+      } else if (msg.type === 'retrying') {
+        setViewerError(null);
+        setViewerLoading(true);
       } else if (msg.type === 'needNativeGyro') {
         startNativeGyro();
       } else if (msg.type === 'gyroState') {
@@ -740,91 +344,39 @@ export function PanoramaViewerModal({
     webViewRef.current?.injectJavaScript('window.__resetView && window.__resetView(); true;');
   };
 
-  const ensureLocalJpeg = async (): Promise<string> => {
-    if (!item) throw new Error('No panorama selected.');
-    if (item.fullImageUrl.startsWith('file://')) {
-      const savedFile = new File(item.fullImageUrl);
-      if (savedFile.exists) {
-        return item.fullImageUrl;
-      }
-      throw new Error('Saved panorama file is missing from device storage.');
-    }
-
-    const cached = localCacheRef.current.get(item.fullImageUrl);
-    if (cached) {
-      const existing = new File(cached);
-      if (existing.exists) {
-        return cached;
-      }
-    }
-
-    const safeName = item.filename || `pano_${item.job_id}.jpg`;
-    const targetFile = new File(Paths.cache, safeName);
-    const downloaded = await File.downloadFileAsync(item.fullImageUrl, targetFile, {
-      idempotent: true,
-    });
-    localCacheRef.current.set(item.fullImageUrl, downloaded.uri);
-    return downloaded.uri;
-  };
-
-  const isSaved = savedSuccess || Boolean(isSavedToCollection);
-
-  const handleSaveToGallery = async () => {
-    if (!item || savingToGallery || isSaved) return;
-    setSavingToGallery(true);
+  // Download / Share always use the full-resolution original (never the viewer preview copy).
+  const handleSaveToPhone = async () => {
+    if (!item || busyAction) return;
+    setBusyAction('save');
     try {
-      const permission = await requestPermissionsAsync(true, ['photo']);
-      if (!permission.granted) {
-        Alert.alert(
-          'Permission Required',
-          'Grant photo library permission to save the stitched 360° JPEG to your device.'
-        );
-        return;
-      }
-
-      const localUri = await ensureLocalJpeg();
-      await Asset.create(localUri);
-      const savedEntry = await savePanoramaToCollection(item, localUri);
-      setSavedSuccess(true);
-      onSavedToCollection?.(savedEntry);
-      Alert.alert(
-        'Saved to Gallery',
-        `${item.filename} has been saved to your Photos and added to your Boring360 Collection.`
-      );
+      await saveToPhoneGallery(await localFileUri());
     } catch (err) {
-      Alert.alert(
-        'Save Failed',
-        err instanceof Error ? err.message : 'Unable to save panorama to gallery.'
-      );
+      Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to save the panorama.');
     } finally {
-      setSavingToGallery(false);
+      setBusyAction(null);
     }
   };
 
-  const handleShare = async () => {
-    if (!item || sharingFile) return;
-    setSharingFile(true);
-    try {
-      const isAvailable = await Sharing.isAvailableAsync();
-      if (!isAvailable) {
-        Alert.alert('Sharing Unavailable', 'Native file sharing is not supported on this device.');
-        return;
-      }
+  const shareInput = useMemo<SharePanoramaInput | null>(() => {
+    if (!item) return null;
+    return {
+      jobId: item.job_id,
+      title: galleryEntry?.title ?? (item.is_full_360 === false ? 'Wide Panorama' : '360° Room'),
+      haov: item.haov,
+      vaov: item.vaov,
+      getLocalFileUri: localFileUri,
+    };
+  }, [item, galleryEntry?.title, localFileUri]);
 
-      const localUri = await ensureLocalJpeg();
-      await Sharing.shareAsync(localUri, {
-        mimeType: 'image/jpeg',
-        dialogTitle: `Share ${item.filename}`,
-        UTI: 'public.jpeg',
-      });
-    } catch (err) {
-      Alert.alert(
-        'Share Failed',
-        err instanceof Error ? err.message : 'Unable to share 360° panorama.'
-      );
-    } finally {
-      setSharingFile(false);
-    }
+  const handleShare = () => {
+    if (!item || busyAction) return;
+    setShareSheetOpen(true);
+  };
+
+  const handleDelete = () => {
+    if (!galleryEntry || !onDelete) return;
+    const id = galleryEntry.id;
+    confirmDeletePanorama(() => onDelete(id));
   };
 
   if (!item) return null;
@@ -842,6 +394,7 @@ export function PanoramaViewerModal({
       <View style={styles.container}>
         {html ? (
           <WebView<object>
+            key={`${item.job_id}:${reloadNonce}`}
             ref={webViewRef}
             source={{ html, baseUrl: 'https://localhost/' }}
             style={styles.webview}
@@ -875,9 +428,18 @@ export function PanoramaViewerModal({
             <Ionicons name="warning-outline" size={32} color={colors.danger} />
             <Text style={styles.errorTitle}>360° Render Error</Text>
             <Text style={styles.errorCopy}>{viewerError}</Text>
-            <Pressable onPress={onClose} style={styles.errorBtn}>
-              <Text style={styles.errorBtnText}>Back to Studio</Text>
-            </Pressable>
+            <View style={styles.errorActions}>
+              <Pressable
+                onPress={handleRetry}
+                style={styles.errorBtn}
+                accessibilityLabel="Retry loading the panorama"
+              >
+                <Text style={styles.errorBtnText}>Retry</Text>
+              </Pressable>
+              <Pressable onPress={onClose} style={[styles.errorBtn, styles.errorBtnSecondary]}>
+                <Text style={[styles.errorBtnText, styles.errorBtnTextSecondary]}>Back to Studio</Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
 
@@ -895,16 +457,17 @@ export function PanoramaViewerModal({
           </Pressable>
 
           <View style={styles.telemetryCluster}>
-            <View style={styles.badge}>
+            {/* The quality badge never shrinks; the pixel-size badge is the one that gives way. */}
+            <View style={[styles.badge, styles.badgeFixed]}>
               <View style={[styles.badgeDot, { backgroundColor: isHugin ? colors.ok : colors.warn }]} />
-              <Text style={styles.badgeText}>
-                {item.ai_quality === '2k' ? '2K 360°' : '4K 360°'}
+              <Text style={styles.badgeText} numberOfLines={1}>
+                {qualityLabelForWidth(item.width)} {item.is_full_360 === false ? 'Wide' : '360°'}
               </Text>
             </View>
 
-            {item.width && item.height ? (
-              <View style={styles.badge}>
-                <Text style={styles.badgeMono}>
+            {item.width && item.height && !compactHud ? (
+              <View style={[styles.badge, styles.badgeShrinkable]}>
+                <Text style={styles.badgeMono} numberOfLines={1} ellipsizeMode="clip">
                   {item.width}×{item.height}
                 </Text>
               </View>
@@ -914,7 +477,10 @@ export function PanoramaViewerModal({
           <View style={styles.hudRightControls}>
             <Pressable
               onPress={handleToggleGyro}
-              style={[styles.hudPillBtn, gyroActive && styles.hudPillActive]}
+              style={[
+                compactHud ? styles.hudIconBtn : styles.hudPillBtn,
+                gyroActive && styles.hudPillActive,
+              ]}
               accessibilityLabel="Toggle motion look-around"
               accessibilityState={{ selected: gyroActive }}
             >
@@ -923,9 +489,14 @@ export function PanoramaViewerModal({
                 size={17}
                 color={gyroActive ? colors.accentInk : colors.textPrimary}
               />
-              <Text style={[styles.hudPillText, gyroActive && styles.hudPillTextActive]}>
-                Motion
-              </Text>
+              {compactHud ? null : (
+                <Text
+                  style={[styles.hudPillText, gyroActive && styles.hudPillTextActive]}
+                  numberOfLines={1}
+                >
+                  Motion
+                </Text>
+              )}
             </Pressable>
 
             <Pressable
@@ -949,6 +520,38 @@ export function PanoramaViewerModal({
               <Ionicons name="refresh" size={17} color={colors.textPrimary} />
             </Pressable>
           </View>
+        </View>
+
+        {/* Header actions: save to phone gallery, share, delete from in-app gallery */}
+        <View
+          style={[styles.actionHud, { top: Math.max(insets.top, 12) + 56 }]}
+          pointerEvents="box-none"
+        >
+          <Pressable
+            onPress={handleSaveToPhone}
+            disabled={busyAction !== null}
+            style={styles.hudIconBtn}
+            accessibilityLabel="Save to phone gallery"
+          >
+            {busyAction === 'save' ? (
+              <ActivityIndicator size="small" color={colors.textPrimary} />
+            ) : (
+              <Ionicons name="download-outline" size={18} color={colors.textPrimary} />
+            )}
+          </Pressable>
+          <Pressable
+            onPress={handleShare}
+            disabled={busyAction !== null}
+            style={styles.hudIconBtn}
+            accessibilityLabel="Share panorama"
+          >
+            <Ionicons name="share-social-outline" size={18} color={colors.textPrimary} />
+          </Pressable>
+          {galleryEntry && onDelete ? (
+            <Pressable onPress={handleDelete} style={styles.hudIconBtn} accessibilityLabel="Delete panorama">
+              <Ionicons name="trash-outline" size={18} color={colors.danger} />
+            </Pressable>
+          ) : null}
         </View>
 
         {/* Floating Bottom Projection Mode & Export Bar */}
@@ -981,40 +584,13 @@ export function PanoramaViewerModal({
             </Pressable>
           </View>
 
-          <View style={styles.exportRow}>
-            <Pressable
-              onPress={handleSaveToGallery}
-              disabled={savingToGallery || isSaved}
-              style={[styles.saveBtn, isSaved && styles.saveBtnDone]}
-            >
-              {savingToGallery ? (
-                <ActivityIndicator size="small" color={colors.accentInk} />
-              ) : (
-                <Ionicons
-                  name={isSaved ? 'checkmark-circle' : 'download-outline'}
-                  size={18}
-                  color={colors.accentInk}
-                />
-              )}
-              <Text style={styles.saveBtnText}>
-                {savingToGallery ? 'Saving…' : isSaved ? 'Saved to Collection ✓' : 'Save to Gallery'}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={handleShare}
-              disabled={sharingFile}
-              style={styles.shareBtn}
-            >
-              {sharingFile ? (
-                <ActivityIndicator size="small" color={colors.textPrimary} />
-              ) : (
-                <Ionicons name="share-outline" size={18} color={colors.textPrimary} />
-              )}
-              <Text style={styles.shareBtnText}>{sharingFile ? 'Preparing…' : 'Share'}</Text>
-            </Pressable>
-          </View>
         </View>
+
+        <ShareSheetModal
+          visible={shareSheetOpen}
+          input={shareInput}
+          onClose={() => setShareSheetOpen(false)}
+        />
       </View>
     </Modal>
   );
@@ -1065,6 +641,18 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
   },
+  errorActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  errorBtnSecondary: {
+    backgroundColor: colors.hudGlassStrong,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  errorBtnTextSecondary: {
+    color: colors.textPrimary,
+  },
   topHud: {
     position: 'absolute',
     top: 0,
@@ -1074,6 +662,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
+  },
+  actionHud: {
+    position: 'absolute',
+    right: 14,
+    flexDirection: 'row',
     gap: 8,
   },
   hudIconBtn: {
@@ -1092,10 +686,18 @@ const styles = StyleSheet.create({
   },
   telemetryCluster: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     overflow: 'hidden',
+  },
+  badgeFixed: {
+    flexShrink: 0,
+  },
+  badgeShrinkable: {
+    flexShrink: 1,
+    minWidth: 0,
   },
   badge: {
     height: 30,
@@ -1126,6 +728,7 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   hudRightControls: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,

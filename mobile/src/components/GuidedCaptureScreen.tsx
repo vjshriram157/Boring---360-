@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   type LayoutChangeEvent,
   Modal,
   Pressable,
@@ -22,11 +23,13 @@ import { decode as decodeJpeg } from 'jpeg-js';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Line, Polygon } from 'react-native-svg';
+import { renderAndRelease } from '../utils/imageManip';
 import { CircularProgressRing } from './CircularProgressRing';
 import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
 import { colors, monoFont, radii } from '../theme';
 import type {
+  FrameLens,
   SelectedFrame,
   SphereTarget,
   StitchProgress,
@@ -60,6 +63,9 @@ import {
   type TargetAlignmentState,
   type Vec3,
   wrapAngleDeg,
+  wrapAngleRad,
+  verticalYawRateRad,
+  withWorldYaw,
 } from '../utils/sphereMath';
 
 interface GuidedCaptureScreenProps {
@@ -72,13 +78,47 @@ interface GuidedCaptureScreenProps {
   onResetCapture: () => void;
   onOpenServerSettings: () => void;
   onStitch: () => void;
+  /**
+   * Whether this capture session has already auto-submitted. Owned by App so it survives this
+   * screen unmounting while the Processing screen is shown (a local ref reset on remount and
+   * re-fired the stitch after every "Cancel Processing").
+   */
+  autoSubmitted: boolean;
+  onAutoSubmit: () => void;
   onCancelStitch: () => void;
   onDismissError: () => void;
   onExit: () => void;
 }
 
 const DEFAULT_BASIS = getCameraBasis(0, Math.PI / 2, 0);
+/** Fraction of the previous frame shown by the onion-skin overlap guide. */
+const ONION_OVERLAP = 0.35;
 const RAD_TO_DEG = 180 / Math.PI;
+
+/** EXIF numbers arrive as numbers or rational strings ("543/100") depending on platform. */
+function exifNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+  if (typeof value === 'string') {
+    const [num, den] = value.split('/').map(Number);
+    const v = den ? num / den : num;
+    return Number.isFinite(v) && v > 0 ? v : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Lens data from the capture's EXIF. Upload re-encodes each frame (ImageManipulator), which drops
+ * EXIF, so without this the server always assumed a 65° lens.
+ */
+function readExifLens(exif: unknown): FrameLens | undefined {
+  if (!exif || typeof exif !== 'object') return undefined;
+  const tags = exif as Record<string, unknown>;
+  const lens: FrameLens = {
+    focal35mm: exifNumber(tags.FocalLengthIn35mmFilm),
+    focalMm: exifNumber(tags.FocalLength),
+  };
+  return lens.focal35mm || lens.focalMm ? lens : undefined;
+}
 
 function formatElapsed(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
@@ -87,19 +127,12 @@ function formatElapsed(totalSeconds: number): string {
 }
 
 async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvaluation> {
-  const rendered = await ImageManipulator.manipulate(photoUri, {
-    maxWidth: 640,
-    maxHeight: 640,
-  })
-    .resize({ width: 200 })
-    .renderAsync();
-
   let tempUri: string | null = null;
   try {
-    const saved = await rendered.saveAsync({
-      compress: 0.92,
-      format: SaveFormat.JPEG,
-    });
+    const saved = await renderAndRelease(
+      ImageManipulator.manipulate(photoUri, { maxWidth: 640, maxHeight: 640 }).resize({ width: 200 }),
+      (rendered) => rendered.saveAsync({ compress: 0.92, format: SaveFormat.JPEG })
+    );
     tempUri = saved.uri;
     const jpegBytes = await new File(saved.uri).bytes();
     const decoded = decodeJpeg(jpegBytes, {
@@ -118,7 +151,6 @@ async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvalu
     }
     return evaluateImageSharpness(patch, cropW, cropH);
   } finally {
-    rendered.release();
     if (tempUri) {
       try {
         new File(tempUri).delete();
@@ -192,6 +224,8 @@ function GuidedCaptureScreenInner({
   onResetCapture,
   onOpenServerSettings,
   onStitch,
+  autoSubmitted,
+  onAutoSubmit,
   onCancelStitch,
   onDismissError,
   onExit,
@@ -206,6 +240,7 @@ function GuidedCaptureScreenInner({
   const [shutterFlash, setShutterFlash] = useState(false);
   const [guideVisible, setGuideVisible] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [onionSkinEnabled, setOnionSkinEnabled] = useState(true);
   const [focusMode, setFocusMode] = useState<FocusMode>('off');
   const [cameraZoom, setCameraZoom] = useState(0);
   const [isHoldingStable, setIsHoldingStable] = useState(false);
@@ -229,11 +264,19 @@ function GuidedCaptureScreenInner({
   const alignmentStateRef = useRef<TargetAlignmentState | null>(null);
   const prevForwardRef = useRef<Vec3 | null>(null);
   const prevMotionTsRef = useRef<number | null>(null);
+  // Gyro-integrated heading. Android's fused rotation vector mixes in the magnetometer, which
+  // steel desks / PCs bend by up to ~25 deg indoors (prod job a4ab303fc569: horizon frames ended
+  // up 20-45 deg apart instead of 36, leaving a gap). Tilt still comes from the fused attitude
+  // (gravity-referenced); only the heading is replaced.
+  const gyroYawRef = useRef<number | null>(null);
+  const gyroTsRef = useRef<number | null>(null);
+  const prevFusedYawRef = useRef<number | null>(null);
+  const yawSignRef = useRef<number>(1);
+  const yawSignVoteRef = useRef<number>(0);
   const angularVelRef = useRef<number>(0);
   const linearShakeRef = useRef<number>(0);
   const activeTargetIndexRef = useRef<number>(0);
   const consecutiveBlurRetriesRef = useRef<Record<string, number>>({});
-  const autoStitchTriggeredRef = useRef<boolean>(false);
   const prewarmedEntryRef = useRef<boolean>(false);
   const prewarmedHalfwayRef = useRef<boolean>(false);
   const steadyWarningUntilRef = useRef<number>(0);
@@ -288,22 +331,21 @@ function GuidedCaptureScreenInner({
     }
   }, [capturedTargetIds.size, isActive]);
 
+  // Auto-submit at most once per capture session (flag lives in App; only Reset / a new
+  // session clears it). After "Cancel Processing" the manual Create button is used instead.
   useEffect(() => {
-    if (capturedTargetIds.size < SPHERE_TARGETS.length) {
-      autoStitchTriggeredRef.current = false;
-    } else if (
-      isActive &&
-      stitchProgress === null &&
-      !stitchError &&
-      !autoStitchTriggeredRef.current
+    if (
+      capturedTargetIds.size < SPHERE_TARGETS.length ||
+      autoSubmitted ||
+      !isActive ||
+      stitchProgress !== null ||
+      stitchError
     ) {
-      autoStitchTriggeredRef.current = true;
-      const t = setTimeout(() => {
-        onStitch();
-      }, 220);
-      return () => clearTimeout(t);
+      return;
     }
-  }, [capturedTargetIds.size, isActive, onStitch, stitchError, stitchProgress]);
+    const t = setTimeout(onAutoSubmit, 220);
+    return () => clearTimeout(t);
+  }, [autoSubmitted, capturedTargetIds.size, isActive, onAutoSubmit, stitchError, stitchProgress]);
 
   useEffect(() => {
     viewportRef.current = viewport;
@@ -526,7 +568,11 @@ function GuidedCaptureScreenInner({
             sharpness = null;
           }
 
-          if (sharpness && !sharpness.isSharp) {
+          // Ceiling/floor shots (|pitch| >= 70) are mostly plain paint or a glaring lamp: the blur
+          // score is meaningless there and rejected every straight-up shot twice before the third
+          // was kept (prod captures e139b9ff2ccb, c717e4b0f110, 3f4fa16eb57c). The server already
+          // picks the sharper frame wherever frames overlap, so poles skip the retake.
+          if (sharpness && !sharpness.isSharp && !isPolar) {
             const retries = (consecutiveBlurRetriesRef.current[targetKey] ?? 0) + 1;
             consecutiveBlurRetriesRef.current[targetKey] = retries;
             if (retries <= 2) {
@@ -566,6 +612,7 @@ function GuidedCaptureScreenInner({
             height: photo.height,
             source: 'camera',
             targetId: target.id,
+            lens: readExifLens(photo.exif),
             angles: {
               yaw: Math.round(postRelYaw * 10) / 10,
               pitch: postLivePitch,
@@ -645,15 +692,53 @@ function GuidedCaptureScreenInner({
         }
 
         DeviceMotion.setUpdateInterval(16);
+        gyroYawRef.current = null;
+        gyroTsRef.current = null;
+        prevFusedYawRef.current = null;
+        yawSignVoteRef.current = 0;
         subscription = DeviceMotion.addListener((data: DeviceMotionMeasurement) => {
           try {
           if (!data.rotation) return;
-          // Anchor directly to Android hardware-fused TYPE_ROTATION_VECTOR attitude (alpha, beta, gamma)
-          const basis = getCameraBasis(
+          // Tilt from Android's fused TYPE_ROTATION_VECTOR attitude; heading from the gyroscope.
+          const fused = getCameraBasis(
             data.rotation.alpha,
             data.rotation.beta,
             data.rotation.gamma
           );
+          const rate = data.rotationRate;
+          const rateTs = rate && typeof rate.timestamp === 'number' ? rate.timestamp : null;
+          if (gyroYawRef.current === null || !rate || rateTs === null) {
+            // start (or no gyro): follow the fused heading
+            gyroYawRef.current = gyroYawRef.current ?? fused.worldYawRad;
+          } else if (gyroTsRef.current !== null && rateTs > gyroTsRef.current) {
+            const dt = rateTs - gyroTsRef.current;
+            if (dt >= 0.25 && prevFusedYawRef.current !== null) {
+              // JS stalled (e.g. while a photo is taken): one gyro sample can't stand for the
+              // whole gap, so carry the fused heading's change over it instead
+              gyroYawRef.current = wrapAngleRad(
+                gyroYawRef.current + wrapAngleRad(fused.worldYawRad - prevFusedYawRef.current)
+              );
+            } else if (dt < 0.25) {
+              const yawRate = verticalYawRateRad(fused, rate);
+              // Self-check of the axis/sign convention: over short steps the fused heading moves
+              // with the gyro (magnetometer correction is slow), so their signs must agree.
+              if (prevFusedYawRef.current !== null && Math.abs(yawRate) > 0.35) {
+                const fusedStep = wrapAngleRad(fused.worldYawRad - prevFusedYawRef.current);
+                if (Math.abs(fusedStep) > 0.003) {
+                  const agree = Math.sign(fusedStep) === Math.sign(yawRate * yawSignRef.current);
+                  yawSignVoteRef.current = Math.max(-20, Math.min(20, yawSignVoteRef.current + (agree ? 1 : -1)));
+                  if (yawSignVoteRef.current <= -10) {
+                    yawSignRef.current = -yawSignRef.current;
+                    yawSignVoteRef.current = 0;
+                  }
+                }
+              }
+              gyroYawRef.current = wrapAngleRad(gyroYawRef.current + yawSignRef.current * yawRate * dt);
+            }
+          }
+          if (rateTs !== null) gyroTsRef.current = rateTs;
+          prevFusedYawRef.current = fused.worldYawRad;
+          const basis = withWorldYaw(fused, gyroYawRef.current);
           const now = Date.now();
           if (prevForwardRef.current && prevMotionTsRef.current !== null) {
             const dtSec = Math.max(0.008, (now - prevMotionTsRef.current) / 1000);
@@ -891,7 +976,6 @@ function GuidedCaptureScreenInner({
     cooldownUntilRef.current = 0;
     activeTargetIndexRef.current = 0;
     consecutiveBlurRetriesRef.current = {};
-    autoStitchTriggeredRef.current = false;
     prewarmedHalfwayRef.current = false;
     steadyWarningUntilRef.current = 0;
     refocusBannerUntilRef.current = 0;
@@ -953,6 +1037,27 @@ function GuidedCaptureScreenInner({
     nearestUncaptured.angularErrorDeg <= TARGET_APPROACH_THRESHOLD_DEG &&
     !isAlignedOnTarget;
 
+  // Onion-skin overlap guide: while closing in on the next target, ghost the ~35% edge strip of
+  // the previous shot on the side it overlaps, so horizons and furniture edges can be matched.
+  // The side comes from where the previous and next targets project on screen, so it works for
+  // both vertical (same column) and horizontal (next column) steps without sign conventions.
+  const onionSkin = useMemo(() => {
+    if (!onionSkinEnabled || !nearestUncaptured || viewport.width <= 0) return null;
+    if (!(isApproachingTarget || isAlignedOnTarget)) return null;
+    if (Math.abs(nearestUncaptured.target.pitchDeg) >= 70) return null; // poles: no clean strip
+    const prev = frames[frames.length - 1];
+    if (!prev?.uri || !prev.targetId) return null;
+    const prevProj = projectedTargets.find((p) => p.target.id === prev.targetId);
+    if (!prevProj || !prevProj.isInFront) return null;
+    const dx = prevProj.screenX - nearestUncaptured.screenX;
+    const dy = prevProj.screenY - nearestUncaptured.screenY;
+    if (Math.hypot(dx, dy) < 8) return null;
+    // The previous frame lies toward (dx, dy) from the current view: that screen edge overlaps it.
+    const side: 'left' | 'right' | 'top' | 'bottom' =
+      Math.abs(dx) >= Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : dy < 0 ? 'top' : 'bottom';
+    return { uri: prev.uri, side };
+  }, [frames, isAlignedOnTarget, isApproachingTarget, nearestUncaptured, onionSkinEnabled, projectedTargets, viewport.width]);
+
   // Compute SVG directional vector track from center reticle toward nearest uncaptured target
   const guidanceVector = useMemo(() => {
     if (!nearestUncaptured || isAlignedOnTarget) return null;
@@ -990,6 +1095,9 @@ function GuidedCaptureScreenInner({
     const by = y2 - sin * headLen;
     const px = -sin * headHalfW;
     const py = cos * headHalfW;
+    // A sensor sample that is not valid yet makes the projection NaN; "NaN" inside an SVG points
+    // string throws in react-native-svg's native parser and kills the app (the random crash).
+    if (![x1, y1, x2, y2, bx, by, px, py].every(Number.isFinite)) return null;
     const arrowPoints = `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`;
 
     return { x1, y1, x2, y2, bx, by, arrowPoints };
@@ -1013,6 +1121,7 @@ function GuidedCaptureScreenInner({
     const tx = cos > 0 ? (maxX - cx) / cos : cos < 0 ? (minX - cx) / cos : Number.POSITIVE_INFINITY;
     const ty = sin > 0 ? (maxY - cy) / sin : sin < 0 ? (minY - cy) / sin : Number.POSITIVE_INFINITY;
     const t = Math.min(Math.abs(tx), Math.abs(ty));
+    if (!Number.isFinite(t) || !Number.isFinite(nearestUncaptured.edgeAngleRad)) return null;
 
     return {
       x: cx + cos * t,
@@ -1079,6 +1188,34 @@ function GuidedCaptureScreenInner({
         animateShutter={false}
         onCameraReady={() => setCameraReady(true)}
       />
+
+      {/* Onion-skin: previous shot's overlapping ~35% edge strip, ghosted at 35% opacity */}
+      {onionSkin ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.onionStrip,
+            onionSkin.side === 'left' || onionSkin.side === 'right'
+              ? { top: 0, bottom: 0, width: viewport.width * ONION_OVERLAP, [onionSkin.side]: 0,
+                  [onionSkin.side === 'left' ? 'borderRightWidth' : 'borderLeftWidth']: 1 }
+              : { left: 0, right: 0, height: viewport.height * ONION_OVERLAP, [onionSkin.side]: 0,
+                  [onionSkin.side === 'top' ? 'borderBottomWidth' : 'borderTopWidth']: 1 },
+          ]}
+        >
+          <Image
+            source={{ uri: onionSkin.uri }}
+            resizeMode="cover"
+            style={{
+              position: 'absolute',
+              width: viewport.width,
+              height: viewport.height,
+              // Show the previous frame's FAR edge: e.g. strip on the left => its right-hand 35%.
+              left: onionSkin.side === 'left' ? -viewport.width * (1 - ONION_OVERLAP) : 0,
+              top: onionSkin.side === 'top' ? -viewport.height * (1 - ONION_OVERLAP) : 0,
+            }}
+          />
+        </View>
+      ) : null}
 
       {/* Subtle Shutter Snap Frame */}
       {shutterFlash ? <View style={[StyleSheet.absoluteFill, styles.shutterFlash]} pointerEvents="none" /> : null}
@@ -1281,6 +1418,8 @@ function GuidedCaptureScreenInner({
             style={styles.reticleBox}
           >
             <View style={styles.reticleHaloRing} />
+            {/* Center-pivot ring: the camera lens should stay on this point while the phone rotates */}
+            <View style={styles.pivotRing} />
             <CircularProgressRing
               size={78}
               strokeWidth={4}
@@ -1361,6 +1500,17 @@ function GuidedCaptureScreenInner({
                     ? 'KEEP YOUR CAMERA STEADY · REFOCUSING'
                     : 'KEEP YOUR CAMERA STEADY'}
               </Text>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Center-pivot stability hint: doubled lights / broken edges come from the lens moving
+            between shots (parallax), so coach rotating the phone around its camera, not the body. */}
+        {!isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
+          <View style={styles.pivotHintWrap} pointerEvents="none">
+            <View style={styles.pivotHintPill}>
+              <Ionicons name="sync-outline" size={13} color={colors.accent} />
+              <Text style={styles.pivotHintText}>Pivot around the camera lens · keep it on one spot</Text>
             </View>
           </View>
         ) : null}
@@ -1559,6 +1709,26 @@ function GuidedCaptureScreenInner({
                 <Text style={styles.captureMenuItemTitle}>Pro Capture Tips</Text>
                 <Text style={styles.captureMenuItemSub}>4-step posture & alignment guide</Text>
               </View>
+            </Pressable>
+
+            <View style={styles.captureMenuDivider} />
+
+            <Pressable
+              onPress={() => setOnionSkinEnabled((v) => !v)}
+              style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: onionSkinEnabled }}
+            >
+              <Ionicons name="layers-outline" size={19} color={colors.textPrimary} />
+              <View style={styles.captureMenuTextCol}>
+                <Text style={styles.captureMenuItemTitle}>Overlap Guide: {onionSkinEnabled ? 'On' : 'Off'}</Text>
+                <Text style={styles.captureMenuItemSub}>Ghost the edge of your last shot to line up</Text>
+              </View>
+              <Ionicons
+                name={onionSkinEnabled ? 'toggle' : 'toggle-outline'}
+                size={26}
+                color={onionSkinEnabled ? colors.accent : colors.textMuted}
+              />
             </Pressable>
           </Pressable>
         </Pressable>
@@ -1801,6 +1971,45 @@ const styles = StyleSheet.create({
   reticleCenterPipLocked: {
     backgroundColor: colors.ok,
     transform: [{ scale: 1.35 }],
+  },
+  pivotRing: {
+    position: 'absolute',
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: 'rgba(160, 234, 61, 0.55)',
+  },
+  pivotHintWrap: {
+    position: 'absolute',
+    top: '50%',
+    left: 16,
+    right: 16,
+    marginTop: 64,
+    alignItems: 'center',
+  },
+  pivotHintPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.hudGlassStrong,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  pivotHintText: {
+    color: colors.textPrimary,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  onionStrip: {
+    position: 'absolute',
+    overflow: 'hidden',
+    opacity: 0.35,
+    borderColor: 'rgba(160, 234, 61, 0.7)',
   },
   polarTipWrap: {
     position: 'absolute',

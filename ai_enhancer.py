@@ -261,6 +261,35 @@ class RealESRGANEnhancer:
                 logger.warning("Failed to initialize %s: %s", AI_MODEL_NAME, exc)
                 return False
 
+    def load_cpu(self) -> bool:
+        """Load weights onto CPU only (Modal memory-snapshot phase, before a GPU is attached)."""
+        with self._lock:
+            if self._pt_model is not None:
+                return True
+            try:
+                self._pt_model = self._load_pytorch_model()
+                self._pt_device = torch.device("cpu")
+                self._pt_half = False
+                self._backend = "pytorch-cpu"
+                self._init_error = None
+                return True
+            except Exception as exc:
+                self._init_error = str(exc)
+                logger.warning("Failed to load %s on CPU: %s", AI_MODEL_NAME, exc)
+                return False
+
+    def move_to_cuda(self) -> bool:
+        """Move a CPU-loaded model onto CUDA in FP16 (after snapshot restore)."""
+        with self._lock:
+            if self._pt_model is None or not torch.cuda.is_available():
+                return False
+            self._pt_model = self._pt_model.cuda().half()
+            self._pt_device = torch.device("cuda")
+            self._pt_half = True
+            self._backend = "pytorch-cuda"
+            logger.info("%s moved to CUDA (half=True)", AI_MODEL_NAME)
+            return True
+
     def status(self) -> dict[str, Any]:
         ready = (self._pt_model is not None) or (self._ort_session is not None)
         return {
@@ -306,6 +335,7 @@ class RealESRGANEnhancer:
         tile_pad: int = DEFAULT_TILE_PAD,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
         ai_quality: str = "4k",
+        target_width: int | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """
         Enhance a BGR panorama with tiled RealESRGAN_x2plus inference followed by a
@@ -320,7 +350,9 @@ class RealESRGANEnhancer:
 
         # In 4K mode, target 4096x2048 final width (so 2048x1024 input upscales 2x cleanly without downscaling).
         # In 2K mode, target 2048x1024 final width (1024x512 input -> 2048x1024).
-        if quality_mode == "2k":
+        if target_width:
+            target_final_w = int(target_width)
+        elif quality_mode == "2k":
             target_final_w = 2048
         else:
             target_final_w = min(MAX_FINAL_OUTPUT_WIDTH, max(2048, AI_TARGET_OUTPUT_WIDTH))
@@ -412,5 +444,6 @@ class RealESRGANEnhancer:
             "ai_model": AI_MODEL_NAME,
             "ai_backend": self._backend,
             "ai_quality": quality_mode,
+            "ai_precision": "fp16" if self._pt_half else "fp32",
             "ai_duration_ms": elapsed_ms,
         }

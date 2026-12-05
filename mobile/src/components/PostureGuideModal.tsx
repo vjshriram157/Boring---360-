@@ -26,26 +26,30 @@ interface SlideSpec {
   body: string;
 }
 
+// Every tip serves one rule: the camera lens must stay at one point in space for every shot.
+// When the lens moves between shots, near objects shift against far ones (parallax) and the
+// stitch smears or ghosts them - twisting at the waist swings the lens ~20 cm, reaching out for
+// the floor moves it even more.
 const SLIDES: SlideSpec[] = [
   {
     step: '01 / 04',
     title: 'Keep Room Clearance',
-    body: 'Stand 3-4 feet away from nearby objects or surfaces.',
+    body: 'Stand near the middle of the room, 3-4 feet from furniture and walls. Close objects are what blur and ghost.',
   },
   {
     step: '02 / 04',
-    title: 'Center Nodal Point',
-    body: 'Keep phone close to your chest.',
+    title: 'Fix the Lens in Space',
+    body: 'Hold the phone with both hands just in front of your face. Picture the lens pinned to one point in the air - it stays there for every shot.',
   },
   {
     step: '03 / 04',
-    title: 'Pivot Around Lens',
-    body: 'Plant your feet and rotate in one spot.',
+    title: 'Walk Around the Phone',
+    body: 'Turn by taking small steps around the phone, not by twisting your waist. The phone turns; the lens does not move.',
   },
   {
     step: '04 / 04',
-    title: 'Clean Floor Capture',
-    body: 'To capture floor, step back and extend your arm to align the camera directly over the target.',
+    title: 'Floor: Lens Stays, Feet Move',
+    body: 'Keep the phone where it was, step your feet back behind it, and point it straight down. Never move the phone out over the floor.',
   },
 ];
 
@@ -77,56 +81,73 @@ function SlideIllustration({ index }: { index: number }) {
   }
 
   if (index === 1) {
-    // Phone close to chest
+    // Side view: phone held in front of the face, lens pinned to a fixed point (crosshair)
     return (
       <Svg width={170} height={130} viewBox="0 0 170 130">
-        <Circle cx={85} cy={32} r={12} fill="none" stroke={ink} strokeWidth={2.2} />
-        <Path d="M 65 86 L 68 56 C 69 49 101 49 102 56 L 105 86" fill="none" stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
-        {/* Phone centered close to chest */}
-        <Rect x={76} y={58} width={18} height={28} rx={3} fill="rgba(160, 234, 61, 0.18)" stroke={accent} strokeWidth={2.2} />
-        <Circle cx={85} cy={66} r={2.5} fill={accent} />
-        <Line x1={85} y1={16} x2={85} y2={114} stroke={accent} strokeWidth={1.2} strokeDasharray="3 4" />
+        <Line x1={20} y1={112} x2={150} y2={112} stroke={dim} strokeWidth={1.5} />
+        <Circle cx={60} cy={30} r={10} fill="none" stroke={ink} strokeWidth={2.2} />
+        <Line x1={60} y1={40} x2={60} y2={80} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+        <Line x1={60} y1={80} x2={52} y2={112} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+        <Line x1={60} y1={80} x2={68} y2={112} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+        {/* Both hands forward to the phone at eye level */}
+        <Path d="M 60 50 L 80 44 L 88 34" fill="none" stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+        <Rect x={88} y={20} width={6} height={22} rx={1.5} fill={accent} />
+        {/* Fixed lens point */}
+        <Circle cx={97} cy={31} r={7} fill="none" stroke={accent} strokeWidth={1.6} />
+        <Line x1={97} y1={18} x2={97} y2={44} stroke={accent} strokeWidth={1.2} strokeDasharray="2 3" />
+        <Line x1={84} y1={31} x2={124} y2={31} stroke={accent} strokeWidth={1.2} strokeDasharray="2 3" />
+        <Circle cx={97} cy={31} r={2.2} fill={accent} />
       </Svg>
     );
   }
 
   if (index === 2) {
-    // Plant feet & rotate in one spot
+    // Top view: lens fixed at the centre, the operator steps around it
     return (
       <Svg width={170} height={130} viewBox="0 0 170 130">
-        {/* Horizontal orbit ring */}
+        {/* Circle the operator walks, centred on the lens */}
         <Path
-          d="M 42 78 C 42 96 128 96 128 78"
+          d="M 76 98 A 44 44 0 0 1 76 22"
           fill="none"
-          stroke={accent}
-          strokeWidth={2.2}
-          strokeLinecap="round"
+          stroke={dim}
+          strokeWidth={1.6}
+          strokeDasharray="4 4"
         />
-        <Path d="M 122 74 L 129 77 L 125 84" fill="none" stroke={accent} strokeWidth={2.2} strokeLinecap="round" />
-        {/* Planted feet */}
-        <Rect x={73} y={66} width={9} height={17} rx={4} fill="rgba(255,255,255,0.16)" stroke={ink} strokeWidth={1.8} />
-        <Rect x={88} y={66} width={9} height={17} rx={4} fill="rgba(255,255,255,0.16)" stroke={ink} strokeWidth={1.8} />
-        <Circle cx={85} cy={42} r={10} fill="none" stroke={ink} strokeWidth={2} />
-        <Rect x={92} y={40} width={6} height={11} rx={1.5} fill={accent} />
-        <Circle cx={85} cy={74} r={3} fill={accent} />
+        <Path d="M 68 22 L 76 22 L 72 29" fill="none" stroke={dim} strokeWidth={1.6} strokeLinecap="round" />
+        {/* Earlier position (faded): same lens point, looking another way */}
+        <Circle cx={67} cy={29} r={6} fill="none" stroke={dim} strokeWidth={1.8} />
+        <Line x1={71} y1={33} x2={89} y2={51} stroke={dim} strokeWidth={1.6} strokeLinecap="round" />
+        <Path d="M 98 60 L 141 76 M 98 60 L 114 103" stroke={dim} strokeWidth={1.2} strokeDasharray="3 3" />
+        {/* Operator now (head from above), arms to the phone */}
+        <Circle cx={54} cy={60} r={6} fill="none" stroke={ink} strokeWidth={2} />
+        <Line x1={60} y1={60} x2={90} y2={60} stroke={ink} strokeWidth={1.8} strokeLinecap="round" />
+        {/* Phone and its view; the lens point never moves */}
+        <Path d="M 98 60 L 144 38 M 98 60 L 144 82" stroke={accent} strokeWidth={1.4} strokeDasharray="3 3" />
+        <Rect x={92} y={52} width={6} height={16} rx={1.5} fill={accent} />
+        <Circle cx={98} cy={60} r={7} fill="none" stroke={accent} strokeWidth={1.6} />
+        <Circle cx={98} cy={60} r={2.2} fill={accent} />
       </Svg>
     );
   }
 
-  // Step back & extend arm down over floor target
+  // Side view: phone stays at the lens point and points down; the feet step back out of the shot
   return (
     <Svg width={170} height={130} viewBox="0 0 170 130">
-      <Line x1={22} y1={108} x2={148} y2={108} stroke={dim} strokeWidth={1.5} />
-      <Circle cx={54} cy={36} r={10} fill="none" stroke={ink} strokeWidth={2.2} />
-      <Line x1={54} y1={46} x2={54} y2={82} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
-      <Line x1={54} y1={82} x2={44} y2={108} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
-      <Line x1={54} y1={82} x2={64} y2={108} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
-      {/* Extended arm holding phone horizontally above floor dot */}
-      <Line x1={54} y1={56} x2={108} y2={62} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
-      <Rect x={105} y={60} width={16} height={6} rx={2} fill={accent} />
-      <Line x1={113} y1={68} x2={113} y2={102} stroke={accent} strokeWidth={1.8} strokeDasharray="3 3" />
-      <Circle cx={113} cy={108} r={6} fill="rgba(160, 234, 61, 0.25)" stroke={accent} strokeWidth={2} />
-      <Circle cx={113} cy={108} r={2.2} fill={accent} />
+      <Line x1={18} y1={112} x2={152} y2={112} stroke={dim} strokeWidth={1.5} />
+      {/* Where the feet were (ghost) */}
+      <Line x1={94} y1={112} x2={104} y2={112} stroke={dim} strokeWidth={3} strokeLinecap="round" strokeDasharray="2 3" />
+      {/* Operator stepped back, leaning in */}
+      <Circle cx={58} cy={30} r={10} fill="none" stroke={ink} strokeWidth={2.2} />
+      <Line x1={56} y1={40} x2={50} y2={80} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+      <Line x1={50} y1={80} x2={42} y2={112} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+      <Line x1={50} y1={80} x2={58} y2={112} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+      <Line x1={56} y1={50} x2={92} y2={34} stroke={ink} strokeWidth={2.2} strokeLinecap="round" />
+      {/* Phone at the same lens point, now facing straight down */}
+      <Rect x={89} y={28} width={16} height={6} rx={1.5} fill={accent} />
+      <Circle cx={97} cy={31} r={7} fill="none" stroke={accent} strokeWidth={1.6} />
+      <Line x1={97} y1={38} x2={97} y2={104} stroke={accent} strokeWidth={1.8} strokeDasharray="3 3" />
+      <Circle cx={97} cy={112} r={6} fill="rgba(160, 234, 61, 0.25)" stroke={accent} strokeWidth={2} />
+      <Circle cx={97} cy={112} r={2.2} fill={accent} />
     </Svg>
   );
 }

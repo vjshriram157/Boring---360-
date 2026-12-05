@@ -1,8 +1,17 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Directory, File, Paths } from 'expo-file-system';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { Platform } from 'react-native';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
+import { renderAndRelease } from '../utils/imageManip';
 
-export const SAVED_PANORAMAS_STORAGE_KEY = '@boring360/saved_panoramas';
+/** In-app gallery of every finished stitch (auto-saved on completion). */
+export const GALLERY_STORAGE_KEY = '@boring360/gallery_v1';
+/** Pre-v1 store, only written by an explicit "Save to Gallery" tap; migrated on first load. */
+const LEGACY_STORAGE_KEY = '@boring360/saved_panoramas';
+
+const THUMB_WIDTH = 640;
+const IS_WEB = Platform.OS === 'web';
 
 function getPanoramasDirectory(): Directory {
   return new Directory(Paths.document, 'panoramas');
@@ -16,65 +25,118 @@ function ensurePanoramasDirectory(): Directory {
   return dir;
 }
 
-function formatSavedTitle(item: PanoramaHistoryItem): string {
-  return item.is_full_360 ? '360° Sphere' : 'Wide Panorama';
+/** Resolution badge from the real pixel width, so old 2048px items still read "2K". */
+export function qualityLabelForWidth(width: number | null | undefined): string {
+  if (!width) return '360°';
+  if (width >= 3800) return '4K';
+  if (width >= 2400) return '2.5K';
+  return '2K';
 }
 
 /**
- * Load all explicitly saved 360° panoramas from `@boring360/saved_panoramas`,
- * pruning any entries whose local JPEG file no longer exists on disk.
+ * Download a finished panorama, retrying while the server answers 503 (it does that for a moment
+ * after completion if the stored file is still the pre-final version on its replica).
  */
-export async function loadSavedPanoramas(): Promise<SavedPanoramaItem[]> {
+export async function downloadPanoramaWithRetry(url: string, dest: File, attempts = 4): Promise<File> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await File.downloadFileAsync(url, dest, { idempotent: true });
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Panorama download failed.');
+}
+
+function fileExists(uri: string): boolean {
+  if (IS_WEB || !uri.startsWith('file://')) return true;
   try {
-    const raw = await AsyncStorage.getItem(SAVED_PANORAMAS_STORAGE_KEY);
+    return new File(uri).exists;
+  } catch {
+    return false;
+  }
+}
+
+function deleteFileQuietly(uri: string | undefined): void {
+  if (!uri || IS_WEB || !uri.startsWith('file://')) return;
+  try {
+    const f = new File(uri);
+    if (f.exists) f.delete();
+  } catch {
+    // Ignore cleanup failures
+  }
+}
+
+function normalizeEntry(raw: unknown): SavedPanoramaItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Partial<SavedPanoramaItem> & { localUri?: string };
+  const fileUri = typeof item.fileUri === 'string' ? item.fileUri : item.localUri;
+  if (typeof item.id !== 'string' || typeof fileUri !== 'string') return null;
+  const width = typeof item.width === 'number' ? item.width : null;
+  const isFull360 = typeof item.isFull360 === 'boolean' ? item.isFull360 : undefined;
+  return {
+    id: item.id,
+    jobId: typeof item.jobId === 'string' ? item.jobId : item.id,
+    title: typeof item.title === 'string' ? item.title : '360° Sphere',
+    fileUri,
+    thumbnailUri: typeof item.thumbnailUri === 'string' ? item.thumbnailUri : fileUri,
+    qualityLabel: typeof item.qualityLabel === 'string' ? item.qualityLabel : qualityLabelForWidth(width),
+    isPartial: typeof item.isPartial === 'boolean' ? item.isPartial : isFull360 === false,
+    createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
+    frameCount: typeof item.frameCount === 'number' ? item.frameCount : 0,
+    isEnhanced: Boolean(item.isEnhanced),
+    width,
+    height: typeof item.height === 'number' ? item.height : null,
+    haov: typeof item.haov === 'number' ? item.haov : undefined,
+    vaov: typeof item.vaov === 'number' ? item.vaov : undefined,
+    isFull360,
+    engine: typeof item.engine === 'string' ? item.engine : undefined,
+    aiQuality: typeof item.aiQuality === 'string' ? item.aiQuality : undefined,
+  };
+}
+
+async function writeGallery(items: SavedPanoramaItem[]): Promise<void> {
+  await AsyncStorage.setItem(GALLERY_STORAGE_KEY, JSON.stringify(items));
+}
+
+/**
+ * Load the gallery, migrating the legacy store on first run, and prune any entry whose JPEG
+ * no longer exists on disk (e.g. cleared app storage). Newest first.
+ */
+export async function loadGallery(): Promise<SavedPanoramaItem[]> {
+  try {
+    let raw = await AsyncStorage.getItem(GALLERY_STORAGE_KEY);
+    let migrated = false;
+    if (raw === null) {
+      raw = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
+      migrated = raw !== null;
+    }
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
 
     const valid: SavedPanoramaItem[] = [];
-    let pruned = false;
-
+    let changed = migrated;
     for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object') {
-        pruned = true;
+      const item = normalizeEntry(entry);
+      if (!item || !fileExists(item.fileUri)) {
+        changed = true;
         continue;
       }
-      const item = entry as Partial<SavedPanoramaItem>;
-      if (typeof item.id !== 'string' || typeof item.localUri !== 'string') {
-        pruned = true;
-        continue;
+      if (item.thumbnailUri !== item.fileUri && !fileExists(item.thumbnailUri)) {
+        item.thumbnailUri = item.fileUri;
+        changed = true;
       }
-      let exists = false;
-      try {
-        exists = new File(item.localUri).exists;
-      } catch {
-        exists = false;
-      }
-      if (!exists) {
-        pruned = true;
-        continue;
-      }
-      valid.push({
-        id: item.id,
-        jobId: typeof item.jobId === 'string' ? item.jobId : item.id,
-        title: typeof item.title === 'string' ? item.title : '360° Sphere',
-        localUri: item.localUri,
-        createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
-        frameCount: typeof item.frameCount === 'number' ? item.frameCount : 0,
-        isEnhanced: Boolean(item.isEnhanced),
-        width: typeof item.width === 'number' ? item.width : null,
-        height: typeof item.height === 'number' ? item.height : null,
-        haov: typeof item.haov === 'number' ? item.haov : undefined,
-        vaov: typeof item.vaov === 'number' ? item.vaov : undefined,
-        isFull360: typeof item.isFull360 === 'boolean' ? item.isFull360 : undefined,
-        engine: typeof item.engine === 'string' ? item.engine : undefined,
-        aiQuality: typeof item.aiQuality === 'string' ? item.aiQuality : undefined,
-      });
+      valid.push(item);
     }
-
     valid.sort((a, b) => b.createdAt - a.createdAt);
-    if (pruned) {
-      await AsyncStorage.setItem(SAVED_PANORAMAS_STORAGE_KEY, JSON.stringify(valid)).catch(() => {});
+    if (changed) {
+      await writeGallery(valid).catch(() => {});
+      if (migrated) await AsyncStorage.removeItem(LEGACY_STORAGE_KEY).catch(() => {});
     }
     return valid;
   } catch {
@@ -82,41 +144,57 @@ export async function loadSavedPanoramas(): Promise<SavedPanoramaItem[]> {
   }
 }
 
+async function makeThumbnail(sourceUri: string, dir: Directory, jobId: string): Promise<string> {
+  try {
+    const saved = await renderAndRelease(
+      ImageManipulator.manipulate(sourceUri).resize({ width: THUMB_WIDTH }),
+      (rendered) => rendered.saveAsync({ compress: 0.78, format: SaveFormat.JPEG })
+    );
+    const thumb = new File(dir, `${jobId}_thumb.jpg`);
+    if (thumb.exists) thumb.delete();
+    await new File(saved.uri).copy(thumb);
+    return thumb.uri;
+  } catch {
+    return sourceUri; // fall back to the full JPEG
+  }
+}
+
 /**
- * Persist a stitched panorama into `documentDirectory/panoramas/` and `@boring360/saved_panoramas`
- * ONLY when the user explicitly taps "Save to Gallery". Prevents duplicate entries per jobId.
+ * Persist a finished panorama into the in-app gallery: the stitched JPEG is stored byte-for-byte
+ * as `documentDirectory/panoramas/<job_id>.jpg` (so its GPano XMP survives), plus a small
+ * thumbnail. Returns the existing entry if this job is already saved.
  */
-export async function savePanoramaToCollection(
+export async function savePanoramaToGallery(
   item: PanoramaHistoryItem,
-  sourceLocalUri: string
+  sourceLocalUri?: string
 ): Promise<SavedPanoramaItem> {
-  const existing = await loadSavedPanoramas();
+  const existing = await loadGallery();
   const match = existing.find((entry) => entry.jobId === item.job_id || entry.id === item.job_id);
-  if (match) {
-    return match;
-  }
+  if (match) return match;
 
-  const dir = ensurePanoramasDirectory();
-  const safeName = `pano_${item.job_id}.jpg`;
-  const destFile = new File(dir, safeName);
-
-  if (sourceLocalUri !== destFile.uri) {
-    if (destFile.exists) {
-      try {
-        destFile.delete();
-      } catch {
-        // Ignore stale overwrite cleanup error
-      }
+  let fileUri = item.fullImageUrl;
+  let thumbnailUri = item.fullImageUrl;
+  if (!IS_WEB) {
+    const dir = ensurePanoramasDirectory();
+    const dest = new File(dir, `${item.job_id}.jpg`);
+    if (dest.exists) dest.delete();
+    if (sourceLocalUri) {
+      await new File(sourceLocalUri).copy(dest);
+    } else {
+      await downloadPanoramaWithRetry(item.fullImageUrl, dest);
     }
-    const srcFile = new File(sourceLocalUri);
-    await srcFile.copy(destFile);
+    fileUri = dest.uri;
+    thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);
   }
 
-  const savedItem: SavedPanoramaItem = {
+  const saved: SavedPanoramaItem = {
     id: item.job_id,
     jobId: item.job_id,
-    title: formatSavedTitle(item),
-    localUri: destFile.uri,
+    title: item.is_full_360 === false ? 'Wide Panorama' : '360° Room',
+    fileUri,
+    thumbnailUri,
+    qualityLabel: qualityLabelForWidth(item.width),
+    isPartial: item.is_full_360 === false,
     createdAt: item.createdAt || Date.now(),
     frameCount: item.frameCount || 0,
     isEnhanced: Boolean(item.ai_enhanced),
@@ -128,49 +206,39 @@ export async function savePanoramaToCollection(
     engine: item.engine,
     aiQuality: item.ai_quality,
   };
-
-  const next = [savedItem, ...existing.filter((e) => e.id !== savedItem.id)];
-  await AsyncStorage.setItem(SAVED_PANORAMAS_STORAGE_KEY, JSON.stringify(next));
-  return savedItem;
+  const latest = await loadGallery();
+  await writeGallery([saved, ...latest.filter((e) => e.id !== saved.id)]);
+  return saved;
 }
 
-/**
- * Remove a saved panorama from `@boring360/saved_panoramas` and delete its local file.
- */
-export async function deleteSavedPanorama(id: string): Promise<SavedPanoramaItem[]> {
-  const existing = await loadSavedPanoramas();
+/** Remove an entry from the gallery and delete its JPEG + thumbnail from the device. */
+export async function deleteFromGallery(id: string): Promise<SavedPanoramaItem[]> {
+  const existing = await loadGallery();
   const target = existing.find((entry) => entry.id === id);
   const next = existing.filter((entry) => entry.id !== id);
-  await AsyncStorage.setItem(SAVED_PANORAMAS_STORAGE_KEY, JSON.stringify(next));
-
-  if (target?.localUri) {
-    try {
-      const f = new File(target.localUri);
-      if (f.exists) {
-        f.delete();
-      }
-    } catch {
-      // Ignore file deletion error
-    }
+  await writeGallery(next);
+  if (target) {
+    deleteFileQuietly(target.fileUri);
+    if (target.thumbnailUri !== target.fileUri) deleteFileQuietly(target.thumbnailUri);
   }
   return next;
 }
 
-/** Convert a persisted `SavedPanoramaItem` into viewer-ready `PanoramaHistoryItem`. */
+/** Convert a gallery entry into the viewer's `PanoramaHistoryItem`. */
 export function savedItemToViewerItem(saved: SavedPanoramaItem): PanoramaHistoryItem {
   return {
     job_id: saved.jobId,
     engine: saved.engine || 'hugin',
-    output_url: saved.localUri,
-    filename: `pano_${saved.jobId}.jpg`,
+    output_url: saved.fileUri,
+    filename: `${saved.jobId}.jpg`,
     width: saved.width,
     height: saved.height,
     haov: saved.haov,
     vaov: saved.vaov,
     is_full_360: saved.isFull360,
     ai_enhanced: saved.isEnhanced,
-    ai_quality: saved.aiQuality || '4k',
-    fullImageUrl: saved.localUri,
+    ai_quality: saved.aiQuality || (saved.qualityLabel === '4K' ? '4k' : '2k'),
+    fullImageUrl: saved.fileUri,
     createdAt: saved.createdAt,
     frameCount: saved.frameCount,
     elapsedSeconds: 0,

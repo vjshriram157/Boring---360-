@@ -1,17 +1,17 @@
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
-  Image,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { GalleryCard } from './GalleryCard';
 import { SphereLogo } from './SphereLogo';
 import { colors, monoFont, radii, spacing } from '../theme';
 import type {
@@ -38,32 +38,13 @@ interface HomeScreenProps {
   onCancelStitch: () => void;
   onDismissError: () => void;
   onOpenSavedPanorama: (item: SavedPanoramaItem) => void;
-  onDeleteSavedPanorama: (id: string) => void;
+  onOpenGallery: () => void;
 }
 
 function formatElapsed(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
   const secs = totalSeconds % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
-
-function formatSavedDate(timestamp: number): string {
-  try {
-    const d = new Date(timestamp);
-    const now = new Date();
-    const sameDay =
-      d.getFullYear() === now.getFullYear() &&
-      d.getMonth() === now.getMonth() &&
-      d.getDate() === now.getDate();
-    const timeStr = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    if (sameDay) {
-      return `Today · ${timeStr}`;
-    }
-    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
-    return `${dateStr} · ${timeStr}`;
-  } catch {
-    return 'Saved locally';
-  }
 }
 
 export function HomeScreen({
@@ -83,9 +64,11 @@ export function HomeScreen({
   onCancelStitch,
   onDismissError,
   onOpenSavedPanorama,
-  onDeleteSavedPanorama,
+  onOpenGallery,
 }: HomeScreenProps) {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth } = useWindowDimensions();
+  const previewCardWidth = Math.floor((Math.min(windowWidth, 900) - spacing.xl * 2 - 12) / 2);
   const [menuOpen, setMenuOpen] = useState(false);
   const [qualityModalOpen, setQualityModalOpen] = useState(false);
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
@@ -97,21 +80,6 @@ export function HomeScreen({
       ? Math.max(6, Math.round(stitchProgress.uploadProgress * 100))
       : Math.max(12, Math.min(100, Math.round(stitchProgress.serverProgress ?? 20)))
     : 0;
-
-  const confirmDelete = (item: SavedPanoramaItem) => {
-    Alert.alert(
-      'Remove from Collection?',
-      'This deletes the saved panorama from your Boring360 Home collection (your Photos app copy remains untouched).',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: () => onDeleteSavedPanorama(item.id),
-        },
-      ]
-    );
-  };
 
   return (
     <View style={styles.root}>
@@ -125,7 +93,7 @@ export function HomeScreen({
             <View>
               <Text style={styles.brandName}>Boring360</Text>
               <Text style={styles.brandTag}>
-                {aiQuality === '4k' ? '4K Studio · Saved 360° Gallery' : '2K Studio · Saved 360° Gallery'}
+                {aiQuality === '4k' ? '4K Studio · Saved 360° Gallery' : '2.5K Studio · Saved 360° Gallery'}
               </Text>
             </View>
           </View>
@@ -196,29 +164,36 @@ export function HomeScreen({
           </View>
         ) : null}
 
-        {/* Saved 360° Collection Header */}
-        <View style={styles.collectionHeader}>
-          <View style={styles.collectionTitleRow}>
-            <Text style={styles.collectionHeading}>Saved 360° Collection</Text>
-            <View style={styles.countPill}>
-              <Text style={styles.countPillText}>{savedPanoramas.length}</Text>
-            </View>
+        {/* My 360° Gallery entry (opens the full Gallery screen) */}
+        <Pressable
+          onPress={onOpenGallery}
+          style={({ pressed }) => [styles.galleryEntry, pressed && styles.cardPressed]}
+          accessibilityRole="button"
+          accessibilityLabel={`Open My 360 Gallery, ${savedPanoramas.length} saved`}
+        >
+          <View style={styles.galleryEntryIcon}>
+            <Ionicons name="images" size={20} color={colors.accent} />
           </View>
-          <Text style={styles.collectionSub}>
-            Tap any saved panorama to explore in 360° or Tiny Planet mode.
-          </Text>
-        </View>
+          <View style={styles.galleryEntryText}>
+            <View style={styles.collectionTitleRow}>
+              <Text style={styles.collectionHeading}>My 360° Gallery</Text>
+              <View style={styles.countPill}>
+                <Text style={styles.countPillText}>{savedPanoramas.length}</Text>
+              </View>
+            </View>
+            <Text style={styles.collectionSub}>Every stitch is saved here automatically.</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={20} color={colors.textSecondary} />
+        </Pressable>
 
-        {/* Saved 360° Collection Cards or Empty State */}
         {savedPanoramas.length === 0 ? (
           <View style={styles.emptyCard}>
             <View style={styles.emptyIconRing}>
-              <Ionicons name="planet-outline" size={32} color="#A0EA3D" />
+              <Ionicons name="planet-outline" size={32} color={colors.accent} />
             </View>
-            <Text style={styles.emptyTitle}>No saved panoramas yet</Text>
+            <Text style={styles.emptyTitle}>No 360° rooms yet</Text>
             <Text style={styles.emptyBody}>
-              Capture a 46-frame sphere or import photos to stitch. When you tap{' '}
-              <Text style={styles.emptyHighlight}>Save to Gallery</Text> in the 360° viewer, your panorama will appear here offline.
+              Capture a room and your finished panorama lands here, ready to explore offline.
             </Text>
             <Pressable
               onPress={onStartCapture}
@@ -229,70 +204,32 @@ export function HomeScreen({
                 isStitching && styles.disabled,
               ]}
             >
-              <Ionicons name="aperture-outline" size={18} color="#0A1F15" />
-              <Text style={styles.emptyCaptureBtnText}>Start 46-Frame Capture</Text>
+              <Ionicons name="aperture-outline" size={18} color={colors.accentInk} />
+              <Text style={styles.emptyCaptureBtnText}>Capture Your First 360° Room</Text>
             </Pressable>
           </View>
         ) : (
-          <View style={styles.galleryList}>
-            {savedPanoramas.map((item) => (
+          <>
+            <View style={styles.previewGrid}>
+              {savedPanoramas.slice(0, 4).map((item) => (
+                <GalleryCard
+                  key={item.id}
+                  item={item}
+                  width={previewCardWidth}
+                  onPress={() => onOpenSavedPanorama(item)}
+                />
+              ))}
+            </View>
+            {savedPanoramas.length > 4 ? (
               <Pressable
-                key={item.id}
-                onPress={() => onOpenSavedPanorama(item)}
-                style={({ pressed }) => [styles.galleryCard, pressed && styles.cardPressed]}
-                accessibilityLabel={`Open ${item.title} in 360 viewer`}
+                onPress={onOpenGallery}
+                style={({ pressed }) => [styles.seeAllBtn, pressed && styles.cardPressed]}
               >
-                <View style={styles.thumbFrame}>
-                  <Image
-                    source={{ uri: item.localUri }}
-                    style={styles.galleryThumb}
-                    resizeMode="cover"
-                  />
-                  <View style={styles.thumbTopBadges}>
-                    <View style={styles.thumbBadgeDark}>
-                      <Ionicons name="globe-outline" size={12} color="#A0EA3D" />
-                      <Text style={styles.thumbBadgeText}>360°</Text>
-                    </View>
-                    <View style={styles.thumbBadgeDark}>
-                      <Text style={styles.thumbBadgeText}>
-                        {item.aiQuality === '2k' ? '2K' : '4K'}
-                        {item.isEnhanced ? ' · AI' : ''}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <Pressable
-                    onPress={(e) => {
-                      e.stopPropagation();
-                      confirmDelete(item);
-                    }}
-                    hitSlop={10}
-                    style={({ pressed }) => [styles.deleteBtn, pressed && styles.pressed]}
-                    accessibilityLabel={`Delete ${item.title}`}
-                  >
-                    <Ionicons name="trash-outline" size={16} color="#FCA5A5" />
-                  </Pressable>
-                </View>
-
-                <View style={styles.galleryMetaRow}>
-                  <View style={styles.galleryMetaText}>
-                    <Text style={styles.galleryTitle} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.gallerySub} numberOfLines={1}>
-                      {formatSavedDate(item.createdAt)}
-                      {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
-                      {item.frameCount > 0 ? ` · ${item.frameCount} shots` : ''}
-                    </Text>
-                  </View>
-                  <View style={styles.openPill}>
-                    <Text style={styles.openPillText}>View 360°</Text>
-                    <Ionicons name="chevron-forward" size={14} color="#0A1F15" />
-                  </View>
-                </View>
+                <Text style={styles.seeAllText}>See all {savedPanoramas.length} panoramas</Text>
+                <Ionicons name="chevron-forward" size={16} color={colors.accent} />
               </Pressable>
-            ))}
-          </View>
+            ) : null}
+          </>
         )}
       </ScrollView>
 
@@ -368,7 +305,7 @@ export function HomeScreen({
               <View style={styles.menuTextCol}>
                 <Text style={styles.menuItemTitle}>Output Clarity</Text>
                 <Text style={styles.menuItemSub}>
-                  {aiQuality === '4k' ? '4K Ultra Clarity' : '2K Standard Clarity'}
+                  {aiQuality === '4k' ? '4K Ultra Clarity' : '2.5K Standard Clarity'}
                 </Text>
               </View>
             </Pressable>
@@ -452,6 +389,30 @@ export function HomeScreen({
 
             <Pressable
               onPress={() => {
+                onChangeAiQuality('2k');
+                setQualityModalOpen(false);
+              }}
+              style={({ pressed }) => [
+                styles.qualityOption,
+                aiQuality === '2k' && styles.qualityOptionSelected,
+                pressed && styles.cardPressed,
+              ]}
+            >
+              <View style={styles.qualityOptionText}>
+                <Text style={styles.qualityOptionTitle}>2.5K Standard Clarity · Default</Text>
+                <Text style={styles.qualityOptionSub}>
+                  2560×1280 (2.5K) crisp resolution · Faster processing & lighter file size
+                </Text>
+              </View>
+              <Ionicons
+                name={aiQuality === '2k' ? 'checkmark-circle' : 'ellipse-outline'}
+                size={22}
+                color={aiQuality === '2k' ? colors.ok : colors.textMuted}
+              />
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
                 onChangeAiQuality('4k');
                 setQualityModalOpen(false);
               }}
@@ -471,30 +432,6 @@ export function HomeScreen({
                 name={aiQuality === '4k' ? 'checkmark-circle' : 'ellipse-outline'}
                 size={22}
                 color={aiQuality === '4k' ? colors.ok : colors.textMuted}
-              />
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                onChangeAiQuality('2k');
-                setQualityModalOpen(false);
-              }}
-              style={({ pressed }) => [
-                styles.qualityOption,
-                aiQuality === '2k' && styles.qualityOptionSelected,
-                pressed && styles.cardPressed,
-              ]}
-            >
-              <View style={styles.qualityOptionText}>
-                <Text style={styles.qualityOptionTitle}>2K Standard Clarity</Text>
-                <Text style={styles.qualityOptionSub}>
-                  2048×1024 crisp resolution · Faster processing & lighter file size
-                </Text>
-              </View>
-              <Ionicons
-                name={aiQuality === '2k' ? 'checkmark-circle' : 'ellipse-outline'}
-                size={22}
-                color={aiQuality === '2k' ? colors.ok : colors.textMuted}
               />
             </Pressable>
           </View>
@@ -616,6 +553,45 @@ const styles = StyleSheet.create({
   },
   collectionHeader: {
     gap: 4,
+  },
+  galleryEntry: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    borderRadius: radii.lg,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  galleryEntryIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: colors.accentTint,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  galleryEntryText: {
+    flex: 1,
+    gap: 2,
+  },
+  previewGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+  },
+  seeAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 10,
+  },
+  seeAllText: {
+    color: colors.accent,
+    fontWeight: '700',
+    fontSize: 14,
   },
   collectionTitleRow: {
     flexDirection: 'row',

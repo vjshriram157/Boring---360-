@@ -52,6 +52,8 @@ sessions/
 *.tif
 *.tiff
 *.pto
+ai_stitcher/bench_data/
+ai_stitcher/bench_results/
 
 # Agent tooling & OS files
 .agents/

@@ -88,7 +88,7 @@ export async function loadActiveStitchJob(): Promise<ActiveStitchJobRecord | nul
       jobId: parsed.jobId,
       serverUrl: parsed.serverUrl,
       enhance: parsed.enhance !== false,
-      aiQuality: parsed.aiQuality === '2k' ? '2k' : '4k',
+      aiQuality: parsed.aiQuality === '4k' ? '4k' : '2k',
       frameCount: typeof parsed.frameCount === 'number' ? parsed.frameCount : 0,
       startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : Date.now(),
       status: parsed.status || 'stitching',

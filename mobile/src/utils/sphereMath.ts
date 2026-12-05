@@ -206,6 +206,42 @@ export function getCameraBasis(alpha: number, beta: number, gamma: number): Came
   return { quaternion, right, up, forward, worldYawRad, pitchDeg, rollDeg };
 }
 
+/**
+ * Turn rate about the world vertical (rad/s, positive = turning right, i.e. worldYawRad
+ * increasing) from the raw gyroscope (Android TYPE_GYROSCOPE, device axes, deg/s as Expo
+ * DeviceMotion.rotationRate reports it). Only the basis's vertical (+Y) components are used, and
+ * those come from gravity, so magnetometer heading errors in `basis` cannot leak in.
+ */
+export function verticalYawRateRad(
+  basis: CameraBasis,
+  rate: { alpha: number; beta: number; gamma: number }
+): number {
+  // world-up component of the device angular velocity; device +Z (out of the screen) = -forward
+  const upRate =
+    (rate.alpha * basis.right.y + rate.beta * basis.up.y - rate.gamma * basis.forward.y) * DEG_TO_RAD;
+  // a counter-clockwise turn about Up (right-hand rule) is a turn to the left: yaw decreases
+  return safeFinite(-upRate, 0);
+}
+
+/**
+ * Rotate a camera basis about the world vertical so its heading becomes `yawRad`, leaving pitch
+ * and roll untouched. Used to replace the magnetometer-fused heading with a gyro-integrated one.
+ */
+export function withWorldYaw(basis: CameraBasis, yawRad: number): CameraBasis {
+  const d = wrapAngleRad(yawRad - basis.worldYawRad);
+  if (d === 0) return basis;
+  const c = Math.cos(d);
+  const s = Math.sin(d);
+  const rot = (v: Vec3): Vec3 => ({ x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c });
+  return {
+    ...basis,
+    right: rot(basis.right),
+    up: rot(basis.up),
+    forward: rot(basis.forward),
+    worldYawRad: wrapAngleRad(yawRad),
+  };
+}
+
 export function wrapAngleDeg(deg: number): number {
   let d = ((deg + 180) % 360 + 360) % 360 - 180;
   if (d === -180) d = 180;
