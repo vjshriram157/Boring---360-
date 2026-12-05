@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import type { AiQualityPreset, PanoramaHistoryItem, SelectedFrame, StitchResponse } from '../types';
+import { renderAndRelease } from '../utils/imageManip';
 
 export const DEFAULT_SERVER_URL = 'https://vijay-shriram157--boring360-web.us-east.modal.run';
 const AI_QUALITY_STORAGE_KEY = '@boring360/ai_quality';
@@ -331,32 +332,26 @@ async function prepareOptimizedUploadPart(
               width: UPLOAD_MAX_WIDTH,
             });
 
-    const rendered = await context.renderAsync();
-    try {
-      const saved = await rendered.saveAsync({
-        compress: UPLOAD_JPEG_COMPRESS,
-        format: SaveFormat.JPEG,
-      });
-      const savedUri = normalizeFileUri(saved.uri);
-      let savedExists = true;
-      if (savedUri.startsWith('file://')) {
-        try {
-          const outFile = new File(savedUri);
-          savedExists = outFile.exists && (outFile.size ?? 0) > 0;
-        } catch {
-          savedExists = false;
-        }
+    const saved = await renderAndRelease(context, (rendered) =>
+      rendered.saveAsync({ compress: UPLOAD_JPEG_COMPRESS, format: SaveFormat.JPEG })
+    );
+    const savedUri = normalizeFileUri(saved.uri);
+    let savedExists = true;
+    if (savedUri.startsWith('file://')) {
+      try {
+        const outFile = new File(savedUri);
+        savedExists = outFile.exists && (outFile.size ?? 0) > 0;
+      } catch {
+        savedExists = false;
       }
-      if (savedExists) {
-        return {
-          uri: savedUri,
-          name: jpgName,
-          type: 'image/jpeg',
-          isTemp: savedUri !== verifiedUri,
-        };
-      }
-    } finally {
-      rendered.release();
+    }
+    if (savedExists) {
+      return {
+        uri: savedUri,
+        name: jpgName,
+        type: 'image/jpeg',
+        isTemp: savedUri !== verifiedUri,
+      };
     }
   } catch {
     // Fall back cleanly to original verified file

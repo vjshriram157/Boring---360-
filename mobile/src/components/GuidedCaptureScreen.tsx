@@ -23,6 +23,7 @@ import { decode as decodeJpeg } from 'jpeg-js';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Line, Polygon } from 'react-native-svg';
+import { renderAndRelease } from '../utils/imageManip';
 import { CircularProgressRing } from './CircularProgressRing';
 import { PostureGuideModal } from './PostureGuideModal';
 import { prewarmCloudStudio } from '../services/api';
@@ -126,19 +127,12 @@ function formatElapsed(totalSeconds: number): string {
 }
 
 async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvaluation> {
-  const rendered = await ImageManipulator.manipulate(photoUri, {
-    maxWidth: 640,
-    maxHeight: 640,
-  })
-    .resize({ width: 200 })
-    .renderAsync();
-
   let tempUri: string | null = null;
   try {
-    const saved = await rendered.saveAsync({
-      compress: 0.92,
-      format: SaveFormat.JPEG,
-    });
+    const saved = await renderAndRelease(
+      ImageManipulator.manipulate(photoUri, { maxWidth: 640, maxHeight: 640 }).resize({ width: 200 }),
+      (rendered) => rendered.saveAsync({ compress: 0.92, format: SaveFormat.JPEG })
+    );
     tempUri = saved.uri;
     const jpegBytes = await new File(saved.uri).bytes();
     const decoded = decodeJpeg(jpegBytes, {
@@ -157,7 +151,6 @@ async function verifyCapturedSharpness(photoUri: string): Promise<SharpnessEvalu
     }
     return evaluateImageSharpness(patch, cropW, cropH);
   } finally {
-    rendered.release();
     if (tempUri) {
       try {
         new File(tempUri).delete();
@@ -1102,6 +1095,9 @@ function GuidedCaptureScreenInner({
     const by = y2 - sin * headLen;
     const px = -sin * headHalfW;
     const py = cos * headHalfW;
+    // A sensor sample that is not valid yet makes the projection NaN; "NaN" inside an SVG points
+    // string throws in react-native-svg's native parser and kills the app (the random crash).
+    if (![x1, y1, x2, y2, bx, by, px, py].every(Number.isFinite)) return null;
     const arrowPoints = `${x2.toFixed(1)},${y2.toFixed(1)} ${(bx + px).toFixed(1)},${(by + py).toFixed(1)} ${(bx - px).toFixed(1)},${(by - py).toFixed(1)}`;
 
     return { x1, y1, x2, y2, bx, by, arrowPoints };
@@ -1125,6 +1121,7 @@ function GuidedCaptureScreenInner({
     const tx = cos > 0 ? (maxX - cx) / cos : cos < 0 ? (minX - cx) / cos : Number.POSITIVE_INFINITY;
     const ty = sin > 0 ? (maxY - cy) / sin : sin < 0 ? (minY - cy) / sin : Number.POSITIVE_INFINITY;
     const t = Math.min(Math.abs(tx), Math.abs(ty));
+    if (!Number.isFinite(t) || !Number.isFinite(nearestUncaptured.edgeAngleRad)) return null;
 
     return {
       x: cx + cos * t,

@@ -3,6 +3,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { Platform } from 'react-native';
 import type { PanoramaHistoryItem, SavedPanoramaItem } from '../types';
+import { renderAndRelease } from '../utils/imageManip';
 
 /** In-app gallery of every finished stitch (auto-saved on completion). */
 export const GALLERY_STORAGE_KEY = '@boring360/gallery_v1';
@@ -145,8 +146,10 @@ export async function loadGallery(): Promise<SavedPanoramaItem[]> {
 
 async function makeThumbnail(sourceUri: string, dir: Directory, jobId: string): Promise<string> {
   try {
-    const rendered = await ImageManipulator.manipulate(sourceUri).resize({ width: THUMB_WIDTH }).renderAsync();
-    const saved = await rendered.saveAsync({ compress: 0.78, format: SaveFormat.JPEG });
+    const saved = await renderAndRelease(
+      ImageManipulator.manipulate(sourceUri).resize({ width: THUMB_WIDTH }),
+      (rendered) => rendered.saveAsync({ compress: 0.78, format: SaveFormat.JPEG })
+    );
     const thumb = new File(dir, `${jobId}_thumb.jpg`);
     if (thumb.exists) thumb.delete();
     await new File(saved.uri).copy(thumb);

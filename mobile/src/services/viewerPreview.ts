@@ -1,5 +1,6 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { renderAndRelease } from '../utils/imageManip';
 
 /**
  * Widest image the in-app 360° WebGL viewer is handed. 2048×1024 is a power-of-two equirect that
@@ -44,16 +45,16 @@ export async function getViewerPreviewUri(
 
   if (!(typeof knownWidth === 'number' && knownWidth > 0)) {
     // Width unknown (older gallery entries): decode once to find out.
-    const probe = await ImageManipulator.manipulate(sourceUri).renderAsync();
-    if (probe.width <= VIEWER_MAX_WIDTH) {
+    const width = await renderAndRelease(ImageManipulator.manipulate(sourceUri), (probe) => probe.width);
+    if (width <= VIEWER_MAX_WIDTH) {
       return sourceUri;
     }
   }
 
-  const resized = await ImageManipulator.manipulate(sourceUri)
-    .resize({ width: VIEWER_MAX_WIDTH })
-    .renderAsync();
-  const saved = await resized.saveAsync({ compress: 0.9, format: SaveFormat.JPEG });
+  const saved = await renderAndRelease(
+    ImageManipulator.manipulate(sourceUri).resize({ width: VIEWER_MAX_WIDTH }),
+    (resized) => resized.saveAsync({ compress: 0.9, format: SaveFormat.JPEG })
+  );
   if (target.exists) target.delete();
   await new File(saved.uri).copy(target);
   return target.uri;
