@@ -129,6 +129,8 @@ image = (
             "BORING360_ALLOW_8K": "1",
             # Cost trial: LoFTR only where LightGlue left a frame poorly linked (see matching.py)
             "BORING360_LOFTR_POLICY": "weak",
+            # queue position / wait estimate shown in the app (one stitch per worker container)
+            "BORING360_STITCH_SLOTS": str(STITCH_MAX_CONTAINERS),
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

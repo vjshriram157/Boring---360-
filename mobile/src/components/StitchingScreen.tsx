@@ -43,6 +43,15 @@ function deriveConsumerStage(
     };
   }
 
+  // Busy cloud: the server reports the place in line ("In line: #3 · about 4 min").
+  if (progress.stageLabel && progress.stageLabel.toLowerCase().startsWith('in line')) {
+    return {
+      title: progress.stageLabel,
+      subtitle: 'Many scans right now. Yours starts automatically; you can continue in the background.',
+      pct: Math.max(5, Math.min(100, Math.round(progress.serverProgress ?? 5))),
+    };
+  }
+
   if (progress.phase === 'uploading') {
     const pct = Math.max(4, Math.min(100, Math.round(progress.uploadProgress * 100)));
     const title =

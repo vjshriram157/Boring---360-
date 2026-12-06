@@ -216,6 +216,10 @@ export function resolveOutputUrl(outputUrl: string, baseUrl: string = activeServ
 /** Map processing status updates into clean consumer-facing progress copy. */
 export function formatConsumerStageLabel(rawLabel?: string, status?: string): string {
   const normalized = (rawLabel || '').toLowerCase();
+  // Server queue message ("In line: #3 · about 4 min"), shown as is while the job waits for a worker.
+  if (status === 'queued' && rawLabel && normalized.startsWith('in line')) {
+    return rawLabel;
+  }
   if (normalized.includes('waking')) {
     return 'Waking up cloud studio...';
   }
@@ -439,7 +443,9 @@ export function buildStitchMultipartFormData(
 const POLL_INTERVAL_MS = 2500;
 const POLL_MAX_BACKOFF_MS = 12000;
 const POLL_REQUEST_TIMEOUT_MS = 15000;
-export const MAX_POLL_WAIT_MS = 15 * 60 * 1000;
+// Covers a long wait in line on a busy day; the server fails a job that waits 40 min in line or
+// stops reporting progress for 16 min, so the app always gets a definite answer first.
+export const MAX_POLL_WAIT_MS = 45 * 60 * 1000;
 
 export interface StitchStatusPayload {
   job_id?: string;
@@ -449,6 +455,9 @@ export interface StitchStatusPayload {
   error?: string;
   output_url?: string;
   result?: StitchResponse;
+  /** Only while queued and waiting for a free worker: 1-based place in line and wait estimate. */
+  queue_position?: number;
+  queue_eta_min?: number;
 }
 
 /** Build a viewer-ready PanoramaHistoryItem from a completed cloud StitchResponse. */
@@ -978,7 +987,7 @@ export function stitchPanorama(
       const pollOnce = async () => {
         if (cancelled) return;
         if (Date.now() >= deadline) {
-          reject(new Error('Processing took longer than 15 minutes. Please try again.'));
+          reject(new Error('Processing took longer than 45 minutes. Please try again.'));
           return;
         }
 
@@ -1297,7 +1306,7 @@ export function uploadSessionFrame(
 
 /**
  * Resume polling an already-queued cloud stitch job (e.g. after app reopen or resume).
- * Shares the 15-minute window and resilient transient network backoff.
+ * Shares the 45-minute window and resilient transient network backoff.
  */
 export function pollStitchJobUntilDone(
   jobId: string,
@@ -1321,7 +1330,7 @@ export function pollStitchJobUntilDone(
     const pollOnce = async () => {
       if (cancelled) return;
       if (Date.now() >= deadline) {
-        reject(new Error('Processing took longer than 15 minutes. Please try again.'));
+        reject(new Error('Processing took longer than 45 minutes. Please try again.'));
         return;
       }
 

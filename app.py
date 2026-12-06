@@ -73,6 +73,16 @@ STITCH_JOBS_LOCK = threading.Lock()
 STITCH_JOB_TTL_SEC = 3600
 STITCH_RETRIEVED_GRACE_SEC = 900
 STITCH_JOB_STALE_SEC = float(os.environ.get("BORING360_JOB_STALE_SEC", "960"))
+# A queued job has no worker yet, so it sends no progress: it may wait this long in line (counted
+# from created_at) before it is reported as failed. Must stay below the app's 45-minute poll limit.
+STITCH_QUEUE_STALE_SEC = float(os.environ.get("BORING360_QUEUE_STALE_SEC", "2400"))
+# Queue estimate: stitch jobs run one per worker container, at most STITCH_SLOTS at once
+# (the Modal app's max_containers). Typical prod 4K job ~90 s end to end.
+STITCH_SLOTS = max(1, int(os.environ.get("BORING360_STITCH_SLOTS", "5")))
+STITCH_TYPICAL_JOB_SEC = float(os.environ.get("BORING360_TYPICAL_JOB_SEC", "90"))
+_QUEUE_CACHE_SEC = 4.0
+_QUEUE_CACHE: dict[str, Any] = {"at": 0.0, "queued": [], "running": 0}
+_QUEUE_CACHE_LOCK = threading.Lock()
 
 _MODAL_JOBS_DICT: Any = None
 _MODAL_STORAGE_VOLUME: Any = None
@@ -4719,6 +4729,63 @@ def replay_job(source_job_id: str):
     return jsonify({"job_id": job_id, "replay_of": source_job_id, "status": "queued", "options": options}), 202
 
 
+def _queue_snapshot(now: float) -> tuple[list[tuple[float, str]], int]:
+    """(queued jobs as (created_at, job_id) oldest first, number of running jobs), cached a few
+    seconds per web container so many polling clients cost one Dict scan."""
+    with _QUEUE_CACHE_LOCK:
+        if now - float(_QUEUE_CACHE["at"]) < _QUEUE_CACHE_SEC:
+            return list(_QUEUE_CACHE["queued"]), int(_QUEUE_CACHE["running"])
+    queued: list[tuple[float, str]] = []
+    running = 0
+    try:
+        if _MODAL_JOBS_DICT is not None:
+            entries = list(_MODAL_JOBS_DICT.items())
+        else:
+            with STITCH_JOBS_LOCK:
+                entries = [(k, dict(v)) for k, v in STITCH_JOBS.items()]
+    except Exception as exc:
+        logger.warning("Queue snapshot skipped: %s", exc)
+        return [], 0
+    for key, data in entries:
+        if not isinstance(data, dict):
+            continue
+        status = data.get("status")
+        try:
+            created = float(data.get("created_at") or 0)
+            updated = float(data.get("updated_at") or created)
+        except (TypeError, ValueError):
+            continue
+        # Abandoned records (a worker that died long ago) must not hold places in the line.
+        if status == "queued" and now - created <= STITCH_QUEUE_STALE_SEC:
+            queued.append((created, str(data.get("job_id") or key)))
+        elif status in {"stitching", "enhancing"} and now - updated <= STITCH_JOB_STALE_SEC:
+            running += 1
+    queued.sort()
+    with _QUEUE_CACHE_LOCK:
+        _QUEUE_CACHE.update(at=now, queued=list(queued), running=running)
+    return queued, running
+
+
+def _queue_info(job: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """Place in line and estimated minutes for a queued job, or None when a worker slot is free
+    (the job is just starting). Estimate assumes STITCH_SLOTS parallel jobs of typical length."""
+    queued, running = _queue_snapshot(now)
+    job_id = str(job.get("job_id") or "")
+    try:
+        created = float(job.get("created_at") or now)
+    except (TypeError, ValueError):
+        created = now
+    ahead = sum(1 for c, jid in queued if jid != job_id and (c, jid) < (created, job_id))
+    # Jobs that must finish before this one gets a worker.
+    must_finish = running + ahead - STITCH_SLOTS + 1
+    if must_finish <= 0:
+        return None
+    rounds_to_start = math.ceil(must_finish / STITCH_SLOTS)
+    eta_sec = (rounds_to_start + 1) * STITCH_TYPICAL_JOB_SEC  # wait for a slot, then its own run
+    eta_min = max(1, math.ceil(eta_sec / 60))
+    return {"queue_position": ahead + 1, "queue_eta_sec": int(eta_sec), "queue_eta_min": eta_min}
+
+
 @app.route("/status/<job_id>", methods=["GET"])
 @app.route("/stitch/status/<job_id>", methods=["GET"])
 def stitch_status(job_id: str):
@@ -4741,20 +4808,36 @@ def stitch_status(job_id: str):
 
     # A job that stopped reporting progress (its worker died and exhausted retries) must not
     # spin forever on the client: report it as failed once it is clearly stale.
-    if job.get("status") in {"queued", "stitching", "enhancing"}:
-        last = float(job.get("updated_at") or job.get("created_at") or now)
-        if now - last > STITCH_JOB_STALE_SEC:
+    # A queued job sends no progress until a worker picks it up, so it gets the (longer) queue
+    # limit counted from creation; a running job gets the no-progress limit.
+    status_now = job.get("status")
+    if status_now in {"queued", "stitching", "enhancing"}:
+        if status_now == "queued":
+            age = now - float(job.get("created_at") or job.get("updated_at") or now)
+            limit = STITCH_QUEUE_STALE_SEC
+            stale_error = "The cloud studio is very busy and could not start your scan; please retry."
+        else:
+            age = now - float(job.get("updated_at") or job.get("created_at") or now)
+            limit = STITCH_JOB_STALE_SEC
+            stale_error = "Stitching worker stopped responding; please retry."
+        if age > limit:
             _update_stitch_job(
                 job_id,
                 status="failed",
                 progress=100,
                 stage_label="Stitching failed",
-                error="Stitching worker stopped responding; please retry.",
+                error=stale_error,
                 expires_at=now + STITCH_JOB_TTL_SEC,
             )
             job = _load_job_snapshot(job_id) or job
 
     snapshot = dict(job)
+    if snapshot.get("status") == "queued":
+        info = _queue_info(snapshot, now)
+        if info is not None:
+            snapshot.update(info)
+            # No words that older app builds map to a pipeline stage ("ai", "align", "stitch").
+            snapshot["stage_label"] = f"In line: #{info['queue_position']} · about {info['queue_eta_min']} min"
     # Keep completed/failed metadata retained for at least STITCH_RETRIEVED_GRACE_SEC after polling
     if snapshot.get("status") in {"completed", "failed"}:
         new_expiry = min(

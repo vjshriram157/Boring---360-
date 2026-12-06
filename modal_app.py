@@ -117,6 +117,8 @@ image = (
             # LoFTR only where LightGlue left a frame poorly linked (see matching.py); validated on
             # staging 2026-12-06: 4K under INR 1/job with the same output as policy "all"
             "BORING360_LOFTR_POLICY": "weak",
+            # queue position / wait estimate shown in the app (one stitch per worker container)
+            "BORING360_STITCH_SLOTS": str(STITCH_MAX_CONTAINERS),
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

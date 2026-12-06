@@ -180,7 +180,7 @@ async function pollAndPersistJobOnce(job: ActiveStitchJobRecord): Promise<Active
     const expired: ActiveStitchJobRecord = {
       ...job,
       status: 'failed',
-      error: 'Cloud stitch timed out after 15 minutes.',
+      error: 'Cloud stitch timed out after 45 minutes.',
     };
     await saveActiveStitchJob(expired);
     return expired;
