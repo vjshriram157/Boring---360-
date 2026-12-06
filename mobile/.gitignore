@@ -17,6 +17,9 @@ expo-env.d.ts
 *.p12
 *.key
 *.mobileprovision
+# app signing key downloaded from EAS (eas credentials): never commit
+credentials.json
+credentials/
 
 # Metro
 .metro-health-check*
