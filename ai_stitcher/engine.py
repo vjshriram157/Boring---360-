@@ -23,6 +23,8 @@ from . import align, compose, matching, poses
 logger = logging.getLogger("boring360.ai_stitcher")
 
 SEAM_WORK_WIDTH = int(os.environ.get("BORING360_AI_SEAM_WORK_WIDTH", "1280"))
+# Kept at 1280 for 8K too: scaling it to 2560 at 8K (c830_base, Dec 6 2026) cost +11 s and did
+# not fix the one seam artifact seen there, a sign broken by close-pillar parallax.
 SEAM_COST = os.environ.get("BORING360_AI_SEAM_COST", "COST_COLOR_GRAD")
 # Per-channel block gains: prod job db13c0008942 kept a warm/dark ceiling patch that a
 # brightness-only gain could not remove. "gain" restores the old brightness-only compensator.

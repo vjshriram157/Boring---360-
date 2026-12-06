@@ -584,7 +584,7 @@ def apply_post_stitch_enhancement(
 
     res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
     target_w, target_h = OUTPUT_RESOLUTION_PRESETS[res_key]
-    quality_mode = "4k" if res_key == "4k" else "2k"
+    quality_mode = "4k" if res_key in HIGH_RES_KEYS else "2k"
     ai_enhanced = False
     ai_meta: dict[str, object] = {}
 
@@ -2239,8 +2239,14 @@ def inpaint_tiny_pinholes(
 OUTPUT_RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
     "2.5k": (2560, 1280),
     "4k": (4096, 2048),
+    "8k": (8192, 4096),
 }
 DEFAULT_OUTPUT_RESOLUTION = "2.5k"
+# 8K is a staging (Lab) trial: modal_app_staging.py sets BORING360_ALLOW_8K=1. Elsewhere an 8K
+# request is served as 4K. 8K always renders natively on ai_stitcher (c830_base on T4: 81 s,
+# $0.019, 2.6-3.7x the 4K detail at equal zoom; ai_stitcher/README.md).
+ALLOW_8K_OUTPUT = os.environ.get("BORING360_ALLOW_8K") == "1"
+HIGH_RES_KEYS = ("4k", "8k")
 
 # Modal list prices (USD per second). Override via env when Modal pricing changes.
 MODAL_CPU_CORE_USD_PER_SEC = float(os.environ.get("MODAL_CPU_CORE_USD_PER_SEC", "0.0000131"))
@@ -2388,6 +2394,8 @@ def _launch_stitch_job(args: tuple[Any, ...]) -> str:
 
 def normalize_output_resolution(raw: Any) -> str:
     value = str(raw or "").strip().lower().replace("×", "x")
+    if value in {"8k", "8192", "8192x4096"}:
+        return "8k" if ALLOW_8K_OUTPUT else "4k"
     if value in {"4k", "4096", "4096x2048", "uhd"}:
         return "4k"
     return DEFAULT_OUTPUT_RESOLUTION
@@ -3987,14 +3995,22 @@ def _run_stitch_job(
         hugin_error = None
         ai_error = None
         res_key = normalize_output_resolution(resolution if resolution is not None else ai_quality)
-        default_engine = STITCH_ENGINE_4K_DEFAULT if res_key == "4k" else STITCH_ENGINE_DEFAULT
+        if res_key == "8k":
+            default_engine = "ai"
+        elif res_key == "4k":
+            default_engine = STITCH_ENGINE_4K_DEFAULT
+        else:
+            default_engine = STITCH_ENGINE_DEFAULT
         requested_engine = str(options.get("engine") or default_engine).strip().lower()
         # 2.5K: render the sphere natively at 2560x1280 on CPU (frames carry far more angular
         # detail than that), so the job's only GPU call is feature matching. 4K keeps the 2048px
-        # canvas + FP16 RealESRGAN x2 on the GPU worker.
-        native_output = (
-            bool(options.get("native_4k", NATIVE_4K_OUTPUT)) if res_key == "4k" else NATIVE_2K_OUTPUT
-        )
+        # canvas + FP16 RealESRGAN x2 on the GPU worker. 8K is always native (no 8K upscaler).
+        if res_key == "8k":
+            native_output = True
+        elif res_key == "4k":
+            native_output = bool(options.get("native_4k", NATIVE_4K_OUTPUT))
+        else:
+            native_output = NATIVE_2K_OUTPUT
         canvas_cap_w = OUTPUT_RESOLUTION_PRESETS[res_key][0] if native_output else MAX_OUTPUT_CANVAS_WIDTH
 
         # In-house engine (ai_stitcher/): ALIKED+LightGlue, LoFTR fallback, pure cv2.detail
@@ -4071,7 +4087,9 @@ def _run_stitch_job(
             job_id,
             status="enhancing",
             progress=80,
-            stage_label="Enhancing 4K resolution..." if res_key == "4k" else "Enhancing 2.5K resolution...",
+            stage_label={"4k": "Enhancing 4K resolution...", "8k": "Enhancing 8K resolution..."}.get(
+                res_key, "Enhancing 2.5K resolution..."
+            ),
         )
         with timer.stage("super_resolution" if not native_output else "detail_pass"):
             width, height, ai_enhanced, ai_meta = apply_post_stitch_enhancement(
@@ -4082,7 +4100,8 @@ def _run_stitch_job(
                 ai_quality=ai_quality,
                 resolution=res_key,
                 timer=timer,
-                native_output=native_output and engine in ("hugin", "ai"),
+                # 8K never takes the RealESRGAN path, even after an OpenCV fallback stitch
+                native_output=(native_output and engine in ("hugin", "ai")) or res_key == "8k",
             )
 
         if NADIR_LOGO_ENABLED and options.get("nadir_logo", True):

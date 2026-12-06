@@ -131,11 +131,25 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
             # what production does next for both deep engines at 2.5K (app._run_stitch_job,
             # native_output): CLAHE + luminance unsharp detail pass and the final 4:4:4 JPEG
             rec["metrics_raw"] = image_metrics(out_path)
+            shutil.copy2(out_path, out_path.with_name(out_path.stem + "_raw.jpg"))  # pre-finish copy for A/B
             try:
                 t1 = time.perf_counter()
-                w, h, _, meta = _app().apply_post_stitch_enhancement(
-                    out_path, is_full_360=full, width=w, height=h, resolution=_res_key(out_w), native_output=True)
-                rec["finish"] = {"model": meta.get("ai_model"), "ms": int((time.perf_counter() - t1) * 1000)}
+                if out_w in _RES_KEYS:
+                    w, h, _, meta = _app().apply_post_stitch_enhancement(
+                        out_path, is_full_360=full, width=w, height=h, resolution=_res_key(out_w), native_output=True)
+                    model = meta.get("ai_model")
+                else:
+                    # experimental widths (e.g. 8K): no production preset exists, and the preset path
+                    # would resize to 2.5K. Apply the same detail pass + 4:4:4 JPEG at native size.
+                    import cv2
+                    from PIL import Image
+                    app = _app()
+                    bgr = app.apply_luminance_detail_pass(cv2.imread(str(out_path)))
+                    Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).save(
+                        str(out_path), format="JPEG", quality=app.FINAL_JPEG_QUALITY, subsampling=0, optimize=True)
+                    h, w = bgr.shape[:2]
+                    model = f"native-{w}+luma-detail (bench only)"
+                rec["finish"] = {"model": model, "ms": int((time.perf_counter() - t1) * 1000)}
             except Exception as exc:
                 rec["finish"] = f"skipped: {type(exc).__name__}: {exc}"
         rec["gpano"] = _app_gpano(out_path, w, h, haov, vaov, full)
@@ -147,8 +161,11 @@ def run_engine(engine: str, capture_dir: Path, out_path: Path, *, matcher: str =
     return rec
 
 
+_RES_KEYS = {2048: "2k", 2560: "2.5k", 4096: "4k"}
+
+
 def _res_key(out_w: int) -> str:
-    return {2048: "2k", 2560: "2.5k", 4096: "4k"}.get(out_w, "2.5k")
+    return _RES_KEYS.get(out_w, "2.5k")
 
 
 def _app_gpano(path: Path, w: int, h: int, haov: float, vaov: float, full: bool) -> dict | str:

@@ -87,6 +87,9 @@ def _run(capture: str, engines: list[str], gpu: bool, out_w: int = 2560) -> list
                    model_load_s=round(load_s, 1), usd=round(wall * rate, 5), inr=round(wall * rate * bench.USD_TO_INR, 3))
         if path.exists():
             rec["jpeg"] = path.read_bytes()
+        raw = path.with_name(path.stem + "_raw.jpg")
+        if raw.exists():
+            rec["jpeg_raw"] = raw.read_bytes()
         out.append(rec)
         print(capture, tag, rec.get("status"), wall, "s", rec.get("error", ""))
     return out
@@ -126,5 +129,8 @@ def main(captures: str = "", cpu_engines: str = "legacy,current,ai", gpu_engines
         jpeg = r.pop("jpeg", None)
         if jpeg:
             (d / f"{r['tag']}.jpg").write_bytes(jpeg)
+        jpeg_raw = r.pop("jpeg_raw", None)
+        if jpeg_raw:
+            (d / f"{r['tag']}_raw.jpg").write_bytes(jpeg_raw)
     (out_root / "results.json").write_text(json.dumps(results, indent=2, default=str))
     print(f"wrote {len(results)} runs to {out_root}")

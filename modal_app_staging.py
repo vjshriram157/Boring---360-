@@ -112,6 +112,9 @@ image = (
             # costs the same (~INR 0.9/job).
             "BORING360_STITCH_ENGINE": "ai",
             "BORING360_STITCH_ENGINE_4K": "ai",
+            # Lab trial: accept resolution=8k (8192x4096, native ai_stitcher). Not set in prod,
+            # where an 8K request is served as 4K.
+            "BORING360_ALLOW_8K": "1",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
