@@ -114,6 +114,9 @@ image = (
             "BORING360_KEEP_INPUTS": "1",
             "BORING360_KEEP_INPUTS_MAX": "20",
             "BORING360_REPLAY": "0",
+            # LoFTR only where LightGlue left a frame poorly linked (see matching.py); validated on
+            # staging 2026-12-06: 4K under INR 1/job with the same output as policy "all"
+            "BORING360_LOFTR_POLICY": "weak",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
