@@ -115,6 +115,8 @@ image = (
             # Lab trial: accept resolution=8k (8192x4096, native ai_stitcher). Not set in prod,
             # where an 8K request is served as 4K.
             "BORING360_ALLOW_8K": "1",
+            # Cost trial: LoFTR only where LightGlue left a frame poorly linked (see matching.py)
+            "BORING360_LOFTR_POLICY": "weak",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")
@@ -181,11 +183,18 @@ class GpuWorker:
     def match_frames_ai(self, images: list[bytes], pairs: list[tuple[int, int]]):
         """ai_stitcher engine: ALIKED+LightGlue with LoFTR fallback (returns a MatchReport)."""
         import cv2
+        import time
+
         import numpy as np
         from ai_stitcher import matching as ai_matching
 
+        t0 = time.perf_counter()
         decoded = [cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR) for b in images]
-        return ai_matching.match_deep(decoded, [tuple(p) for p in pairs], device="cuda")
+        decode_ms = int((time.perf_counter() - t0) * 1000)
+        rep = ai_matching.match_deep(decoded, [tuple(p) for p in pairs], device="cuda")
+        rep.decode_ms = decode_ms
+        rep.remote_ms = int((time.perf_counter() - t0) * 1000)
+        return rep
 
     @modal.method()
     def enhance(self, png_bytes: bytes, is_full_360: bool, target_width: int, quality_mode: str):

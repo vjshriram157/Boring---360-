@@ -264,11 +264,15 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
     pairs = poses.neighbour_pairs(priors)
     with timer.stage("ai_matching"):
         if _REMOTE_MATCHER is not None and matcher == "deep":
+            # Full-res q95 frames on purpose. Uploading frames pre-shrunk to MATCH_WORK_EDGE (q92,
+            # ~5 MB instead of ~34 MB) was tried on Dec 6 2026: it saved little, and on c830fab641fb
+            # it moved a weakly matched blank-wall frame ~9 deg (2 of 2 staging runs, 0 of 2 before).
             enc = [cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes() for im in images]
             t_remote = time.perf_counter()
             rep = _REMOTE_MATCHER(enc, pairs)
             if hasattr(timer, "add_gpu_seconds"):  # app.StageTimer: feeds estimate_job_cost()
                 timer.add_gpu_seconds(time.perf_counter() - t_remote)
+            rep.upload_bytes = sum(len(b) for b in enc)
         else:
             rep = matching.MATCHERS[matcher](images, pairs, device=device)
     stats["matching"] = rep.summary()

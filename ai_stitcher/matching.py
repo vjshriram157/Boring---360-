@@ -28,6 +28,13 @@ logger = logging.getLogger("boring360.ai_stitcher.matching")
 LOFTR_MIN_INLIERS = int(os.environ.get("BORING360_LOFTR_MIN_INLIERS", "35"))
 LOFTR_WEIGHTS = os.environ.get("BORING360_LOFTR_WEIGHTS", "indoor_new")  # indoor_new|indoor|outdoor|off
 MATCH_WORK_EDGE = int(os.environ.get("BORING360_MATCH_EDGE", "1024"))
+# Which weak pairs get the LoFTR fallback. "all": every pair under LOFTR_MIN_INLIERS (88 of 156
+# pairs on c830_base, ~15 s of T4, only 7 improved). "weak": only pairs touching a frame that
+# LightGlue left with fewer than LOFTR_WEAK_DEGREE linked neighbours, i.e. where a better match
+# can change the alignment graph.
+LOFTR_POLICY = os.environ.get("BORING360_LOFTR_POLICY", "all")
+LOFTR_WEAK_DEGREE = int(os.environ.get("BORING360_LOFTR_WEAK_DEGREE", "3"))
+LINK_INLIERS = 15  # same as engine.MIN_LINK_INLIERS
 LOFTR_WORK_EDGE = 640
 MAX_KEYPOINTS = 2048
 MAGSAC_THRESH_PX = 3.0  # at match work scale
@@ -57,6 +64,11 @@ class MatchReport:
     loftr_ms: int = 0
     loftr_pairs: int = 0
     loftr_won: int = 0
+    loftr_skipped: int = 0       # weak pairs not sent to LoFTR under LOFTR_POLICY="weak"
+    verify_ms: int = 0           # MAGSAC verification (CPU)
+    decode_ms: int = 0           # remote worker: JPEG decode of the uploaded frames
+    remote_ms: int = 0           # remote worker: time inside the call (rest of the round trip is overhead)
+    upload_bytes: int = 0
 
     def summary(self) -> dict:
         good = [p for p in self.pairs if p.inliers >= 15]
@@ -70,6 +82,12 @@ class MatchReport:
             "extract_ms": self.extract_ms,
             "lightglue_ms": self.lightglue_ms,
             "loftr_ms": self.loftr_ms,
+            "loftr_policy": LOFTR_POLICY,
+            "loftr_skipped": self.loftr_skipped,
+            "verify_ms": self.verify_ms,
+            "decode_ms": self.decode_ms,
+            "remote_ms": self.remote_ms,
+            "upload_bytes": self.upload_bytes,
         }
 
 
@@ -174,11 +192,27 @@ def match_deep(images: list[np.ndarray], pairs: list[tuple[int, int]], device: s
             p1 = f1["keypoints"][mm[:, 1]].float().cpu().numpy() if mm.numel() else np.zeros((0, 2), np.float32)
             _sync(dev)
             rep.lightglue_ms += int((time.perf_counter() - t1) * 1000)
+            tv = time.perf_counter()
             inl = verify(p0, p1)
-            best = PairMatch(i, j, p0[inl] / work[i][1], p1[inl] / work[j][1], "aliked_lightglue",
-                             len(p0), int(inl.sum()), int(inl.sum()))
+            rep.verify_ms += int((time.perf_counter() - tv) * 1000)
+            rep.pairs.append(PairMatch(i, j, p0[inl] / work[i][1], p1[inl] / work[j][1], "aliked_lightglue",
+                                       len(p0), int(inl.sum()), int(inl.sum())))
 
-            if best.inliers < LOFTR_MIN_INLIERS and "loftr" in m:
+        if "loftr" in m:
+            weak = [k for k, p in enumerate(rep.pairs) if p.inliers < LOFTR_MIN_INLIERS]
+            if LOFTR_POLICY == "weak":
+                degree: dict[int, int] = {}
+                for p in rep.pairs:
+                    if p.inliers >= LINK_INLIERS:
+                        degree[p.i] = degree.get(p.i, 0) + 1
+                        degree[p.j] = degree.get(p.j, 0) + 1
+                keep = [k for k in weak if min(degree.get(rep.pairs[k].i, 0),
+                                               degree.get(rep.pairs[k].j, 0)) < LOFTR_WEAK_DEGREE]
+                rep.loftr_skipped = len(weak) - len(keep)
+                weak = keep
+            for k in weak:
+                best = rep.pairs[k]
+                i, j = best.i, best.j
                 rep.loftr_pairs += 1
                 t2 = time.perf_counter()
                 lp = _loftr_pair(m, images[i], images[j])
@@ -186,11 +220,13 @@ def match_deep(images: list[np.ndarray], pairs: list[tuple[int, int]], device: s
                 rep.loftr_ms += int((time.perf_counter() - t2) * 1000)
                 if lp is not None:
                     q0, q1 = lp
+                    tv = time.perf_counter()
                     linl = verify(q0, q1, MAGSAC_THRESH_PX * max(1.0, images[i].shape[1] / 1024))
+                    rep.verify_ms += int((time.perf_counter() - tv) * 1000)
                     if linl.sum() > best.inliers:
                         rep.loftr_won += 1
-                        best = PairMatch(i, j, q0[linl], q1[linl], "loftr", len(q0), int(linl.sum()), best.primary_inliers)
-            rep.pairs.append(best)
+                        rep.pairs[k] = PairMatch(i, j, q0[linl], q1[linl], "loftr", len(q0), int(linl.sum()),
+                                                 best.primary_inliers)
     return rep
 
 

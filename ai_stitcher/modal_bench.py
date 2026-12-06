@@ -59,8 +59,9 @@ image = (
 )
 
 
-def _run(capture: str, engines: list[str], gpu: bool, out_w: int = 2560) -> list[dict]:
+def _run(capture: str, engines: list[str], gpu: bool, out_w: int = 2560, env: dict | None = None) -> list[dict]:
     import os
+    os.environ.update(env or {})  # before ai_stitcher is imported: its settings are read at import
     sys.path.insert(0, "/app")
     os.chdir("/app")
     t0 = time.perf_counter()
@@ -96,21 +97,23 @@ def _run(capture: str, engines: list[str], gpu: bool, out_w: int = 2560) -> list
 
 
 @app.function(image=image, cpu=CPU_CORES, memory=MEM_MB, timeout=3600)
-def bench_cpu(capture: str, engines: list[str], out_w: int = 2560) -> list[dict]:
-    return _run(capture, engines, gpu=False, out_w=out_w)
+def bench_cpu(capture: str, engines: list[str], out_w: int = 2560, env: dict | None = None) -> list[dict]:
+    return _run(capture, engines, gpu=False, out_w=out_w, env=env)
 
 
 @app.function(image=image, gpu="T4", cpu=CPU_CORES, memory=MEM_MB, timeout=3600)
-def bench_gpu(capture: str, engines: list[str], out_w: int = 2560) -> list[dict]:
-    return _run(capture, engines, gpu=True, out_w=out_w)
+def bench_gpu(capture: str, engines: list[str], out_w: int = 2560, env: dict | None = None) -> list[dict]:
+    return _run(capture, engines, gpu=True, out_w=out_w, env=env)
 
 
 @app.local_entrypoint()
 def main(captures: str = "", cpu_engines: str = "legacy,current,ai", gpu_engines: str = "current,ai",
-         out: str = "modal", out_w: int = 2560) -> None:
+         out: str = "modal", out_w: int = 2560, env: str = "") -> None:
     """e.g. quick re-check on T4 only:
         modal run ai_stitcher/modal_bench.py "--cpu-engines=," --out modal_polish
-    (Windows PowerShell 5.1 drops empty "" arguments, hence "=,")"""
+    (Windows PowerShell 5.1 drops empty "" arguments, hence "=,")
+    --env "BORING360_LOFTR_POLICY=weak,BORING360_X=1" sets engine env vars in the containers."""
+    env_d = dict(kv.split("=", 1) for kv in env.split(",") if "=" in kv)
     names = [c for c in captures.split(",") if c] or sorted(
         p.name for p in (HERE / "bench_data").iterdir() if (p / "inputs.json").exists())
     cpu_list = [e for e in cpu_engines.split(",") if e]
@@ -118,9 +121,9 @@ def main(captures: str = "", cpu_engines: str = "legacy,current,ai", gpu_engines
     calls = []
     for c in names:
         if cpu_list:
-            calls.append(bench_cpu.spawn(c, cpu_list, out_w))
+            calls.append(bench_cpu.spawn(c, cpu_list, out_w, env_d))
         if gpu_list:
-            calls.append(bench_gpu.spawn(c, gpu_list, out_w))
+            calls.append(bench_gpu.spawn(c, gpu_list, out_w, env_d))
     results = [r for call in calls for r in call.get()]
     out_root = HERE / "bench_results" / out
     for r in results:
