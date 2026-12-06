@@ -24,7 +24,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Line, Polygon } from 'react-native-svg';
 import { renderAndRelease } from '../utils/imageManip';
-import { IS_LAB } from '../config/variant';
+import { LAB_UI } from '../config/variant';
 import { CircularProgressRing } from './CircularProgressRing';
 import { LabTiltPrompt } from './LabTiltPrompt';
 import {
@@ -404,7 +404,7 @@ function GuidedCaptureScreenInner({
   // (judged from where the photos really landed), until nothing meaningful is left.
   const gapTarget = useMemo(
     () =>
-      IS_LAB && capturedSphereCount === SPHERE_TARGETS.length
+      LAB_UI && capturedSphereCount === SPHERE_TARGETS.length
         ? findNextGapTarget(frames, mosaicVfovDeg)
         : null,
     [capturedSphereCount, frames, mosaicVfovDeg]
@@ -709,13 +709,13 @@ function GuidedCaptureScreenInner({
           // shaking while the shutter was open (dim ceilings mean slow shutters), take it again.
           // Lab: every shot (ceiling, floor and side rows) is retaken if the gyro saw it move.
           const movedDuringShot =
-            IS_LAB &&
+            LAB_UI &&
             (shotPeakVelRef.current >
               (isPolar ? LAB_POLE_SHOT_MAX_DEG_PER_SEC : LAB_SIDE_SHOT_MAX_DEG_PER_SEC) ||
               shotPeakShakeRef.current > LINEAR_SHAKE_THRESHOLD_G * 1.5);
           // Lab: side shots (not ceiling/floor) are also retaken when they're out of focus.
           let outOfFocus = false;
-          if (IS_LAB && !isPolar) {
+          if (LAB_UI && !isPolar) {
             try {
               outOfFocus = (await labFocusScore(photo.uri)) < LAB_FOCUS_MIN_LAP_VAR;
             } catch {
@@ -1003,7 +1003,7 @@ function GuidedCaptureScreenInner({
           }
 
           const maxAngularSpeed = align?.isPoleTarget
-            ? IS_LAB
+            ? LAB_UI
               ? LAB_POLE_STABILITY_DEG_PER_SEC
               : TARGET_POLE_STABILITY_DEG_PER_SEC
             : TARGET_STABILITY_DEG_PER_SEC;
@@ -1216,14 +1216,14 @@ function GuidedCaptureScreenInner({
     !isAlignedOnTarget;
   // Lab: phone turned sideways while closing in on a (non-ceiling/floor) shot.
   const labTilted =
-    IS_LAB &&
+    LAB_UI &&
     !isSphereComplete &&
     alignmentState !== null &&
     !alignmentState.isPoleTarget &&
     !alignmentState.isLevelAligned &&
     (isPositionAligned || isApproachingTarget);
   // Lab: the orange dot is inside the box, so the loader takes its place.
-  const labShowLoader = IS_LAB && !labTilted && !isSphereComplete && (isAlignedOnTarget || isHoldingStable);
+  const labShowLoader = LAB_UI && !labTilted && !isSphereComplete && (isAlignedOnTarget || isHoldingStable);
 
   // Onion-skin overlap guide: while closing in on the next target, ghost the ~35% edge strip of
   // the previous shot on the side it overlaps, so horizons and furniture edges can be matched.
@@ -1257,18 +1257,18 @@ function GuidedCaptureScreenInner({
     // Lab: the arrow runs from the edge of the live box all the way to the orange dot.
     const labWin = labWindowSize(viewport.width, viewport.height);
     let angle = nearestUncaptured.edgeAngleRad;
-    let targetDist = IS_LAB ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 80 : 118;
+    let targetDist = LAB_UI ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 80 : 118;
     if (nearestUncaptured.isInFront) {
       const dx = nearestUncaptured.screenX - cx;
       const dy = nearestUncaptured.screenY - cy;
       const dist = Math.hypot(dx, dy);
       if (dist > 1) {
         angle = Math.atan2(dy, dx);
-        targetDist = IS_LAB ? dist - 20 : Math.min(Math.max(60, dist - 22), 124);
+        targetDist = LAB_UI ? dist - 20 : Math.min(Math.max(60, dist - 22), 124);
       }
     }
 
-    const startR = IS_LAB ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 6 : 44;
+    const startR = LAB_UI ? labWindowEdgeDist(labWin.w, labWin.h, angle) + 6 : 44;
     if (targetDist <= startR + 10) return null;
 
     const cos = Math.cos(angle);
@@ -1323,7 +1323,7 @@ function GuidedCaptureScreenInner({
   // Lab dark-reveal window (stable object so the mosaic picture is not re-keyed every render).
   const labReveal = useMemo(
     () =>
-      IS_LAB && viewport.width > 0
+      LAB_UI && viewport.width > 0
         ? {
             cx: viewport.width * 0.5,
             cy: viewport.height * 0.5,
@@ -1439,7 +1439,7 @@ function GuidedCaptureScreenInner({
       {/* 3D Spherical Target & Vector Guidance Overlay */}
       <View style={StyleSheet.absoluteFill} pointerEvents="none">
         {/* Level Horizon Reference Ticks */}
-        {!IS_LAB && Math.abs(pitchDeg) < 12 ? (
+        {!LAB_UI && Math.abs(pitchDeg) < 12 ? (
           <View style={styles.horizonLineWrap}>
             <View style={styles.horizonTick} />
             <View style={styles.horizonTick} />
@@ -1484,7 +1484,7 @@ function GuidedCaptureScreenInner({
 
         {/* Projected Spherical Anchor Dots */}
         {/* Lab: only the next target, as one plain orange dot (captured shots show in the mosaic) */}
-        {IS_LAB && nearestUncaptured?.isVisible && !isSphereComplete && !labShowLoader ? (
+        {LAB_UI && nearestUncaptured?.isVisible && !isSphereComplete && !labShowLoader ? (
           <View
             style={[
               styles.labTargetDot,
@@ -1497,7 +1497,7 @@ function GuidedCaptureScreenInner({
           />
         ) : null}
 
-        {!IS_LAB && projectedTargets.map((item) => {
+        {!LAB_UI && projectedTargets.map((item) => {
           if (!item.isVisible) return null;
           const isCaptured = capturedTargetIds.has(item.target.id);
           const isNearest = nearestUncaptured?.target.id === item.target.id;
@@ -1560,7 +1560,7 @@ function GuidedCaptureScreenInner({
         })}
 
         {/* Fixed Upright (0° Roll) Outer White Plumb Framing Reference at Center */}
-        {!IS_LAB && !isSphereComplete ? (
+        {!LAB_UI && !isSphereComplete ? (
           <View style={styles.plumbReferenceLayer}>
             <View style={styles.plumbReferenceFrame}>
               <View style={[styles.plumbCorner, styles.frameCornerTL]} />
@@ -1572,7 +1572,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* 3D-Projected Inner Target Card (0° for poles, live -rollDeg for rings) + Flanking Green Strips */}
-        {!IS_LAB && nearestUncaptured && nearestUncaptured.isInFront && !isSphereComplete ? (
+        {!LAB_UI && nearestUncaptured && nearestUncaptured.isInFront && !isSphereComplete ? (
           <View
             style={[
               styles.targetFrameBox,
@@ -1642,7 +1642,7 @@ function GuidedCaptureScreenInner({
         {/* Fixed Center High-Contrast Precision Reticle + HOLD Ring (tap to capture immediately when aligned) */}
         {/* Lab: a plain white box around the live view; when the dot is inside it, an orange
             loader fills while holding still (or, if the phone is tilted, a "hold straight" prompt) */}
-        {IS_LAB && labReveal ? (
+        {LAB_UI && labReveal ? (
           <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
             <View
               onTouchEnd={handleReticlePress}
@@ -1670,13 +1670,13 @@ function GuidedCaptureScreenInner({
             </View>
           </View>
         ) : null}
-        {IS_LAB && labTilted ? (
+        {LAB_UI && labTilted ? (
           <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="none">
             <LabTiltPrompt rollDeg={rollDeg} />
           </View>
         ) : null}
 
-        {!IS_LAB ? (
+        {!LAB_UI ? (
         <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="box-none">
           <View
             onTouchEnd={handleReticlePress}
@@ -1730,7 +1730,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Lab: one short plain-language instruction under the circle */}
-        {IS_LAB && labReveal ? (
+        {LAB_UI && labReveal ? (
           <View style={[styles.labHintWrap, { top: labReveal.cy + labReveal.h / 2 + 22 }]} pointerEvents="none">
             <Text style={styles.labHintText}>
               {motionSensorAvailable === false
@@ -1751,7 +1751,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Floating Steadiness / Refocus / Inside-Box Banner */}
-        {!IS_LAB && steadyBanner && !isSphereComplete ? (
+        {!LAB_UI && steadyBanner && !isSphereComplete ? (
           <View style={styles.steadyBannerWrap}>
             <View
               style={[
@@ -1795,7 +1795,7 @@ function GuidedCaptureScreenInner({
 
         {/* Center-pivot stability hint: doubled lights / broken edges come from the lens moving
             between shots (parallax), so coach rotating the phone around its camera, not the body. */}
-        {!IS_LAB && !isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
+        {!LAB_UI && !isPolarTarget && !isSphereComplete && !steadyBanner && frames.length < 3 ? (
           <View style={styles.pivotHintWrap} pointerEvents="none">
             <View style={styles.pivotHintPill}>
               <Ionicons name="sync-outline" size={13} color={colors.accent} />
@@ -1805,7 +1805,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Polar Capture Guidance: overhead/floor shots need a different stance than ring shots */}
-        {!IS_LAB && isPolarTarget && !isSphereComplete ? (
+        {!LAB_UI && isPolarTarget && !isSphereComplete ? (
           <View style={styles.polarTipWrap} pointerEvents="none">
             <View style={styles.polarTipPill}>
               <Text style={styles.polarTipText}>Extend arm & step back slightly from center</Text>
@@ -1814,7 +1814,7 @@ function GuidedCaptureScreenInner({
         ) : null}
 
         {/* Live Yaw / Pitch Delta Guidance Pill */}
-        {!IS_LAB && guidanceDelta && !isSphereComplete ? (
+        {!LAB_UI && guidanceDelta && !isSphereComplete ? (
           <View style={styles.guidanceWrap}>
             <View
               style={[
@@ -1849,7 +1849,7 @@ function GuidedCaptureScreenInner({
           <Text style={[styles.coverageText, isReadyOptimal && styles.coverageTextReady]}>
             {capturedSphereCount} / {SPHERE_TARGETS.length}
           </Text>
-          {!IS_LAB ? (
+          {!LAB_UI ? (
             <>
               <View style={styles.pillDivider} />
               <Text style={[styles.coveragePct, isReadyOptimal && styles.coverageTextReady]}>
@@ -1917,7 +1917,7 @@ function GuidedCaptureScreenInner({
           </View>
         ) : null}
 
-        {!IS_LAB ? (
+        {!LAB_UI ? (
         <View style={styles.dotMatrixWrapClean} pointerEvents="none">
           {SPHERE_ROW_GROUPS.map((group) => (
             <View key={group.row} style={styles.dotMatrixRow}>
@@ -1952,7 +1952,7 @@ function GuidedCaptureScreenInner({
           >
             <Ionicons name="sparkles-outline" size={16} color={colors.accentInk} />
             <Text style={styles.createPanoBtnText}>
-              {IS_LAB ? 'Create 360°' : `Create 360° Panorama (${frames.length}/${SPHERE_TARGETS.length})`}
+              {LAB_UI ? 'Create 360°' : `Create 360° Panorama (${frames.length}/${SPHERE_TARGETS.length})`}
             </Text>
           </Pressable>
         ) : null}
@@ -2001,16 +2001,16 @@ function GuidedCaptureScreenInner({
             >
               <Ionicons name="compass-outline" size={19} color={colors.textPrimary} />
               <View style={styles.captureMenuTextCol}>
-                <Text style={styles.captureMenuItemTitle}>{IS_LAB ? 'How to scan' : 'Pro Capture Tips'}</Text>
+                <Text style={styles.captureMenuItemTitle}>{LAB_UI ? 'How to scan' : 'Pro Capture Tips'}</Text>
                 <Text style={styles.captureMenuItemSub}>
-                  {IS_LAB ? '4 quick tips' : '4-step posture & alignment guide'}
+                  {LAB_UI ? '4 quick tips' : '4-step posture & alignment guide'}
                 </Text>
               </View>
             </Pressable>
 
-            {!IS_LAB ? <View style={styles.captureMenuDivider} /> : null}
+            {!LAB_UI ? <View style={styles.captureMenuDivider} /> : null}
 
-            {!IS_LAB ? (
+            {!LAB_UI ? (
             <Pressable
               onPress={() => setOnionSkinEnabled((v) => !v)}
               style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}
@@ -2030,7 +2030,7 @@ function GuidedCaptureScreenInner({
             </Pressable>
             ) : null}
 
-            {!IS_LAB ? (
+            {!LAB_UI ? (
             <Pressable
               onPress={() => setMosaicEnabled((v) => !v)}
               style={({ pressed }) => [styles.captureMenuItem, pressed && styles.captureMenuItemPressed]}

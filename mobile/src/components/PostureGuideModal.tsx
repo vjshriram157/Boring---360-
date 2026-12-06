@@ -14,7 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 import { accentAlpha, colors, monoFont, radii, spacing } from '../theme';
-import { IS_LAB } from '../config/variant';
+import { LAB_UI } from '../config/variant';
 import { SimpleScanGuide } from './SimpleScanGuide';
 
 interface PostureGuideModalProps {
@@ -155,8 +155,8 @@ function SlideIllustration({ index }: { index: number }) {
 }
 
 export function PostureGuideModal(props: PostureGuideModalProps) {
-  // IS_LAB is a build-time constant, so this never switches between renders.
-  return IS_LAB ? <SimpleScanGuide {...props} /> : <NodalPostureGuideModal {...props} />;
+  // LAB_UI is a build-time constant, so this never switches between renders.
+  return LAB_UI ? <SimpleScanGuide {...props} /> : <NodalPostureGuideModal {...props} />;
 }
 
 function NodalPostureGuideModal({ visible, onDismiss }: PostureGuideModalProps) {

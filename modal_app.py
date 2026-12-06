@@ -104,10 +104,12 @@ image = (
             "BORING360_GPU_CPU_CORES": str(GPU_CPU_CORES),
             "BORING360_GPU_MEM_GIB": str(GPU_MEMORY_MB / 1024),
             "AI_ENHANCE_TIMEOUT_SEC": "120",
-            # 4K jobs use the in-house engine (native 4096x2048, no RealESRGAN); 2.5K stays on
-            # Hugin. Re-enabled 2026-12-03 after job 56b8b0ff4994 (4.3% black holes): focal scale
-            # is now bounded and any sphere under 99.5% coverage (or any other ai_stitcher
-            # failure) falls back to Hugin inside _run_stitch_job.
+            # 4K jobs use the in-house engine (native 4096x2048, no RealESRGAN). Re-enabled
+            # 2026-12-03 after job 56b8b0ff4994 (4.3% black holes): focal scale is now bounded and
+            # any sphere under 99.5% coverage (or any other ai_stitcher failure) falls back to
+            # Hugin inside _run_stitch_job. Since 2026-12-06 (Lab promoted to the main app) 2.5K
+            # also runs on it, as on staging: Hugin's 2.5K ghosted sofas/glass/tiles.
+            "BORING360_STITCH_ENGINE": "ai",
             "BORING360_STITCH_ENGINE_4K": "ai",
             # keep the last 20 captures' frames + poses (job 497f693dddf2 fell back to Hugin and
             # could not be re-run); the public /replay route stays off in production

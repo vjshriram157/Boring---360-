@@ -1,5 +1,5 @@
 import { Platform } from 'react-native';
-import { IS_LAB } from './config/variant';
+import { LAB_UI } from './config/variant';
 
 // Main app palette, derived from the Boring360 "b" mark: deep forest-green canvas,
 // bright lime/chartreuse accent (sampled from assets/new-logo-source.jpg).
@@ -65,10 +65,10 @@ const labColors: typeof brandColors = {
   overlay: 'rgba(0, 0, 0, 0.92)',
 };
 
-export const colors = IS_LAB ? labColors : brandColors;
+export const colors = LAB_UI ? labColors : brandColors;
 
 /** RGB of the accent, for translucent accent fills: `accentAlpha(0.14)`. */
-const ACCENT_RGB = IS_LAB ? '255, 255, 255' : '160, 234, 61';
+const ACCENT_RGB = LAB_UI ? '255, 255, 255' : '160, 234, 61';
 export function accentAlpha(alpha: number): string {
   return `rgba(${ACCENT_RGB}, ${alpha})`;
 }

@@ -10,16 +10,17 @@
 const IS_LAB = process.env.APP_VARIANT === 'lab';
 
 module.exports = ({ config }) => {
+  // Black/white theme (the Lab look, used by every build since 2026-12-06; see
+  // src/config/variant.ts LAB_UI): pure black splash / window background. The stock splash logo
+  // has a see-through "B" (it relied on the green background), so this uses a copy with the B
+  // filled in brand dark green, otherwise it would show as a black B on black.
+  const plugins = (config.plugins || []).map((p) =>
+    Array.isArray(p) && p[0] === 'expo-splash-screen'
+      ? [p[0], { ...p[1], image: './assets/lab-splash-icon.png', backgroundColor: '#000000' }]
+      : p
+  );
   if (IS_LAB) {
     const { googleServicesFile: _omit, ...android } = config.android;
-    // Lab theme: pure black splash / window background. The stock splash logo has a see-through
-    // "B" (it relied on the green background), so the Lab uses a copy with the B filled in brand
-    // dark green, otherwise it would show as a black B on black.
-    const plugins = (config.plugins || []).map((p) =>
-      Array.isArray(p) && p[0] === 'expo-splash-screen'
-        ? [p[0], { ...p[1], image: './assets/lab-splash-icon.png', backgroundColor: '#000000' }]
-        : p
-    );
     return {
       ...config,
       name: 'Boring360 Lab',
@@ -36,6 +37,8 @@ module.exports = ({ config }) => {
   }
   return {
     ...config,
+    backgroundColor: '#000000',
+    plugins,
     android: {
       ...config.android,
       googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? config.android.googleServicesFile,
