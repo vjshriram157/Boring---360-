@@ -29,6 +29,18 @@ GPU_MEMORY_MB = 8192
 GPU_SCALEDOWN_SEC = 15
 STITCH_SCALEDOWN_SEC = 2
 
+# Spend guards (same as staging). Container caps bound the burn rate: even if flooded, at most 5
+# stitch workers (4 CPU / 8 GiB), 2 T4 workers and 2 web containers run at once: $1.27 + $1.40 +
+# $0.25 = about $2.9/hour at Modal's Dec 2026 rates. Jobs beyond the cap wait in Modal's queue.
+# Timeouts bound one job: the slowest production job on record took 282 s (4K, Hugin) and the
+# longest GPU call 64 s. A failed stitch is caught in app._run_stitch_job and never retried;
+# Modal's single retry only covers a crashed or timed-out container.
+STITCH_MAX_CONTAINERS = 5
+GPU_MAX_CONTAINERS = 2
+WEB_MAX_CONTAINERS = 2
+STITCH_TIMEOUT_SEC = 480
+GPU_TIMEOUT_SEC = 180
+
 app = modal.App(APP_NAME)
 
 outputs_volume = modal.Volume.from_name("boring360-outputs", create_if_missing=True)
@@ -129,7 +141,8 @@ def _use_shared_storage_env() -> None:
     cpu=GPU_CPU_CORES,
     memory=GPU_MEMORY_MB,
     scaledown_window=GPU_SCALEDOWN_SEC,
-    timeout=300,
+    timeout=GPU_TIMEOUT_SEC,
+    max_containers=GPU_MAX_CONTAINERS,
     enable_memory_snapshot=True,
 )
 class GpuWorker:
@@ -201,7 +214,8 @@ class GpuWorker:
     image=image,
     cpu=STITCH_CPU_CORES,
     memory=STITCH_MEMORY_MB,
-    timeout=900,
+    timeout=STITCH_TIMEOUT_SEC,
+    max_containers=STITCH_MAX_CONTAINERS,
     scaledown_window=STITCH_SCALEDOWN_SEC,
     retries=modal.Retries(max_retries=1, initial_delay=2.0),
     volumes={MODAL_STORAGE_ROOT: outputs_volume},
@@ -243,6 +257,7 @@ class StitchWorker:
     memory=4096,
     scaledown_window=120,
     timeout=900,
+    max_containers=WEB_MAX_CONTAINERS,
     volumes={MODAL_STORAGE_ROOT: outputs_volume},
 )
 @modal.concurrent(max_inputs=32)
