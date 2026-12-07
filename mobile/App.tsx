@@ -19,6 +19,7 @@ import { SplashOverlay } from './src/components/SplashOverlay';
 import { StitchingScreen } from './src/components/StitchingScreen';
 import { StudioServerModal } from './src/components/StudioServerModal';
 import { getFirebaseAuthInstance } from './src/config/firebase';
+import { REQUIRE_SIGN_IN_TO_SCAN } from './src/config/variant';
 import {
   DEFAULT_SERVER_URL,
   fetchStitchStatusOnce,
@@ -667,7 +668,7 @@ function StudioRoot() {
 
   /** Scans need a signed-in account (the server rejects guest uploads). True when the user may scan. */
   const ensureSignedInForScan = useCallback((): boolean => {
-    if (user?.mode !== 'guest') return true;
+    if (!REQUIRE_SIGN_IN_TO_SCAN || user?.mode !== 'guest') return true;
     Alert.alert('Sign in to scan', 'Create a free account or sign in to make 360° scans.', [
       { text: 'Not now', style: 'cancel' },
       { text: 'Sign in', onPress: () => void handleSignOut() },
