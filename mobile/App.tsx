@@ -50,6 +50,7 @@ import {
 import {
   deleteFromGallery,
   loadGallery,
+  retryPendingGallerySaves,
   savePanoramaToGallery,
   savedItemToViewerItem,
 } from './src/services/collectionStorage';
@@ -153,7 +154,22 @@ function StudioRoot() {
         if (active) setSavedPanoramas(items);
       })
       .catch(() => {});
+    // Finish any scan whose gallery download did not complete last time (stall, app killed).
+    const finishPendingSaves = () => {
+      retryPendingGallerySaves()
+        .then((saved) => {
+          if (!active || saved.length === 0) return;
+          const ids = new Set(saved.map((s) => s.id));
+          setSavedPanoramas((prev) => [...saved, ...prev.filter((e) => !ids.has(e.id))]);
+        })
+        .catch(() => {});
+    };
+    finishPendingSaves();
+    const pendingSub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') finishPendingSaves();
+    });
     return () => {
+      pendingSub.remove();
       active = false;
     };
   }, []);
@@ -314,11 +330,11 @@ function StudioRoot() {
           setSavedPanoramas((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
         })
         .catch((err) => {
+          const message = err instanceof Error ? err.message : '';
+          if (message === 'This panorama is still being saved.') return;
           Alert.alert(
-            'Not Saved to Gallery',
-            `The panorama opened, but couldn't be saved on this device: ${
-              err instanceof Error ? err.message : 'unknown error'
-            }`
+            'Saving to Gallery Later',
+            "Your 360° is safe on the server, but the connection is slow. It will be saved to your gallery automatically the next time you open the app."
           );
         });
     },
@@ -400,7 +416,13 @@ function StudioRoot() {
           setIsBackgroundedStitch(false);
           await clearActiveStitchJob();
           if (message !== 'Stitching request cancelled.') {
-            setStitchError(message);
+            // The server keeps finished scans for 7 days and rebuilds them from the saved file, so
+            // a 404 here means the scan is really gone: say so plainly instead of the raw HTTP text.
+            setStitchError(
+              /\(404\)/.test(message)
+                ? 'That earlier scan is no longer available on the server. Please capture it again.'
+                : message
+            );
           }
         });
     },

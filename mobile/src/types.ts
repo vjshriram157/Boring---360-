@@ -67,10 +67,16 @@ export interface StitchResponse {
   ai_quality?: AiQualityPreset | string;
   ai_duration_ms?: number;
   fallback_reason?: string;
+  /** Small (<= 2048 px wide) viewing copy for the 360 viewer; absent for older jobs / small outputs. */
+  preview_url?: string;
+  preview_width?: number;
+  preview_height?: number;
 }
 
 export interface PanoramaHistoryItem extends StitchResponse {
   fullImageUrl: string;
+  /** Absolute URL of the server's small viewing copy, when the server made one. */
+  previewImageUrl?: string;
   createdAt: number;
   frameCount: number;
   elapsedSeconds: number;

@@ -70,8 +70,11 @@ if os.environ.get("BORING360_LAZY_AI") != "1":
 
 STITCH_JOBS: dict[str, dict[str, Any]] = {}
 STITCH_JOBS_LOCK = threading.Lock()
-STITCH_JOB_TTL_SEC = 3600
-STITCH_RETRIEVED_GRACE_SEC = 900
+# Finished (completed/failed) job records are kept this long, so an app that was closed, killed or
+# reinstalled can still pick up its scan days later. Was 1 h (15 min after the first poll) until
+# 2026-12-07, when a reinstall 20 min after a scan showed "Stitch job not found or expired".
+STITCH_JOB_TTL_SEC = float(os.environ.get("BORING360_JOB_TTL_SEC", str(7 * 24 * 3600)))
+STITCH_RETRIEVED_GRACE_SEC = STITCH_JOB_TTL_SEC
 STITCH_JOB_STALE_SEC = float(os.environ.get("BORING360_JOB_STALE_SEC", "960"))
 # A queued job has no worker yet, so it sends no progress: it may wait this long in line (counted
 # from created_at) before it is reported as failed. Must stay below the app's 45-minute poll limit.
@@ -4009,6 +4012,41 @@ def health():
     )
 
 
+VIEWER_PREVIEW_MAX_WIDTH = 2048
+VIEWER_PREVIEW_JPEG_QUALITY = 88
+
+
+def write_viewer_preview(output_path: Path, job_id: str) -> dict[str, Any]:
+    """Write `view_<job_id>.jpg` (<= 2048 px wide) next to the output; return its result fields."""
+    bgr = cv2.imread(str(output_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        return {}
+    h, w = bgr.shape[:2]
+    if w <= VIEWER_PREVIEW_MAX_WIDTH:
+        return {}  # already viewer-sized: the app shows the original
+    new_w = VIEWER_PREVIEW_MAX_WIDTH
+    new_h = max(1, round(h * new_w / w))
+    small = cv2.resize(bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    preview_name = f"view_{job_id}.jpg"
+    preview_path = output_path.parent / preview_name
+    tmp_path = output_path.parent / f"view_{job_id}.tmp.jpg"
+    ok = cv2.imwrite(
+        str(tmp_path),
+        small,
+        [int(cv2.IMWRITE_JPEG_QUALITY), VIEWER_PREVIEW_JPEG_QUALITY, int(cv2.IMWRITE_JPEG_OPTIMIZE), 1],
+    )
+    if not ok:
+        tmp_path.unlink(missing_ok=True)
+        return {}
+    os.replace(tmp_path, preview_path)
+    return {
+        "preview_url": f"/outputs/{preview_name}",
+        "preview_width": new_w,
+        "preview_height": new_h,
+        "preview_bytes": int(preview_path.stat().st_size),
+    }
+
+
 @app.route("/outputs/<path:filename>", methods=["GET"])
 def serve_output(filename: str):
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -4266,6 +4304,16 @@ def _run_stitch_job(
                 logger.warning("Job %s GPano XMP injection failed (%s).", job_id, exc)
                 pipeline_stats["gpano_xmp"] = {"error": str(exc)}
 
+        # Small viewing copy (<= 2048 px wide) for the app's 360 viewer, which never shows more than
+        # 2048 px anyway: ~4x less to download than the 2.5K/4K original, so the viewer opens fast on
+        # slow mobile data. The original stays the file for Save / Share. Added 2026-12-07.
+        preview_info: dict[str, Any] = {}
+        with timer.stage("viewer_preview"):
+            try:
+                preview_info = write_viewer_preview(output_path, job_id)
+            except Exception as exc:
+                logger.warning("Job %s viewer preview failed (%s).", job_id, exc)
+
         _update_stitch_job(
             job_id,
             status="enhancing",
@@ -4301,6 +4349,7 @@ def _run_stitch_job(
             **ai_meta,
             "pipeline_version": "v2-lightglue-multiband",
             "pipeline": pipeline_stats,
+            **preview_info,
         }
         if hugin_error:
             result_payload["fallback_reason"] = hugin_error
@@ -4930,6 +4979,74 @@ def _queue_info(job: dict[str, Any], now: float) -> dict[str, Any] | None:
     return {"queue_position": ahead + 1, "queue_eta_sec": int(eta_sec), "queue_eta_min": eta_min}
 
 
+def _recover_job_from_output(job_id: str) -> dict[str, Any] | None:
+    """
+    Rebuild a "completed" record for a job whose record is gone but whose panorama file is still
+    on disk (outputs are never deleted), so the app can still open and save the scan.
+    """
+    if not _JOB_ID_RE.fullmatch(job_id or ""):
+        return None
+    filename = f"pano_{job_id}.jpg"
+    output_path = OUTPUT_ROOT / filename
+    if not output_path.is_file():
+        _reload_modal_storage()
+    if not output_path.is_file():
+        return None
+    try:
+        with Image.open(output_path) as img:
+            width, height = img.size
+    except Exception:
+        return None
+    is_full_360 = abs(width - 2 * height) <= 2
+    result: dict[str, Any] = {
+        "job_id": job_id,
+        "engine": "unknown",
+        "output_url": f"/outputs/{filename}",
+        "filename": filename,
+        "width": width,
+        "height": height,
+        "haov": 360.0 if is_full_360 else None,
+        "vaov": 180.0 if is_full_360 else None,
+        "is_full_360": is_full_360,
+        "output_bytes": int(output_path.stat().st_size),
+        "recovered": True,
+    }
+    preview_path = OUTPUT_ROOT / f"view_{job_id}.jpg"
+    if not preview_path.is_file() and width > VIEWER_PREVIEW_MAX_WIDTH:
+        try:  # scans made before viewing copies existed: make one now (~0.3 s)
+            write_viewer_preview(output_path, job_id)
+            _commit_modal_storage()
+        except Exception as exc:
+            logger.warning("Job %s recovery preview failed (%s).", job_id, exc)
+    if preview_path.is_file():
+        try:
+            with Image.open(preview_path) as img:
+                pw, ph = img.size
+            result.update(
+                preview_url=f"/outputs/view_{job_id}.jpg",
+                preview_width=pw,
+                preview_height=ph,
+                preview_bytes=int(preview_path.stat().st_size),
+            )
+        except Exception:
+            pass
+    now = time.time()
+    record = {
+        **{k: v for k, v in result.items() if k != "job_id"},
+        "job_id": job_id,
+        "status": "completed",
+        "progress": 100,
+        "stage_label": "Ready",
+        "result": result,
+        "created_at": output_path.stat().st_mtime,
+        "updated_at": now,
+        "expires_at": now + STITCH_JOB_TTL_SEC,
+    }
+    _create_stitch_job(job_id, record)
+    logger.info("Recovered job %s from its output file (%dx%d).", job_id, width, height)
+    return record
+
+
 @app.route("/status/<job_id>", methods=["GET"])
 @app.route("/stitch/status/<job_id>", methods=["GET"])
 def stitch_status(job_id: str):
@@ -4947,6 +5064,8 @@ def stitch_status(job_id: str):
                     pass
             job = None
 
+    if job is None:
+        job = _recover_job_from_output(job_id)
     if job is None:
         return jsonify({"error": "Stitch job not found or expired.", "job_id": job_id}), 404
 

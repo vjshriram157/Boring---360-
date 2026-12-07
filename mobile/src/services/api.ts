@@ -493,6 +493,7 @@ export function resolveStitchResponseToHistoryItem(
   return {
     ...result,
     fullImageUrl: resolveOutputUrl(result.output_url, serverUrl),
+    previewImageUrl: result.preview_url ? resolveOutputUrl(result.preview_url, serverUrl) : undefined,
     createdAt: Date.now(),
     frameCount,
     elapsedSeconds,

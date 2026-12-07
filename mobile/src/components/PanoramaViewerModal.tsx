@@ -35,7 +35,10 @@ interface PanoramaViewerModalProps {
 
 /** In-page texture-load timeout; React Native keeps its own watchdog a little longer than this. */
 const VIEWER_LOAD_TIMEOUT_MS = 25000;
+/** Starts only once the image is on the device: download time never counts against it. */
 const NATIVE_WATCHDOG_MS = VIEWER_LOAD_TIMEOUT_MS + 5000;
+/** Separate, generous limit for fetching the image on slow mobile data (prod is in us-east). */
+const DOWNLOAD_TIMEOUT_MS = 120000;
 
 function wrapAngleRad(diff: number): number {
   let a = diff;
@@ -174,6 +177,29 @@ export function PanoramaViewerModal({
     return ensureLocalJpeg();
   }, [galleryFileUri, ensureLocalJpeg]);
 
+  /**
+   * What the viewer shows: an on-device copy if there is one, else the server's small viewing copy
+   * (<= 2048 px, ~4x smaller than a 4K original), else the full original. The gallery keeps
+   * downloading the original in the background for Save / Share.
+   */
+  const viewerSource = useCallback(async (): Promise<{ uri: string; width: number | null | undefined }> => {
+    const onDevice = item?.fullImageUrl.startsWith('file://') || galleryFileUri?.startsWith('file://');
+    if (!onDevice && item?.previewImageUrl) {
+      const previewWidth = item.preview_width ?? 2048;
+      const cached = localCacheRef.current.get(item.previewImageUrl);
+      if (cached && new File(cached).exists) return { uri: cached, width: previewWidth };
+      try {
+        const target = new File(Paths.cache, `view_${item.job_id}.jpg`);
+        const downloaded = await downloadPanoramaWithRetry(item.previewImageUrl, target, 2);
+        localCacheRef.current.set(item.previewImageUrl, downloaded.uri);
+        return { uri: downloaded.uri, width: previewWidth };
+      } catch {
+        // fall back to the full-resolution original
+      }
+    }
+    return { uri: await localFileUri(), width: item?.width };
+  }, [item, galleryFileUri, localFileUri]);
+
   // Resolve what the WebGL viewer renders: a display-safe (<= 2048 px wide) copy of the panorama.
   // The original 2.5K/4K file is left untouched and is what Download / Share use.
   useEffect(() => {
@@ -197,9 +223,29 @@ export function PanoramaViewerModal({
 
     (async () => {
       let sourceUri: string;
+      let sourceWidth: number | null | undefined;
       try {
-        sourceUri = await localFileUri();
+        let downloadTimer: ReturnType<typeof setTimeout> | null = null;
+        const timeout = new Promise<never>((_, reject) => {
+          downloadTimer = setTimeout(
+            () => reject(new Error('Downloading this 360° is taking too long. Check your connection and tap Retry.')),
+            DOWNLOAD_TIMEOUT_MS
+          );
+        });
+        try {
+          const source = await Promise.race([viewerSource(), timeout]);
+          sourceUri = source.uri;
+          sourceWidth = source.width;
+        } finally {
+          if (downloadTimer) clearTimeout(downloadTimer);
+        }
       } catch (err) {
+        if (!active) return;
+        if (err instanceof Error && err.message.startsWith('Downloading this 360°')) {
+          setViewerLoading(false);
+          setViewerError(err.message);
+          return;
+        }
         if (!active) return;
         if (item.fullImageUrl.startsWith('file://')) {
           setViewerLoading(false);
@@ -215,7 +261,7 @@ export function PanoramaViewerModal({
 
       let displayUri = sourceUri;
       try {
-        displayUri = await getViewerPreviewUri(sourceUri, item.job_id, item.width);
+        displayUri = await getViewerPreviewUri(sourceUri, item.job_id, sourceWidth);
       } catch (err) {
         // Keep the original; the page downsamples to a power-of-two texture itself.
         if (__DEV__) console.warn('[PanoramaViewer] preview copy failed, using original', err);
@@ -234,7 +280,7 @@ export function PanoramaViewerModal({
       active = false;
     };
     // reloadNonce re-runs this on Retry.
-  }, [visible, item, localFileUri, reloadNonce]);
+  }, [visible, item, viewerSource, reloadNonce]);
 
   useEffect(() => {
     return () => stopNativeGyro();
@@ -254,14 +300,16 @@ export function PanoramaViewerModal({
 
   // Native watchdog: if the page never reports back (e.g. the WebView bridge or JS stalled), show
   // the error/retry overlay instead of an endless spinner over a black sphere.
+  // Armed only once the image is on the device (resolvedImageUrl set), so a slow download is
+  // never mistaken for a stalled viewer; the download has its own DOWNLOAD_TIMEOUT_MS.
   useEffect(() => {
-    if (!visible || !viewerLoading || viewerError) return;
+    if (!visible || !viewerLoading || viewerError || !resolvedImageUrl) return;
     const timer = setTimeout(() => {
       setViewerLoading(false);
       setViewerError('The 360° viewer did not finish loading this panorama.');
     }, NATIVE_WATCHDOG_MS);
     return () => clearTimeout(timer);
-  }, [visible, viewerLoading, viewerError, reloadNonce]);
+  }, [visible, viewerLoading, viewerError, resolvedImageUrl, reloadNonce]);
 
   const handleRetry = () => {
     setViewerError(null);
@@ -419,7 +467,9 @@ export function PanoramaViewerModal({
         {viewerLoading ? (
           <View style={styles.centerOverlay} pointerEvents="none">
             <ActivityIndicator size="large" color={colors.accent} />
-            <Text style={styles.loadingText}>Loading 360° Panorama…</Text>
+            <Text style={styles.loadingText}>
+              {resolvedImageUrl ? 'Loading 360° Panorama…' : 'Downloading your 360°…'}
+            </Text>
           </View>
         ) : null}
 

@@ -37,19 +37,75 @@ export function qualityLabelForWidth(width: number | null | undefined): string {
  * Download a finished panorama, retrying while the server answers 503 (it does that for a moment
  * after completion if the stored file is still the pre-final version on its replica).
  */
-export async function downloadPanoramaWithRetry(url: string, dest: File, attempts = 4): Promise<File> {
+export async function downloadPanoramaWithRetry(
+  url: string,
+  dest: File,
+  attempts = 4,
+  attemptTimeoutMs = DOWNLOAD_ATTEMPT_TIMEOUT_MS
+): Promise<File> {
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
-      return await File.downloadFileAsync(url, dest, { idempotent: true });
+      // A stalled connection never errors on its own: give each attempt a time limit.
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Panorama download timed out.')), attemptTimeoutMs);
+      });
+      return await Promise.race([File.downloadFileAsync(url, dest, { idempotent: true }), timeout]);
     } catch (error) {
       lastError = error;
       if (attempt < attempts - 1) {
         await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
       }
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
   throw lastError instanceof Error ? lastError : new Error('Panorama download failed.');
+}
+
+/** Per-attempt limit for one panorama download (a 4K JPEG is ~2.3 MB; prod is in us-east). */
+const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 180000;
+
+/**
+ * Finished scans whose full JPEG is not on the device yet. An entry is added before the gallery
+ * download starts and removed only once the file is fully saved, so a stalled download, a killed
+ * app or a reinstall never loses a scan: retryPendingGallerySaves() finishes it on the next open.
+ */
+const PENDING_SAVES_KEY = '@boring360/pending_gallery_saves_v1';
+const savesInFlight = new Set<string>();
+
+async function loadPendingSaves(): Promise<PanoramaHistoryItem[]> {
+  try {
+    const raw = await AsyncStorage.getItem(PENDING_SAVES_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed)
+      ? (parsed as PanoramaHistoryItem[]).filter((p) => p && typeof p.job_id === 'string' && typeof p.fullImageUrl === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function setPendingSave(item: PanoramaHistoryItem, pending: boolean): Promise<void> {
+  const current = await loadPendingSaves();
+  const next = current.filter((p) => p.job_id !== item.job_id);
+  if (pending) next.push(item);
+  await AsyncStorage.setItem(PENDING_SAVES_KEY, JSON.stringify(next.slice(-20))).catch(() => {});
+}
+
+/** Finish gallery saves that did not complete earlier; returns the entries saved now. */
+export async function retryPendingGallerySaves(): Promise<SavedPanoramaItem[]> {
+  if (IS_WEB) return [];
+  const saved: SavedPanoramaItem[] = [];
+  for (const item of await loadPendingSaves()) {
+    try {
+      saved.push(await savePanoramaToGallery(item));
+    } catch {
+      // still pending: tried again on the next app open
+    }
+  }
+  return saved;
 }
 
 function fileExists(uri: string): boolean {
@@ -170,21 +226,34 @@ export async function savePanoramaToGallery(
 ): Promise<SavedPanoramaItem> {
   const existing = await loadGallery();
   const match = existing.find((entry) => entry.jobId === item.job_id || entry.id === item.job_id);
-  if (match) return match;
+  if (match) {
+    await setPendingSave(item, false);
+    return match;
+  }
+  if (savesInFlight.has(item.job_id)) {
+    throw new Error('This panorama is still being saved.');
+  }
 
   let fileUri = item.fullImageUrl;
   let thumbnailUri = item.fullImageUrl;
   if (!IS_WEB) {
-    const dir = ensurePanoramasDirectory();
-    const dest = new File(dir, `${item.job_id}.jpg`);
-    if (dest.exists) dest.delete();
-    if (sourceLocalUri) {
-      await new File(sourceLocalUri).copy(dest);
-    } else {
-      await downloadPanoramaWithRetry(item.fullImageUrl, dest);
+    savesInFlight.add(item.job_id);
+    try {
+      const remote = !item.fullImageUrl.startsWith('file://') && !sourceLocalUri;
+      if (remote) await setPendingSave(item, true);
+      const dir = ensurePanoramasDirectory();
+      const dest = new File(dir, `${item.job_id}.jpg`);
+      if (dest.exists) dest.delete();
+      if (sourceLocalUri) {
+        await new File(sourceLocalUri).copy(dest);
+      } else {
+        await downloadPanoramaWithRetry(item.fullImageUrl, dest);
+      }
+      fileUri = dest.uri;
+      thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);
+    } finally {
+      savesInFlight.delete(item.job_id);
     }
-    fileUri = dest.uri;
-    thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);
   }
 
   const saved: SavedPanoramaItem = {
@@ -208,6 +277,7 @@ export async function savePanoramaToGallery(
   };
   const latest = await loadGallery();
   await writeGallery([saved, ...latest.filter((e) => e.id !== saved.id)]);
+  await setPendingSave(item, false);
   return saved;
 }
 
