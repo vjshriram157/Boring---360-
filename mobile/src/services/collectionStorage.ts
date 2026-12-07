@@ -73,7 +73,8 @@ const DOWNLOAD_ATTEMPT_TIMEOUT_MS = 180000;
  * app or a reinstall never loses a scan: retryPendingGallerySaves() finishes it on the next open.
  */
 const PENDING_SAVES_KEY = '@boring360/pending_gallery_saves_v1';
-const savesInFlight = new Set<string>();
+const savesInFlight = new Map<string, Promise<SavedPanoramaItem>>();
+const viewerCopiesInFlight = new Map<string, Promise<string | null>>();
 
 async function loadPendingSaves(): Promise<PanoramaHistoryItem[]> {
   try {
@@ -220,7 +221,46 @@ async function makeThumbnail(sourceUri: string, dir: Directory, jobId: string): 
  * as `documentDirectory/panoramas/<job_id>.jpg` (so its GPano XMP survives), plus a small
  * thumbnail. Returns the existing entry if this job is already saved.
  */
-export async function savePanoramaToGallery(
+export function savePanoramaToGallery(
+  item: PanoramaHistoryItem,
+  sourceLocalUri?: string
+): Promise<SavedPanoramaItem> {
+  // One save per scan at a time: a second caller (e.g. the pending-save retry when the app comes
+  // back to the foreground) shares the running save instead of downloading the 4K file again.
+  // Registered synchronously, so two calls in the same tick cannot both start a download.
+  const running = savesInFlight.get(item.job_id);
+  if (running) return running;
+  const save = savePanoramaToGalleryOnce(item, sourceLocalUri).finally(() => {
+    savesInFlight.delete(item.job_id);
+  });
+  savesInFlight.set(item.job_id, save);
+  return save;
+}
+
+/**
+ * The 360 viewer's small copy (<= 2048 px) of a finished scan in the cache, downloaded at most
+ * once per scan; null when the server made none. The gallery's full-size download waits for it,
+ * so on slow data the viewer never competes with the 4K download.
+ */
+export function fetchViewerCopy(item: PanoramaHistoryItem): Promise<string | null> {
+  if (IS_WEB || !item.previewImageUrl) return Promise.resolve(null);
+  const target = new File(Paths.cache, `view_${item.job_id}.jpg`);
+  try {
+    if (target.exists && (target.size ?? 0) > 0) return Promise.resolve(target.uri);
+  } catch {
+    // fall through to a download
+  }
+  const running = viewerCopiesInFlight.get(item.job_id);
+  if (running) return running;
+  const download = downloadPanoramaWithRetry(item.previewImageUrl, target, 2, 90000)
+    .then((file) => file.uri)
+    .catch(() => null)
+    .finally(() => viewerCopiesInFlight.delete(item.job_id));
+  viewerCopiesInFlight.set(item.job_id, download);
+  return download;
+}
+
+async function savePanoramaToGalleryOnce(
   item: PanoramaHistoryItem,
   sourceLocalUri?: string
 ): Promise<SavedPanoramaItem> {
@@ -230,30 +270,26 @@ export async function savePanoramaToGallery(
     await setPendingSave(item, false);
     return match;
   }
-  if (savesInFlight.has(item.job_id)) {
-    throw new Error('This panorama is still being saved.');
-  }
 
   let fileUri = item.fullImageUrl;
   let thumbnailUri = item.fullImageUrl;
   if (!IS_WEB) {
-    savesInFlight.add(item.job_id);
-    try {
-      const remote = !item.fullImageUrl.startsWith('file://') && !sourceLocalUri;
-      if (remote) await setPendingSave(item, true);
-      const dir = ensurePanoramasDirectory();
-      const dest = new File(dir, `${item.job_id}.jpg`);
-      if (dest.exists) dest.delete();
-      if (sourceLocalUri) {
-        await new File(sourceLocalUri).copy(dest);
-      } else {
-        await downloadPanoramaWithRetry(item.fullImageUrl, dest);
-      }
-      fileUri = dest.uri;
-      thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);
-    } finally {
-      savesInFlight.delete(item.job_id);
+    const remote = !item.fullImageUrl.startsWith('file://') && !sourceLocalUri;
+    if (remote) {
+      await setPendingSave(item, true);
+      // Viewer copy first (~0.4 MB): the viewer opens in seconds, then the 4K file follows.
+      await fetchViewerCopy(item);
     }
+    const dir = ensurePanoramasDirectory();
+    const dest = new File(dir, `${item.job_id}.jpg`);
+    if (dest.exists) dest.delete();
+    if (sourceLocalUri) {
+      await new File(sourceLocalUri).copy(dest);
+    } else {
+      await downloadPanoramaWithRetry(item.fullImageUrl, dest);
+    }
+    fileUri = dest.uri;
+    thumbnailUri = await makeThumbnail(dest.uri, dir, item.job_id);
   }
 
   const saved: SavedPanoramaItem = {

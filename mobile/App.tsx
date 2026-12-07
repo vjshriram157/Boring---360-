@@ -330,9 +330,7 @@ function StudioRoot() {
         .then((saved) => {
           setSavedPanoramas((prev) => [saved, ...prev.filter((e) => e.id !== saved.id)]);
         })
-        .catch((err) => {
-          const message = err instanceof Error ? err.message : '';
-          if (message === 'This panorama is still being saved.') return;
+        .catch(() => {
           Alert.alert(
             'Saving to Gallery Later',
             "Your 360° is safe on the server, but the connection is slow. It will be saved to your gallery automatically the next time you open the app."

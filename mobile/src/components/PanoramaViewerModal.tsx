@@ -15,7 +15,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { File, Paths } from 'expo-file-system';
 import { DeviceMotion, type DeviceMotionMeasurement } from 'expo-sensors';
-import { downloadPanoramaWithRetry, qualityLabelForWidth } from '../services/collectionStorage';
+import { downloadPanoramaWithRetry, fetchViewerCopy, qualityLabelForWidth } from '../services/collectionStorage';
 import { confirmDeletePanorama, saveToPhoneGallery } from '../services/galleryActions';
 import type { SharePanoramaInput } from '../services/shareLinks';
 import { getViewerPreviewUri } from '../services/viewerPreview';
@@ -165,17 +165,22 @@ export function PanoramaViewerModal({
   }, [item]);
 
   // Prefer the gallery's on-device copy; fall back to the item's own file or a download.
+  // Read through a ref: the gallery save finishing in the background must not reload a viewer
+  // that is already showing the scan (see the auto-retry effect below for the error case).
   const galleryFileUri = galleryEntry?.fileUri ?? null;
+  const galleryFileUriRef = useRef<string | null>(galleryFileUri);
+  galleryFileUriRef.current = galleryFileUri;
   const localFileUri = useCallback(async (): Promise<string> => {
-    if (galleryFileUri?.startsWith('file://')) {
+    const galleryUri = galleryFileUriRef.current;
+    if (galleryUri?.startsWith('file://')) {
       try {
-        if (new File(galleryFileUri).exists) return galleryFileUri;
+        if (new File(galleryUri).exists) return galleryUri;
       } catch {
         // fall through to the item's own file / a fresh download
       }
     }
     return ensureLocalJpeg();
-  }, [galleryFileUri, ensureLocalJpeg]);
+  }, [ensureLocalJpeg]);
 
   /**
    * What the viewer shows: an on-device copy if there is one, else the server's small viewing copy
@@ -183,22 +188,25 @@ export function PanoramaViewerModal({
    * downloading the original in the background for Save / Share.
    */
   const viewerSource = useCallback(async (): Promise<{ uri: string; width: number | null | undefined }> => {
-    const onDevice = item?.fullImageUrl.startsWith('file://') || galleryFileUri?.startsWith('file://');
+    const onDevice =
+      item?.fullImageUrl.startsWith('file://') || galleryFileUriRef.current?.startsWith('file://');
     if (!onDevice && item?.previewImageUrl) {
-      const previewWidth = item.preview_width ?? 2048;
-      const cached = localCacheRef.current.get(item.previewImageUrl);
-      if (cached && new File(cached).exists) return { uri: cached, width: previewWidth };
-      try {
-        const target = new File(Paths.cache, `view_${item.job_id}.jpg`);
-        const downloaded = await downloadPanoramaWithRetry(item.previewImageUrl, target, 2);
-        localCacheRef.current.set(item.previewImageUrl, downloaded.uri);
-        return { uri: downloaded.uri, width: previewWidth };
-      } catch {
-        // fall back to the full-resolution original
-      }
+      // Shared with the gallery save, so the small copy is downloaded once and before the 4K file.
+      const viewerCopy = await fetchViewerCopy(item);
+      if (viewerCopy) return { uri: viewerCopy, width: item.preview_width ?? 2048 };
+      // no viewer copy: fall back to the full-resolution original
     }
     return { uri: await localFileUri(), width: item?.width };
-  }, [item, galleryFileUri, localFileUri]);
+  }, [item, localFileUri]);
+
+  // If the viewer gave up while downloading and the gallery copy has since arrived, try again
+  // with it automatically.
+  const viewerErrorRef = useRef<string | null>(null);
+  viewerErrorRef.current = viewerError;
+  useEffect(() => {
+    if (galleryFileUri && viewerErrorRef.current) handleRetry();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [galleryFileUri]);
 
   // Resolve what the WebGL viewer renders: a display-safe (<= 2048 px wide) copy of the panorama.
   // The original 2.5K/4K file is left untouched and is what Download / Share use.
