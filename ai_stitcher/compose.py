@@ -346,7 +346,8 @@ def yield_unverified(items: list[Warped], masks: list[np.ndarray], corners: list
 
 
 def prefer_centre(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
-                  canvas_w: int, canvas_h: int, s: float, band: float) -> tuple[list[np.ndarray], dict]:
+                  canvas_w: int, canvas_h: int, s: float, band: float,
+                  skip: set[int] | None = None) -> tuple[list[np.ndarray], dict]:
     """Under parallax (the phone swung around the body, not the lens) a nearby object sits at
     different places in neighbouring frames. The graph cut only prices the seam line itself, so a
     frame's whole region may carry a copy of the object that another frame placed elsewhere: prod
@@ -354,17 +355,28 @@ def prefer_centre(items: list[Warped], masks: list[np.ndarray], corners: list[tu
     stays only with the frames that see it nearly as centrally as the most central one (distance
     to the frame's edge >= (1 - band) x the best), so the seam runs in a band around the midline
     of every overlap and objects come whole from the frame that sees them most directly.
-    Pixels every frame dropped are given back, so coverage is unchanged."""
+    Pixels every frame dropped are given back, so coverage is unchanged.
+
+    Frames in `skip` (placed by gyro alone) take no part: a zenith frame sees the whole ceiling
+    centrally, so it would win it all and then nothing would be left for yield_unverified to take
+    back (prod 85960cbf29bb: gyro-only frame 0 kept 76% instead of ~5% and drew a line beside the
+    ring light). They keep their masks here and yield_unverified handles them afterwards."""
+    skip = skip or set()
     cw, ch = int(round(canvas_w * s)) + 2, int(round(canvas_h * s)) + 2
     dists = []
     best = np.zeros((ch, cw), np.float32)
-    for m, (cx, cy) in zip(masks, corners):
+    for it, m, (cx, cy) in zip(items, masks, corners):
         d = cv2.distanceTransform((m > 0).astype(np.uint8), cv2.DIST_L2, 3)
         dists.append(d)
+        if it.src in skip:
+            continue
         h, w = min(d.shape[0], ch - cy), min(d.shape[1], cw - cx)
         np.maximum(best[cy:cy + h, cx:cx + w], d[:h, :w], out=best[cy:cy + h, cx:cx + w])
     out = []
-    for m, d, (cx, cy) in zip(masks, dists, corners):
+    for it, m, d, (cx, cy) in zip(items, masks, dists, corners):
+        if it.src in skip:
+            out.append(m.copy())
+            continue
         h, w = min(d.shape[0], ch - cy), min(d.shape[1], cw - cx)
         t = m.copy()
         keep = d[:h, :w] >= (1.0 - band) * best[cy:cy + h, cx:cx + w]
@@ -432,12 +444,16 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
     if sharp_ratio > 0:
         masks, info = prefer_sharp(items, masks, corners, canvas_w, canvas_h or canvas_w // 2,
                                    s, sharp_ratio, sharp_abs_min)
-    if centre_band > 0:
-        masks, cinfo = prefer_centre(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, centre_band)
-        info.update(cinfo)
+    # gyro-only frames give way first, judged against the matched frames' full masks; only then
+    # are the matched frames' overlaps narrowed (narrowed masks would leave the gyro-only frame
+    # strips along every new boundary)
     if unverified:
         masks, uinfo = yield_unverified(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, unverified)
         info.update(uinfo)
+    if centre_band > 0:
+        masks, cinfo = prefer_centre(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, centre_band,
+                                     skip=unverified)
+        info.update(cinfo)
     if any(w.avoid is not None for w in items):
         masks, ainfo = yield_avoid(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s)
         info.update(ainfo)

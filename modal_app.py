@@ -189,6 +189,13 @@ class GpuWorker:
         return deep_matcher.match_frames(images, [tuple(p) for p in pairs])
 
     @modal.method()
+    def warm(self) -> str:
+        """Called once right after every deploy (scripts/warm_gpu.py): the first start of a new
+        deploy builds the memory snapshot and took 67-110 s, billed to whichever user scanned
+        first (prod 85960cbf29bb: 1.92 INR vs 0.7 for a normal cold start)."""
+        return "ok"
+
+    @modal.method()
     def match_frames_ai(self, images: list[bytes], pairs: list[tuple[int, int]]):
         """ai_stitcher engine: ALIKED+LightGlue with LoFTR fallback (returns a MatchReport)."""
         import cv2
