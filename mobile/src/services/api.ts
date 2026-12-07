@@ -1,8 +1,31 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { getFirebaseAuthInstance } from '../config/firebase';
 import type { AiQualityPreset, PanoramaHistoryItem, SelectedFrame, StitchResponse } from '../types';
 import { renderAndRelease } from '../utils/imageManip';
+
+/**
+ * `Authorization: Bearer <Firebase ID token>` for the signed-in user (empty for guests). The server
+ * requires it on uploads, stitching and share-link creation. getIdToken() refreshes expired tokens.
+ */
+async function authHeaders(): Promise<Record<string, string>> {
+  try {
+    const current = getFirebaseAuthInstance()?.currentUser;
+    if (!current) return {};
+    const token = await current.getIdToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Merge the auth header into a fetch init's headers. */
+async function withAuth(init: RequestInit): Promise<RequestInit> {
+  const auth = await authHeaders();
+  if (!auth.Authorization) return init;
+  return { ...init, headers: { ...((init.headers as Record<string, string>) || {}), ...auth } };
+}
 
 // Production by default; the "lab" EAS profile bakes in the staging server instead.
 export const DEFAULT_SERVER_URL =
@@ -555,8 +578,9 @@ async function fetchWithTimeout(
   parentSignal.addEventListener('abort', onParentAbort, { once: true });
 
   try {
+    const authedInit = await withAuth(init);
     return await fetch(url, {
-      ...init,
+      ...authedInit,
       signal: timeoutController.signal,
     });
   } catch (err) {
@@ -609,6 +633,11 @@ function formatHttpErrorDetail(
     status === 503 ||
     status === 504;
 
+  // Not signed in / session expired (401) or daily scan limit reached (403): show the server's message as is.
+  if ((status === 401 || status === 403) && parsedError) {
+    return { message: parsedError, retryable: false };
+  }
+
   if (isTransientHttp) {
     return {
       message:
@@ -650,6 +679,17 @@ function xhrMultipartPost(
   parentSignal: AbortSignal,
   fallbackContext: string
 ): Promise<Record<string, unknown>> {
+  return authHeaders().then((auth) => xhrMultipartPostWithHeaders(url, formData, timeoutMs, parentSignal, fallbackContext, auth));
+}
+
+function xhrMultipartPostWithHeaders(
+  url: string,
+  formData: FormData,
+  timeoutMs: number,
+  parentSignal: AbortSignal,
+  fallbackContext: string,
+  extraHeaders: Record<string, string>
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     if (parentSignal.aborted) {
       reject(new UploadRequestError('Stitching request cancelled.', false));
@@ -679,6 +719,7 @@ function xhrMultipartPost(
     xhr.timeout = timeoutMs;
     // Only set Accept; omit manual Content-Type so Android OkHttp generates the multipart boundary
     xhr.setRequestHeader('Accept', 'application/json');
+    Object.entries(extraHeaders).forEach(([name, value]) => xhr.setRequestHeader(name, value));
 
     xhr.onload = () => {
       if (settled) return;
@@ -1441,7 +1482,7 @@ async function fetchJsonWithTimeout(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { ...init, signal: controller.signal });
+    const resp = await fetch(url, { ...(await withAuth(init)), signal: controller.signal });
     let body: Record<string, unknown> = {};
     try {
       body = (await resp.json()) as Record<string, unknown>;

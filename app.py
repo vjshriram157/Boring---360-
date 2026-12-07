@@ -3842,6 +3842,142 @@ def stitch_with_opencv(
     return final_w, final_h, final_haov, final_vaov, is_full_360, ai_healing_stats
 
 
+# ---------------------------------------------------------------------------------------------
+# Sign-in check and daily scan limit (added 2026-12-07, before the 2026-12-12 launch)
+#
+# The routes that start paid work (uploads, stitching, replay, share-link creation) need a Firebase
+# ID token from the app: `Authorization: Bearer <token>`. Guests (no Firebase account) cannot scan.
+#   BORING360_AUTH_MODE   off      - no check (local runs; the default)
+#                         optional - check a token when one is sent, log callers without one
+#                         required - reject calls without a valid token (401)
+#   BORING360_FIREBASE_PROJECT_ID  Firebase project the tokens must come from (boring-360)
+#   BORING360_DAILY_SCAN_LIMIT     scans per user per IST day; 0 = no limit. Kept at 0 during
+#                                  employee testing; set to 10 after launch.
+# ---------------------------------------------------------------------------------------------
+AUTH_MODE = os.environ.get("BORING360_AUTH_MODE", "off").strip().lower()
+FIREBASE_PROJECT_ID = os.environ.get("BORING360_FIREBASE_PROJECT_ID", "").strip()
+DAILY_SCAN_LIMIT = max(0, int(os.environ.get("BORING360_DAILY_SCAN_LIMIT", "0") or 0))
+_IST_OFFSET_SEC = 5 * 3600 + 30 * 60
+_AUTH_PROTECTED_ENDPOINTS = {
+    "stitch",
+    "session_start",
+    "session_upload_frame",
+    "session_start_stitch",
+    "replay_job",
+    "create_share",
+}
+_TOKEN_CACHE: dict[str, tuple[float, str]] = {}  # token -> (expires_at, uid); saves a cert fetch per frame
+_TOKEN_CACHE_LOCK = threading.Lock()
+_LOCAL_SCAN_COUNTS: dict[str, int] = {}  # local runs only; on Modal the counts live in the jobs Dict
+_GOOGLE_AUTH_REQUEST: Any = None
+
+
+def _verify_firebase_token(token: str) -> str | None:
+    """Return the Firebase uid for a valid ID token of FIREBASE_PROJECT_ID, else None."""
+    now = time.time()
+    with _TOKEN_CACHE_LOCK:
+        hit = _TOKEN_CACHE.get(token)
+        if hit and hit[0] > now:
+            return hit[1]
+    global _GOOGLE_AUTH_REQUEST
+    try:
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token as google_id_token
+
+        if _GOOGLE_AUTH_REQUEST is None:
+            _GOOGLE_AUTH_REQUEST = google_requests.Request()
+        claims = google_id_token.verify_firebase_token(
+            token, _GOOGLE_AUTH_REQUEST, audience=FIREBASE_PROJECT_ID, clock_skew_in_seconds=30
+        )
+    except Exception as exc:
+        logger.info("Rejected Firebase token: %s", exc)
+        return None
+    if not claims or claims.get("iss") != f"https://securetoken.google.com/{FIREBASE_PROJECT_ID}":
+        return None
+    uid = str(claims.get("sub") or claims.get("user_id") or "")
+    if not uid:
+        return None
+    if (claims.get("firebase") or {}).get("sign_in_provider") == "anonymous":
+        return None  # guests must sign in with Google or email to scan
+    with _TOKEN_CACHE_LOCK:
+        if len(_TOKEN_CACHE) > 5000:
+            _TOKEN_CACHE.clear()
+        _TOKEN_CACHE[token] = (min(float(claims.get("exp", now + 300)), now + 3000), uid)
+    return uid
+
+
+@app.before_request
+def _require_sign_in():
+    request.environ["boring360.uid"] = None
+    if AUTH_MODE == "off" or request.method != "POST" or request.endpoint not in _AUTH_PROTECTED_ENDPOINTS:
+        return None
+    header = request.headers.get("Authorization", "")
+    token = header[7:].strip() if header[:7].lower() == "bearer " else ""
+    uid = _verify_firebase_token(token) if token and FIREBASE_PROJECT_ID else None
+    if uid:
+        request.environ["boring360.uid"] = uid
+        return None
+    if AUTH_MODE == "required":
+        return (
+            jsonify({"error": "Please sign in to scan. Your session may have expired; sign in again.", "code": "auth_required"}),
+            401,
+        )
+    logger.info("Unauthenticated %s %s (auth mode %s)", request.method, request.path, AUTH_MODE)
+    return None
+
+
+def _scan_quota_key(uid: str) -> str:
+    return "quota:" + uid + ":" + time.strftime("%Y-%m-%d", time.gmtime(time.time() + _IST_OFFSET_SEC))
+
+
+def _scans_used_today(uid: str) -> int:
+    key = _scan_quota_key(uid)
+    try:
+        if _MODAL_JOBS_DICT is not None:
+            return int(_MODAL_JOBS_DICT.get(key, 0) or 0)
+        with _TOKEN_CACHE_LOCK:
+            return int(_LOCAL_SCAN_COUNTS.get(key, 0))
+    except Exception as exc:
+        logger.warning("Scan quota read failed for %s: %s", uid, exc)
+        return 0
+
+
+def _scan_quota_block() -> Any:
+    """A 403 response when the signed-in caller used up today's scans, else None."""
+    uid = request.environ.get("boring360.uid")
+    if not uid or DAILY_SCAN_LIMIT <= 0:
+        return None
+    if _scans_used_today(uid) < DAILY_SCAN_LIMIT:
+        return None
+    return (
+        jsonify(
+            {
+                "error": f"You have used all {DAILY_SCAN_LIMIT} scans for today. You can scan again tomorrow.",
+                "code": "daily_limit",
+            }
+        ),
+        403,
+    )
+
+
+def _count_scan() -> None:
+    """Count one started scan for the signed-in caller (int values are skipped by the queue scan)."""
+    uid = request.environ.get("boring360.uid")
+    if not uid:
+        return
+    key = _scan_quota_key(uid)
+    used = _scans_used_today(uid) + 1
+    try:
+        if _MODAL_JOBS_DICT is not None:
+            _MODAL_JOBS_DICT[key] = used
+        else:
+            with _TOKEN_CACHE_LOCK:
+                _LOCAL_SCAN_COUNTS[key] = used
+    except Exception as exc:
+        logger.warning("Scan quota write failed for %s: %s", uid, exc)
+    logger.info("Scan %d today for user %s (limit %s)", used, uid, DAILY_SCAN_LIMIT or "off")
+
+
 @app.route("/", methods=["GET"])
 def index():
     return render_template("index.html")
@@ -4213,6 +4349,9 @@ def _run_stitch_job(
 
 @app.route("/stitch", methods=["POST"])
 def stitch():
+    quota_block = _scan_quota_block()
+    if quota_block is not None:
+        return quota_block
     files = request.files.getlist("images")
     valid_files = [f for f in files if f and f.filename and is_allowed_file(f.filename)]
 
@@ -4293,6 +4432,7 @@ def stitch():
                 resolution,
             )
         )
+        _count_scan()
 
         return (
             jsonify(
@@ -4469,6 +4609,9 @@ def session_start_stitch(session_id: str):
     safe_id = _sanitize_session_id(session_id)
     if safe_id is None:
         return jsonify({"error": "Invalid session ID."}), 400
+    quota_block = _scan_quota_block()
+    if quota_block is not None:
+        return quota_block
 
     session_dir = SESSION_ROOT / safe_id
     if not session_dir.is_dir():
@@ -4635,6 +4778,7 @@ def session_start_stitch(session_id: str):
                 resolution,
             )
         )
+        _count_scan()
 
         return (
             jsonify(

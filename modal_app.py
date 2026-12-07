@@ -121,6 +121,11 @@ image = (
             "BORING360_LOFTR_POLICY": "weak",
             # queue position / wait estimate shown in the app (one stitch per worker container)
             "BORING360_STITCH_SLOTS": str(STITCH_MAX_CONTAINERS),
+            # Sign-in check (app.py): "optional" until every tester runs the build that sends the
+            # Firebase token, then "required". Daily limit 0 = off for employee testing; 10 after launch.
+            "BORING360_AUTH_MODE": "optional",
+            "BORING360_FIREBASE_PROJECT_ID": "boring-360",
+            "BORING360_DAILY_SCAN_LIMIT": "0",
         }
     )
     .add_local_file(ROOT_DIR / "app.py", "/app/app.py")

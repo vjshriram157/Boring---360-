@@ -643,8 +643,19 @@ function StudioRoot() {
     [aiQuality, openCompletedStitch, stitchProgress]
   );
 
+  /** Scans need a signed-in account (the server rejects guest uploads). True when the user may scan. */
+  const ensureSignedInForScan = useCallback((): boolean => {
+    if (user?.mode !== 'guest') return true;
+    Alert.alert('Sign in to scan', 'Create a free account or sign in to make 360° scans.', [
+      { text: 'Not now', style: 'cancel' },
+      { text: 'Sign in', onPress: () => void handleSignOut() },
+    ]);
+    return false;
+  }, [handleSignOut, user]);
+
   const handleUploadGalleryAndStitch = useCallback(async () => {
     if (stitchProgress) return;
+    if (!ensureSignedInForScan()) return;
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) {
       Alert.alert(
@@ -679,15 +690,16 @@ function StudioRoot() {
 
     setFrames(picked);
     await runStitchForFrames(picked);
-  }, [runStitchForFrames, stitchProgress]);
+  }, [ensureSignedInForScan, runStitchForFrames, stitchProgress]);
 
   const handleStartGuidedCapture = useCallback(() => {
     if (stitchProgress) return;
+    if (!ensureSignedInForScan()) return;
     setStitchError(null);
     setFrames([]);
     resetAutoSubmit();
     setPostureModalMode('enter-camera');
-  }, [resetAutoSubmit, stitchProgress]);
+  }, [ensureSignedInForScan, resetAutoSubmit, stitchProgress]);
 
   const handleAutoSubmit = useCallback(() => {
     if (autoSubmittedRef.current) return; // at most once per capture session
