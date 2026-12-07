@@ -79,11 +79,13 @@ MAX_THIN_GAP_WIDTH_FRAC = float(os.environ.get("BORING360_AI_MAX_THIN_GAP_WIDTH_
 # patches on the floor at lat -64). Pixels within OPERATOR_MARGIN_DEG of the nadir direction, and
 # beyond it, are left to the ring frames wherever they cover them (compose.yield_avoid). 0 = off.
 OPERATOR_PITCH_DEG = float(os.environ.get("BORING360_AI_OPERATOR_PITCH_DEG", "50"))
-OPERATOR_MARGIN_DEG = float(os.environ.get("BORING360_AI_OPERATOR_MARGIN_DEG", "10"))
+# 10 left the edge of the jeans outside the zone: blue edges on the floor wedges (b4fc12c7ad89).
+OPERATOR_MARGIN_DEG = float(os.environ.get("BORING360_AI_OPERATOR_MARGIN_DEG", "16"))
 # The operator-only floor left after the ring frames took what they could is repainted (LaMa in
 # production) at this scale of its true size; larger zones than the fraction stay as photographed.
 OPERATOR_FILL_SCALE = float(os.environ.get("BORING360_AI_OPERATOR_FILL_SCALE", "0.6"))
-OPERATOR_MAX_FILL_FRACTION = float(os.environ.get("BORING360_AI_OPERATOR_MAX_FILL_FRACTION", "0.06"))
+# With the 16 deg margin zones reach ~6% (b4fc12c7ad89: 6.2% after dilation).
+OPERATOR_MAX_FILL_FRACTION = float(os.environ.get("BORING360_AI_OPERATOR_MAX_FILL_FRACTION", "0.08"))
 
 
 def operator_masks(sizes: list[tuple[int, int]], Ks: list[np.ndarray], Rs: list[np.ndarray],
@@ -147,9 +149,11 @@ def fill_operator_zone(pano: np.ndarray, op: np.ndarray) -> tuple[np.ndarray, di
     p = W // 16
     band = np.concatenate([pano[y0:y1, -p:], pano[y0:y1], pano[y0:y1, :p]], axis=1)
     zb = np.concatenate([zone[y0:y1, -p:], zone[y0:y1], zone[y0:y1, :p]], axis=1).astype(np.uint8) * 255
-    lat_mid = math.radians(90.0 - 180.0 * (y0 + y1) / 2.0 / H)
+    # Scale for the zone's outermost row (nearest the horizon): that is where the fill shows beside
+    # real floor; the middle row's scale left it a flat smear there (b4fc12c7ad89, sx 0.22).
+    lat_top = math.radians(90.0 - 180.0 * float(rows.min()) / H)
     sy = OPERATOR_FILL_SCALE
-    sx = max(0.1, OPERATOR_FILL_SCALE * abs(math.cos(lat_mid)))
+    sx = max(0.1, OPERATOR_FILL_SCALE * abs(math.cos(lat_top)))
     small = cv2.resize(band, (max(8, int(band.shape[1] * sx)), max(8, int(band.shape[0] * sy))), interpolation=cv2.INTER_AREA)
     zsmall = (cv2.resize(zb, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
     filled = None
@@ -162,6 +166,7 @@ def fill_operator_zone(pano: np.ndarray, op: np.ndarray) -> tuple[np.ndarray, di
     if filled is None:
         filled = cv2.inpaint(small, zsmall, 5, cv2.INPAINT_TELEA)
     up = cv2.resize(filled, (band.shape[1], band.shape[0]), interpolation=cv2.INTER_CUBIC)
+    up = _add_floor_grain(up, pano[y0:y1], zone[y0:y1], p)
     a = cv2.GaussianBlur(zb.astype(np.float32) / 255.0, (0, 0), 3)
     a = np.maximum(a, zb > 0)[..., None]
     band = (band.astype(np.float32) * (1 - a) + up.astype(np.float32) * a).clip(0, 255).astype(np.uint8)
@@ -169,6 +174,29 @@ def fill_operator_zone(pano: np.ndarray, op: np.ndarray) -> tuple[np.ndarray, di
     out[y0:y1] = band[:, p:p + W]
     info.update({"band_rows": [y0, y1], "fill_px": [int(small.shape[1]), int(small.shape[0])]})
     return out, info
+
+
+def _add_floor_grain(up: np.ndarray, rows_img: np.ndarray, rows_zone: np.ndarray, p: int) -> np.ndarray:
+    """The inpainter runs at a fraction of the true size, so its fill upscales to a smooth patch
+    beside speckled concrete (b4fc12c7ad89). Add back fine grain: the high-pass of the same rows
+    taken from the yaw where the zone overlaps itself least (same rows = same equirect stretch).
+    Strong edges (table legs, cables) are dropped so they don't reappear as ghosts."""
+    W = rows_img.shape[1]
+    f = rows_img.astype(np.float32)
+    hp = f - cv2.GaussianBlur(f, (0, 0), 2.0)
+    best, shift = None, 0
+    for k in range(1, 12):
+        s = k * W // 12
+        ov = int((np.roll(rows_zone, s, axis=1) & rows_zone).sum())
+        if best is None or ov < best:
+            best, shift = ov, s
+    g = np.roll(hp, shift, axis=1)
+    bad = np.roll(rows_zone, shift, axis=1)
+    mag = np.abs(g).max(axis=2)
+    lim = 3.0 * float(np.median(mag[~bad])) + 1e-3 if (~bad).any() else 0.0
+    g[bad | (cv2.dilate((mag > lim).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)] = 0
+    g = np.concatenate([g[:, -p:], g, g[:, :p]], axis=1)
+    return np.clip(up.astype(np.float32) + g, 0, 255).astype(np.uint8)
 
 
 def neutralise_operator_pixels(items: list) -> None:
@@ -179,7 +207,10 @@ def neutralise_operator_pixels(items: list) -> None:
         if w.avoid is None:
             continue
         m = w.mask > 0
-        sel = m & (w.avoid > 0)
+        # Every zone pixel, not only the owned ones: the multiband blend also reads a frame's
+        # pixels just outside its seam mask, so jeans next to an owned wedge still edged it blue
+        # (b4fc12c7ad89).
+        sel = w.avoid > 0
         clean = m & (w.avoid == 0)
         if not sel.any() or not clean.any():
             continue

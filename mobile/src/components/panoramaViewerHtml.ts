@@ -596,15 +596,10 @@ export function buildViewerHtml(
         if (glErr !== gl.NO_ERROR) {
           throw new Error('The GPU rejected the panorama texture (GL error ' + glErr + ').');
         }
-        // Mipmaps (power-of-two only in WebGL1): a 4096 texture minified when zoomed out or in
-        // tiny-planet mode shimmers with plain LINEAR filtering.
-        if (isPow2(texW) && isPow2(texH)) {
-          gl.generateMipmap(gl.TEXTURE_2D);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-        } else {
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        }
-        while (gl.getError() !== gl.NO_ERROR) { /* mipmaps are optional */ }
+        // No mipmaps: the shader's u jumps from 1 to 0 at the 0/360 seam (fract), so mip selection
+        // there picks the coarsest level and draws a thin vertical line along the seam (seen on
+        // prod b4fc12c7ad89 through the ring light, chair and nadir). Plain LINEAR has no such line.
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         return { width: texW, height: texH, sourceWidth: srcW, sourceHeight: srcH, maxTextureSize: maxTex };
       }
 
