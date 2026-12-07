@@ -70,6 +70,135 @@ MIN_COVERAGE_WITH_CAPS = float(os.environ.get("BORING360_AI_MIN_COVERAGE_WITH_CA
 # at most ~60 px wide at 4K, at the horizon) are a seam to paint over, not a missing frame. A
 # middle-band gap is accepted whatever its area if it is at most this wide (fraction of W).
 MAX_THIN_GAP_WIDTH_FRAC = float(os.environ.get("BORING360_AI_MAX_THIN_GAP_WIDTH_FRAC", "0.02"))
+# Photographer in the floor shots: a frame aimed more than OPERATOR_PITCH_DEG below the horizon
+# sees the operator's legs, feet and chair on its nadir side (prod job b7a0b78c1c87: blue jeans
+# patches on the floor at lat -64). Pixels within OPERATOR_MARGIN_DEG of the nadir direction, and
+# beyond it, are left to the ring frames wherever they cover them (compose.yield_avoid). 0 = off.
+OPERATOR_PITCH_DEG = float(os.environ.get("BORING360_AI_OPERATOR_PITCH_DEG", "50"))
+OPERATOR_MARGIN_DEG = float(os.environ.get("BORING360_AI_OPERATOR_MARGIN_DEG", "10"))
+# The operator-only floor left after the ring frames took what they could is repainted (LaMa in
+# production) at this scale of its true size; larger zones than the fraction stay as photographed.
+OPERATOR_FILL_SCALE = float(os.environ.get("BORING360_AI_OPERATOR_FILL_SCALE", "0.6"))
+OPERATOR_MAX_FILL_FRACTION = float(os.environ.get("BORING360_AI_OPERATOR_MAX_FILL_FRACTION", "0.06"))
+
+
+def operator_masks(sizes: list[tuple[int, int]], Ks: list[np.ndarray], Rs: list[np.ndarray],
+                   pitch_deg: float = OPERATOR_PITCH_DEG, margin_deg: float = OPERATOR_MARGIN_DEG
+                   ) -> list[np.ndarray | None]:
+    """Per source frame, uint8 0/255 where the photographer is likely to be, or None. Rs map camera
+    to world, world +y points down. The zone is the half-plane of the image toward the nadir,
+    starting margin_deg before the nadir direction (so it adapts to how far the phone was tilted
+    and to any roll), which is where legs, feet and the chair appear when looking down."""
+    out: list[np.ndarray | None] = []
+    if pitch_deg <= 0:
+        return [None] * len(Rs)
+    for (w, h), K, R in zip(sizes, Ks, Rs):
+        down = R.T @ np.array([0.0, 1.0, 0.0])  # nadir in camera coordinates
+        if R[1, 2] < math.sin(math.radians(pitch_deg)) or down[2] <= 1e-6:
+            out.append(None)
+            continue
+        d = down[:2] / max(1e-9, float(np.linalg.norm(down[:2])))
+        nadir_ang = math.atan2(float(np.linalg.norm(down[:2])), float(down[2]))
+        t = math.tan(max(0.0, nadir_ang - math.radians(margin_deg)))
+        xs = (np.arange(w, dtype=np.float32) - K[0, 2]) / K[0, 0]
+        ys = (np.arange(h, dtype=np.float32) - K[1, 2]) / K[1, 1]
+        along = xs[None, :] * d[0] + ys[:, None] * d[1]
+        m = (along >= t).astype(np.uint8) * 255
+        out.append(m if m.any() else None)
+    return out
+
+
+def fill_operator_zone(pano: np.ndarray, op: np.ndarray) -> tuple[np.ndarray, dict]:
+    """Paint over the operator-only pixels (legs, chair) that lie outside the nadir logo, with the
+    same filler as coverage holes (LaMa in production). Rows the logo will cover are left alone,
+    except a 2 deg overlap so the fill runs under the logo's rim. Never fails the job."""
+    from .nadir import NADIR_RADIUS_DEG
+    H, W = op.shape
+    zone = op.copy()
+    if NADIR_RADIUS_DEG > 0:
+        cut = H - max(0, int(H * (NADIR_RADIUS_DEG - 2.0) / 180.0))
+        zone[cut:] = False
+        # Under the logo the legs stay, but the inpainter reads them as context and tints the fill
+        # blue (b7a0b78c1c87). Paint them the floor's median colour first; the logo hides them.
+        under = op[cut:]
+        ring = pano[max(0, cut - int(H * 14 / 180.0)):cut][~op[max(0, cut - int(H * 14 / 180.0)):cut]]
+        if under.any() and len(ring):
+            pano = pano.copy()
+            pano[cut:][under] = np.median(ring, axis=0).astype(np.uint8)
+    zone = cv2.morphologyEx(zone.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+    info = {"zone_pct": round(100.0 * float(zone.mean()), 3)}
+    if not zone.any():
+        return pano, info
+    zone = cv2.dilate(zone.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # cover the blend fringe
+    if float(zone.mean()) > OPERATOR_MAX_FILL_FRACTION:
+        info["skipped"] = f"zone {100 * float(zone.mean()):.2f}% > {100 * OPERATOR_MAX_FILL_FRACTION:.1f}%"
+        return pano, info
+    # One wrap-padded band holding every zone row, shrunk to the sphere's true proportions (equirect
+    # rows near the nadir are stretched ~1/cos(lat) sideways) and by OPERATOR_FILL_SCALE, so the
+    # inpainter runs on ~1/5 of the pixels: 31 s -> a few s on CPU for b7a0b78c1c87. Only zone
+    # pixels are replaced (feathered); everything else keeps full resolution.
+    rows = np.nonzero(zone.any(axis=1))[0]
+    pad_r = int(H * 4 / 180.0)
+    y0, y1 = max(0, int(rows.min()) - pad_r), min(H, int(rows.max()) + 1 + pad_r)
+    p = W // 16
+    band = np.concatenate([pano[y0:y1, -p:], pano[y0:y1], pano[y0:y1, :p]], axis=1)
+    zb = np.concatenate([zone[y0:y1, -p:], zone[y0:y1], zone[y0:y1, :p]], axis=1).astype(np.uint8) * 255
+    lat_mid = math.radians(90.0 - 180.0 * (y0 + y1) / 2.0 / H)
+    sy = OPERATOR_FILL_SCALE
+    sx = max(0.1, OPERATOR_FILL_SCALE * abs(math.cos(lat_mid)))
+    small = cv2.resize(band, (max(8, int(band.shape[1] * sx)), max(8, int(band.shape[0] * sy))), interpolation=cv2.INTER_AREA)
+    zsmall = (cv2.resize(zb, (small.shape[1], small.shape[0]), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+    filled = None
+    if _INPAINTER is not None:
+        try:
+            filled = _learned_fill(small, zsmall)
+            info["learned"] = True
+        except Exception as exc:  # never lose the sphere over the inpainter
+            info["learned_fill_error"] = str(exc)[:200]
+    if filled is None:
+        filled = cv2.inpaint(small, zsmall, 5, cv2.INPAINT_TELEA)
+    up = cv2.resize(filled, (band.shape[1], band.shape[0]), interpolation=cv2.INTER_CUBIC)
+    a = cv2.GaussianBlur(zb.astype(np.float32) / 255.0, (0, 0), 3)
+    a = np.maximum(a, zb > 0)[..., None]
+    band = (band.astype(np.float32) * (1 - a) + up.astype(np.float32) * a).clip(0, 255).astype(np.uint8)
+    out = pano.copy()
+    out[y0:y1] = band[:, p:p + W]
+    info.update({"band_rows": [y0, y1], "fill_px": [int(small.shape[1]), int(small.shape[0])]})
+    return out, info
+
+
+def neutralise_operator_pixels(items: list) -> None:
+    """Before blending, paint the operator-zone pixels a frame still owns in that frame's median
+    floor colour. The blender's coarse band spreads colour ~3% of the width across each seam, so
+    jeans left in place tinted the clean floor around them blue even after the zone was refilled."""
+    for w in items:
+        if w.avoid is None:
+            continue
+        m = w.mask > 0
+        sel = m & (w.avoid > 0)
+        clean = m & (w.avoid == 0)
+        if not sel.any() or not clean.any():
+            continue
+        w.img = w.img.copy()
+        w.img[sel] = np.median(w.img[clean][::7], axis=0).astype(np.uint8)
+
+
+def operator_only_map(items: list, canvas_w: int, canvas_h: int) -> np.ndarray:
+    """Extended-canvas bool map of pixels the seam step left to a frame's operator zone because
+    no other frame (nor that frame's own clean part) covers them: what will show legs or a chair."""
+    op = np.zeros((canvas_h, canvas_w), bool)
+    clean = np.zeros((canvas_h, canvas_w), bool)
+    for w in items:
+        h, wd = w.mask.shape
+        sl = (slice(w.y, w.y + h), slice(w.x, w.x + wd))
+        m = w.mask > 0
+        if w.avoid is None:
+            clean[sl] |= m
+        else:
+            a = w.avoid > 0
+            op[sl] |= m & a
+            clean[sl] |= m & ~a
+    return op & ~clean
 
 
 def _gap_width_px(component_mask: np.ndarray) -> float:
@@ -305,7 +434,9 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
             sw, sh = max(8, int(round(w * s))), max(8, int(round(h * s)))
             small.append(cv2.resize(im, (sw, sh), interpolation=cv2.INTER_AREA) if s < 1 else im)
             Ks.append(poses.K_matrix(f * fscale * sw / w, sw, sh))
-        items, cw, ch = compose.warp_all(small, Ks, [R_world @ R for R in Rs], W, pad, dist, COMPOSE_INTERP)
+        R_canvas = [R_world @ R for R in Rs]
+        avoid = operator_masks([(im.shape[1], im.shape[0]) for im in small], Ks, R_canvas)
+        items, cw, ch = compose.warp_all(small, Ks, R_canvas, W, pad, dist, COMPOSE_INTERP, avoid=avoid)
     del images
 
     with timer.stage("ai_exposure"):
@@ -314,6 +445,10 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
         stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST, canvas_h=ch,
                                             sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN,
                                             unverified=set(range(n)) - reach)
+        op_ext = None
+        if any(w.avoid is not None for w in items):
+            op_ext = operator_only_map(items, cw, ch)
+            neutralise_operator_pixels(items)
     with timer.stage("ai_blend"):
         ext, ext_mask, binfo = compose.blend(items, cw, ch, blend_strength=BLEND_STRENGTH,
                                              low_band_frac=BLEND_LOW_BAND_FRAC)
@@ -341,6 +476,9 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
                            f"focal_scale {ba.get('focal_scale')}, pairs_rejected {ba.get('pairs_rejected')})")
     with timer.stage("ai_fill"):
         pano, stats["holes"] = fill_small_holes(pano, valid)
+    if op_ext is not None:
+        with timer.stage("ai_operator_fill"):
+            pano, stats["operator_fill"] = fill_operator_zone(pano, np.roll(op_ext[:, pad:pad + W], shift, axis=1))
 
     with timer.stage("ai_encode"):
         output_path = Path(output_path)

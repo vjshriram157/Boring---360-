@@ -30,6 +30,7 @@ class Warped:
     y: int
     img: np.ndarray     # uint8 BGR
     mask: np.ndarray    # uint8 0/255
+    avoid: np.ndarray | None = None  # uint8 0/255: pixels this frame should give up when another frame covers them
 
 
 def _yaw_of(R: np.ndarray) -> float:
@@ -116,7 +117,8 @@ def frame_roi(K: np.ndarray, R: np.ndarray, w: int, h: int, W: int, pad: int,
 
 def remap_roi(img: np.ndarray, K: np.ndarray, R: np.ndarray, W: int, pad: int,
               roi: tuple[int, int, int, int], dist: Distortion = NO_DISTORTION,
-              interp: int = cv2.INTER_LINEAR) -> tuple[np.ndarray, np.ndarray]:
+              interp: int = cv2.INTER_LINEAR, extra: np.ndarray | None = None):
+    """Returns (warped, inside_mask), plus the warped `extra` source mask when one is given."""
     x0, y0, x1, y1 = roi
     h, w = img.shape[:2]
     s = W / (2 * math.pi)
@@ -131,12 +133,15 @@ def remap_roi(img: np.ndarray, K: np.ndarray, R: np.ndarray, W: int, pad: int,
     py = np.where(ok, py, -1e6).astype(np.float32)
     warped = cv2.remap(img, px, py, interp, borderMode=cv2.BORDER_REPLICATE)
     inside = ok & (px >= 0.5) & (px <= w - 1.5) & (py >= 0.5) & (py <= h - 1.5)
-    return warped, inside.astype(np.uint8) * 255
+    if extra is None:
+        return warped, inside.astype(np.uint8) * 255
+    wextra = cv2.remap(extra, px, py, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return warped, inside.astype(np.uint8) * 255, wextra
 
 
 def warp_all(images: list[np.ndarray], Ks: list[np.ndarray], Rs: list[np.ndarray], out_w: int,
-             pad: int, dist: Distortion = NO_DISTORTION, interp: int = cv2.INTER_LINEAR
-             ) -> tuple[list[Warped], int, int]:
+             pad: int, dist: Distortion = NO_DISTORTION, interp: int = cv2.INTER_LINEAR,
+             avoid: list[np.ndarray | None] | None = None) -> tuple[list[Warped], int, int]:
     """Warp every frame onto the extended canvas (width out_w + 2*pad, height out_w/2). A frame
     whose ROI runs past either end is also placed one period (W) away, clipped to the canvas, so
     the padding holds the true wrap-around neighbours. Returns (warped, canvas_w, canvas_h)."""
@@ -152,14 +157,20 @@ def warp_all(images: list[np.ndarray], Ks: list[np.ndarray], Rs: list[np.ndarray
                 continue
             if shift and (x0 == 0 and x1 == cw):  # pole frame already spans everything
                 continue
-            wimg, wmask = remap_roi(img, K, R, W, pad, (a, y0, b, y1), dist, interp)
+            src_avoid = avoid[k] if avoid is not None else None
+            if src_avoid is not None:
+                wimg, wmask, wavoid = remap_roi(img, K, R, W, pad, (a, y0, b, y1), dist, interp, extra=src_avoid)
+            else:
+                (wimg, wmask), wavoid = remap_roi(img, K, R, W, pad, (a, y0, b, y1), dist, interp), None
             if not wmask.any():
                 continue
             ys, xs = np.nonzero(wmask)
             ty0, ty1, tx0, tx1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1  # tighten
             out.append(Warped(k, a + int(tx0), y0 + int(ty0),
                               np.ascontiguousarray(wimg[ty0:ty1, tx0:tx1]),
-                              np.ascontiguousarray(wmask[ty0:ty1, tx0:tx1])))
+                              np.ascontiguousarray(wmask[ty0:ty1, tx0:tx1]),
+                              None if wavoid is None or not wavoid.any()
+                              else np.ascontiguousarray(wavoid[ty0:ty1, tx0:tx1])))
     return out, cw, H
 
 
@@ -334,6 +345,29 @@ def yield_unverified(items: list[Warped], masks: list[np.ndarray], corners: list
                  "unverified_kept_pct": {int(k): round(100.0 * a / max(1, b), 1) for k, (a, b) in kept.items()}}
 
 
+def yield_avoid(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
+                canvas_w: int, canvas_h: int, s: float) -> tuple[list[np.ndarray], dict]:
+    """Floor shots taken looking down show the photographer's legs, feet and chair near the bottom
+    of the frame (prod job b7a0b78c1c87: blue jeans patches at lat -64). Each item's `avoid` pixels
+    are dropped from its seam mask; any pixel no other frame covers is given back, so coverage never
+    changes and the nadir logo still hides what only the floor shots see."""
+    out = [m.copy() for m in masks]
+    for i, w in enumerate(items):
+        if w.avoid is None:
+            continue
+        a = cv2.resize(w.avoid, (out[i].shape[1], out[i].shape[0]), interpolation=cv2.INTER_NEAREST)
+        out[i][a > 0] = 0
+    _restore_lost(masks, out, corners, canvas_w, canvas_h, s)
+    given: dict[int, list[int]] = {}
+    for w, m, t in zip(items, masks, out):
+        if w.avoid is not None:
+            g = given.setdefault(w.src, [0, 0])
+            g[0] += int(((m > 0) & (t == 0)).sum())
+            g[1] += int((m > 0).sum())
+    return out, {"operator_masked_frames": sorted(given),
+                 "operator_given_up_pct": {int(k): round(100.0 * a / max(1, b), 1) for k, (a, b) in given.items()}}
+
+
 def _restore_lost(masks: list[np.ndarray], out: list[np.ndarray], corners: list[tuple[int, int]],
                   canvas_w: int, canvas_h: int, s: float) -> None:
     """A pixel no frame kept goes back to every frame that covered it (in place on `out`)."""
@@ -370,6 +404,9 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
     if unverified:
         masks, uinfo = yield_unverified(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, unverified)
         info.update(uinfo)
+    if any(w.avoid is not None for w in items):
+        masks, ainfo = yield_avoid(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s)
+        info.update(ainfo)
     finder = cv2.detail_GraphCutSeamFinder(cost)
     seam_masks = finder.find(imgs, corners, masks)
     kernel = np.ones((3, 3), np.uint8)

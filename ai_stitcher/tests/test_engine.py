@@ -123,6 +123,8 @@ def main() -> int:
     check_unverified_yields()
     print("\n-- case J: nadir logo is a round, upright sticker under the camera")
     check_nadir_logo()
+    print("\n-- case K: floor shots give up the photographer's side, ring shots don't")
+    check_operator_masks()
     print("\nai_stitcher geometry test passed")
     return 0
 
@@ -230,6 +232,23 @@ def check_unverified_yields() -> None:
               f"{ {k: v for k, v in info.items() if 'unverified' in k} }")
     assert kept[True] < 0.2, f"gyro-only frame still owns {100 * kept[True]:.0f}% of the overlap"
     assert (items[1].mask[:, 520:] > 0).all(), "gyro-only frame lost the area only it covers"
+
+
+def check_operator_masks() -> None:
+    w, h = 480, 640
+    K = poses.K_matrix(poses.focal_from_hfov(w, 56.8), w, h)
+
+    def tilt(pitch_deg: float) -> np.ndarray:  # camera -> world, world +y down; pitch < 0 looks down
+        a = math.radians(-pitch_deg)
+        return np.array([[1, 0, 0], [0, math.cos(a), math.sin(a)], [0, -math.sin(a), math.cos(a)]])
+
+    ring, floor = engine.operator_masks([(w, h)] * 2, [K, K], [tilt(-33), tilt(-65)], 50, 10)
+    assert ring is None, "a ring frame must keep all its pixels"
+    assert floor is not None
+    rows = np.nonzero(floor.any(axis=1))[0]
+    print(f"floor frame: operator zone rows {rows.min()}..{rows.max()} of {h}, {100 * (floor > 0).mean():.1f}%")
+    assert rows.max() == h - 1 and 0.5 * h < rows.min() < 0.8 * h, "zone must be the bottom band"
+    assert floor[:, 0].any() == floor[:, -1].any(), "level camera: the zone spans the full width"
 
 
 def check_nadir_logo() -> None:
