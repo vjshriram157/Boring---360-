@@ -1,5 +1,7 @@
 # Boring360
 
+> **Start here: [docs/MODAL_GUIDE.md](docs/MODAL_GUIDE.md)**. It covers how the server runs on Modal today and how to deploy and check it. Parts of this README describe the earlier Hugin-only pipeline and the older 44-photo capture.
+
 Full-stack **360° equirectangular panorama capture, AI-assisted stitching, and interactive viewing platform** combining a React Native / Expo mobile studio, a Flask + Hugin CLI + OpenCV backend, Modal serverless cloud execution, and a web workbench.
 
 ---
