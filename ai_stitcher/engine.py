@@ -26,6 +26,10 @@ SEAM_WORK_WIDTH = int(os.environ.get("BORING360_AI_SEAM_WORK_WIDTH", "1280"))
 # Kept at 1280 for 8K too: scaling it to 2560 at 8K (c830_base, Dec 6 2026) cost +11 s and did
 # not fix the one seam artifact seen there, a sign broken by close-pillar parallax.
 SEAM_COST = os.environ.get("BORING360_AI_SEAM_COST", "COST_COLOR_GRAD")
+# Seams stay in a band around the midline of each overlap (compose.prefer_centre): a pixel is
+# kept by frames seeing it at least (1 - band) as centrally as the best one. 0 = off.
+# 0.2 on prod ad8d32d7101d: no loose wheels and whole chair bases (0.4 faded a leg, 0.6 broke one).
+SEAM_CENTRE_BAND = float(os.environ.get("BORING360_AI_SEAM_CENTRE_BAND", "0.2"))
 # Per-channel block gains: prod job db13c0008942 kept a warm/dark ceiling patch that a
 # brightness-only gain could not remove. "gain" restores the old brightness-only compensator.
 EXPOSURE_MODE = os.environ.get("BORING360_AI_EXPOSURE", "channels")
@@ -444,7 +448,7 @@ def stitch(image_paths: list[Path], hfovs: list[float], priors: list[poses.Prior
     with timer.stage("ai_seams"):
         stats["seams"] = compose.find_seams(items, cw, SEAM_WORK_WIDTH, SEAM_COST, canvas_h=ch,
                                             sharp_ratio=SHARP_RATIO, sharp_abs_min=SHARP_ABS_MIN,
-                                            unverified=set(range(n)) - reach)
+                                            unverified=set(range(n)) - reach, centre_band=SEAM_CENTRE_BAND)
         op_ext = None
         if any(w.avoid is not None for w in items):
             op_ext = operator_only_map(items, cw, ch)

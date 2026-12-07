@@ -596,6 +596,15 @@ export function buildViewerHtml(
         if (glErr !== gl.NO_ERROR) {
           throw new Error('The GPU rejected the panorama texture (GL error ' + glErr + ').');
         }
+        // Mipmaps (power-of-two only in WebGL1): a 4096 texture minified when zoomed out or in
+        // tiny-planet mode shimmers with plain LINEAR filtering.
+        if (isPow2(texW) && isPow2(texH)) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        } else {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        }
+        while (gl.getError() !== gl.NO_ERROR) { /* mipmaps are optional */ }
         return { width: texW, height: texH, sourceWidth: srcW, sourceHeight: srcH, maxTextureSize: maxTex };
       }
 
@@ -644,6 +653,25 @@ export function buildViewerHtml(
         };
         img.src = CFG.imageUrl;
       }
+
+      // Swap in a sharper copy (the full 4K file once it is on the device) without reloading:
+      // the view direction and zoom stay; on any failure the current texture is kept.
+      window.__upgradeImage = function (dataUri) {
+        var img = new Image();
+        img.onload = function () {
+          try {
+            if (!state.textureReady) return;
+            var info = uploadTexture(img);
+            renderFrame();
+            post({ type: 'upgraded', textureWidth: info.width, textureHeight: info.height,
+                   sourceWidth: info.sourceWidth, maxTextureSize: info.maxTextureSize });
+          } catch (err) {
+            post({ type: 'upgradeFailed', message: err && err.message ? err.message : 'upload failed' });
+          }
+        };
+        img.onerror = function () { post({ type: 'upgradeFailed', message: 'decode failed' }); };
+        img.src = dataUri;
+      };
 
       window.__retryLoad = function () {
         post({ type: 'retrying' });

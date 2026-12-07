@@ -345,6 +345,37 @@ def yield_unverified(items: list[Warped], masks: list[np.ndarray], corners: list
                  "unverified_kept_pct": {int(k): round(100.0 * a / max(1, b), 1) for k, (a, b) in kept.items()}}
 
 
+def prefer_centre(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
+                  canvas_w: int, canvas_h: int, s: float, band: float) -> tuple[list[np.ndarray], dict]:
+    """Under parallax (the phone swung around the body, not the lens) a nearby object sits at
+    different places in neighbouring frames. The graph cut only prices the seam line itself, so a
+    frame's whole region may carry a copy of the object that another frame placed elsewhere: prod
+    ad8d32d7101d drew a chair base once and two of its wheels again beside it. Here each pixel
+    stays only with the frames that see it nearly as centrally as the most central one (distance
+    to the frame's edge >= (1 - band) x the best), so the seam runs in a band around the midline
+    of every overlap and objects come whole from the frame that sees them most directly.
+    Pixels every frame dropped are given back, so coverage is unchanged."""
+    cw, ch = int(round(canvas_w * s)) + 2, int(round(canvas_h * s)) + 2
+    dists = []
+    best = np.zeros((ch, cw), np.float32)
+    for m, (cx, cy) in zip(masks, corners):
+        d = cv2.distanceTransform((m > 0).astype(np.uint8), cv2.DIST_L2, 3)
+        dists.append(d)
+        h, w = min(d.shape[0], ch - cy), min(d.shape[1], cw - cx)
+        np.maximum(best[cy:cy + h, cx:cx + w], d[:h, :w], out=best[cy:cy + h, cx:cx + w])
+    out = []
+    for m, d, (cx, cy) in zip(masks, dists, corners):
+        h, w = min(d.shape[0], ch - cy), min(d.shape[1], cw - cx)
+        t = m.copy()
+        keep = d[:h, :w] >= (1.0 - band) * best[cy:cy + h, cx:cx + w]
+        t[:h, :w][~keep] = 0
+        out.append(t)
+    _restore_lost(masks, out, corners, canvas_w, canvas_h, s)
+    kept = sum(int((t > 0).sum()) for t in out)
+    total = sum(int((m > 0).sum()) for m in masks)
+    return out, {"centre_band": band, "centre_kept_pct": round(100.0 * kept / max(1, total), 1)}
+
+
 def yield_avoid(items: list[Warped], masks: list[np.ndarray], corners: list[tuple[int, int]],
                 canvas_w: int, canvas_h: int, s: float) -> tuple[list[np.ndarray], dict]:
     """Floor shots taken looking down show the photographer's legs, feet and chair near the bottom
@@ -385,7 +416,7 @@ def _restore_lost(masks: list[np.ndarray], out: list[np.ndarray], corners: list[
 
 def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = "COST_COLOR_GRAD",
                canvas_h: int | None = None, sharp_ratio: float = 0.0, sharp_abs_min: float = 0.0,
-               unverified: set[int] | None = None) -> dict:
+               unverified: set[int] | None = None, centre_band: float = 0.0) -> dict:
     """GraphCutSeamFinder at `work_width` canvas resolution; masks are upsampled, dilated and
     re-intersected with the full-res valid masks (same recipe as OpenCV's stitching_detailed).
     With sharp_ratio > 0, overlap pixels where a neighbour is clearly sharper are taken away
@@ -401,6 +432,9 @@ def find_seams(items: list[Warped], canvas_w: int, work_width: int, cost: str = 
     if sharp_ratio > 0:
         masks, info = prefer_sharp(items, masks, corners, canvas_w, canvas_h or canvas_w // 2,
                                    s, sharp_ratio, sharp_abs_min)
+    if centre_band > 0:
+        masks, cinfo = prefer_centre(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, centre_band)
+        info.update(cinfo)
     if unverified:
         masks, uinfo = yield_unverified(items, masks, corners, canvas_w, canvas_h or canvas_w // 2, s, unverified)
         info.update(uinfo)

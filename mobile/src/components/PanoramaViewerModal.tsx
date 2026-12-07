@@ -39,6 +39,8 @@ const VIEWER_LOAD_TIMEOUT_MS = 25000;
 const NATIVE_WATCHDOG_MS = VIEWER_LOAD_TIMEOUT_MS + 5000;
 /** Separate, generous limit for fetching the image on slow mobile data (prod is in us-east). */
 const DOWNLOAD_TIMEOUT_MS = 120000;
+/** Texture width the viewer upgrades to once the full file is on the device (if the GPU allows). */
+const UPGRADE_TEXTURE_WIDTH = 4096;
 
 function wrapAngleRad(diff: number): number {
   let a = diff;
@@ -199,6 +201,46 @@ export function PanoramaViewerModal({
     return { uri: await localFileUri(), width: item?.width };
   }, [item, localFileUri]);
 
+  // Sharper view: the viewer opens on the small copy (<= 2048 px) so it appears fast. Once the
+  // full file is on the device (the gallery save, or an on-device scan) and the GPU can hold it,
+  // hand the page a 4096 px texture: twice the detail, swapped in without reloading the view.
+  const [loadedTexture, setLoadedTexture] = useState<{ width: number; max: number } | null>(null);
+  const upgradedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    setLoadedTexture(null);
+  }, [item?.job_id, reloadNonce, visible]);
+  useEffect(() => {
+    if (!visible || !item || !loadedTexture || Platform.OS === 'web') return;
+    const target = Math.min(UPGRADE_TEXTURE_WIDTH, loadedTexture.max);
+    if (loadedTexture.width >= target || (item.width ?? 0) <= loadedTexture.width) return;
+    const fullUri = galleryFileUri?.startsWith('file://')
+      ? galleryFileUri
+      : item.fullImageUrl.startsWith('file://')
+        ? item.fullImageUrl
+        : null;
+    if (!fullUri) return;
+    const key = `${item.job_id}:${reloadNonce}`;
+    if (upgradedForRef.current === key) return;
+    upgradedForRef.current = key;
+    (async () => {
+      try {
+        const file = new File(fullUri);
+        if (!file.exists) return;
+        const b64 = await file.base64();
+        // still the same scan and load (closing or retrying changes the key)
+        if (upgradedForRef.current !== key) return;
+        webViewRef.current?.injectJavaScript(
+          `window.__upgradeImage && window.__upgradeImage(${JSON.stringify(`data:image/jpeg;base64,${b64}`)}); true;`
+        );
+      } catch (err) {
+        if (__DEV__) console.warn('[PanoramaViewer] sharp copy not loaded', err);
+      }
+    })();
+  }, [visible, item, loadedTexture, galleryFileUri, reloadNonce]);
+  useEffect(() => {
+    if (!visible) upgradedForRef.current = null;
+  }, [visible]);
+
   // If the viewer gave up while downloading and the gallery copy has since arrived, try again
   // with it automatically.
   const viewerErrorRef = useRef<string | null>(null);
@@ -342,7 +384,12 @@ export function PanoramaViewerModal({
         sourceHeight?: number;
         maxTextureSize?: number;
       };
+      if (msg.type === 'upgraded' || msg.type === 'upgradeFailed') {
+        if (__DEV__) console.log(`[PanoramaViewer] ${msg.type} ${msg.textureWidth ?? ''} ${msg.message ?? ''}`);
+        return;
+      }
       if (msg.type === 'loaded') {
+        setLoadedTexture({ width: msg.textureWidth ?? 0, max: msg.maxTextureSize ?? 0 });
         if (__DEV__) {
           console.log(
             `[PanoramaViewer] texture ${msg.textureWidth}x${msg.textureHeight} ` +
