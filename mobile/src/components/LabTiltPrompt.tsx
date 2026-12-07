@@ -4,12 +4,28 @@ import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../theme';
 
 /**
- * Boring360 Lab: when the phone is tilted sideways near a shot, a phone icon keeps rotating from
- * the tilted side back to upright, with one line of text. Nothing else.
+ * Boring360 Lab: shown when the phone is tilted sideways near a shot.
+ *
+ * "Fit this area": a dashed orange box the size of the white capture box, drawn level with the
+ * room (so on screen it leans by -roll, like the horizon does). It turns live as the phone turns;
+ * when it fits the white box the phone is straight and the normal hold-still loader takes over.
+ * In the middle, a phone icon keeps turning from the tilted side back to upright ("hold it like
+ * this"), with the degrees left to turn.
  */
-export function LabTiltPrompt({ rollDeg }: { rollDeg: number }) {
+export function LabTiltPrompt({
+  rollDeg,
+  boxWidth,
+  boxHeight,
+  corner = 18,
+}: {
+  rollDeg: number;
+  boxWidth?: number;
+  boxHeight?: number;
+  corner?: number;
+}) {
   const t = useRef(new Animated.Value(0)).current;
   const side = rollDeg >= 0 ? 1 : -1;
+  const shownRoll = Math.max(-45, Math.min(45, Number.isFinite(rollDeg) ? rollDeg : 0));
 
   useEffect(() => {
     const loop = Animated.loop(
@@ -25,24 +41,55 @@ export function LabTiltPrompt({ rollDeg }: { rollDeg: number }) {
   }, [t]);
 
   const rotate = t.interpolate({ inputRange: [0, 1], outputRange: [`${side * 28}deg`, '0deg'] });
+  const hasBox = Boolean(boxWidth && boxHeight);
 
   return (
-    <View style={styles.wrap} pointerEvents="none">
-      <Animated.View style={{ transform: [{ rotate }] }}>
-        <Ionicons name="phone-portrait-outline" size={58} color="#FFFFFF" />
-      </Animated.View>
-      <Text style={styles.text}>Hold your phone straight</Text>
+    <View
+      style={hasBox ? { width: boxWidth, height: boxHeight, alignItems: 'center', justifyContent: 'center' } : null}
+      pointerEvents="none"
+    >
+      {hasBox ? (
+        <View
+          style={[
+            styles.fitBox,
+            {
+              width: boxWidth,
+              height: boxHeight,
+              borderRadius: corner,
+              transform: [{ rotate: `${(-shownRoll).toFixed(1)}deg` }],
+            },
+          ]}
+        />
+      ) : null}
+      <View style={styles.card}>
+        <Animated.View style={{ transform: [{ rotate }] }}>
+          <Ionicons name="phone-portrait-outline" size={52} color="#FFFFFF" />
+        </Animated.View>
+        <Text style={styles.text}>Hold your phone straight</Text>
+        {hasBox ? (
+          <Text style={styles.sub}>
+            Turn it {Math.round(Math.abs(shownRoll))}° until the orange box fits the white box
+          </Text>
+        ) : null}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: {
+  fitBox: {
+    position: 'absolute',
+    borderWidth: 3,
+    borderStyle: 'dashed',
+    borderColor: colors.highlight,
+  },
+  card: {
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
-    paddingVertical: 16,
-    paddingHorizontal: 20,
+    gap: 8,
+    maxWidth: 260,
+    paddingVertical: 14,
+    paddingHorizontal: 18,
     borderRadius: 18,
     backgroundColor: 'rgba(0, 0, 0, 0.55)',
   },
@@ -50,5 +97,11 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     fontSize: 16,
     fontWeight: '600',
+  },
+  sub: {
+    color: colors.textPrimary,
+    fontSize: 13,
+    textAlign: 'center',
+    opacity: 0.9,
   },
 });

@@ -48,8 +48,13 @@ SIGMA_K = 0.25
 # captures 25fff5b6629b and 80b28a212aa3 still pinned the old 1.25 bound, i.e. the current phone's
 # lens is narrower than 65 deg (the app's capture guide assumes 50 deg). Coverage guard + gap fill
 # still refuse/repair undersized frames.
+# Since the app sends the lens's own HFOV (EXIF, 56.8 deg on the test phone), good captures solve
+# to 1.02-1.06. Blurred frames (smudged lens, prod df7f42b47a56) let it drift to 1.13, which put
+# the ring light twice on the ceiling; capped at 1.08 the same capture stitched cleanly and 6
+# replays kept their error and coverage (2026-12-07). The floor stays low for lenses wider than
+# their reported HFOV (tests case C: 0.91).
 FOCAL_SCALE_MIN = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MIN", "0.8"))
-FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.4"))
+FOCAL_SCALE_MAX = float(os.environ.get("BORING360_AI_FOCAL_SCALE_MAX", "1.08"))
 
 
 def priors_have_roll(priors: list) -> bool:

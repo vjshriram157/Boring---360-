@@ -1672,7 +1672,12 @@ function GuidedCaptureScreenInner({
         ) : null}
         {LAB_UI && labTilted ? (
           <View style={[StyleSheet.absoluteFill, styles.reticleLayer]} pointerEvents="none">
-            <LabTiltPrompt rollDeg={rollDeg} />
+            <LabTiltPrompt
+              rollDeg={rollDeg}
+              boxWidth={labReveal?.w}
+              boxHeight={labReveal?.h}
+              corner={labReveal?.corner}
+            />
           </View>
         ) : null}
 
